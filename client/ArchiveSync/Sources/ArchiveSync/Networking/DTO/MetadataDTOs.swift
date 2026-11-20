@@ -1,0 +1,205 @@
+// MetadataDTOs.swift — 文件夹/对象/变更日志元数据 DTO（契约 §3/§4；
+// JSON 键逐字对齐 server/internal/api/metadata.go 与 lifecycle_handlers.go）。
+// 服务端 ID 一律按不透明字符串处理（与 APIEndpoints 路径参数口径一致）。
+//
+// ⚠️ 本源码未经 Mac 编译验证（Task #16）。
+
+import Foundation
+
+/// 文件夹视图（metadata.go:60-69）。
+struct FolderView: Codable {
+    let id: String
+    let parentId: String?
+    let logicalPath: String
+    let name: String
+    /// inherit/sync/localOnly 字面值；转 Domain 的 FolderSyncMode（rawValue 与其一致）。
+    let syncMode: String
+    let deleted: Bool
+    let createdAt: String
+    let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case parentId = "parent_id"
+        case logicalPath = "logical_path"
+        case name
+        case syncMode = "sync_mode"
+        case deleted
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+}
+
+/// GET /api/v1/folders 响应（metadata.go:146-147；包裹键是 folders）。
+struct FoldersResponse: Codable {
+    let folders: [FolderView]
+}
+
+/// PUT /api/v1/folders/{id} 请求体（metadata.go:178-183；全可空，留空=保持原值）。
+struct FolderPutRequest: Codable {
+    let logicalPath: String?
+    let name: String?
+    let parentId: String?
+    /// 仅发三态合法字面值（否则 400 invalid_sync_mode；UI 侧只出三态选择器）。
+    let syncMode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case logicalPath = "logical_path"
+        case name
+        case parentId = "parent_id"
+        case syncMode = "sync_mode"
+    }
+}
+
+/// PUT /api/v1/folders/{id} 响应（metadata.go:186-189）。
+struct FolderPutResponse: Codable {
+    let folder: FolderView
+    let created: Bool
+}
+
+/// 对象视图（metadata.go:89-101）。
+struct ObjectView: Codable {
+    let id: String
+    let folderId: String?
+    let logicalPath: String
+    let name: String
+    /// 下次上传 base_version_id 的来源（契约 §4 注明）。
+    let currentVersionId: String?
+    let size: Int64
+    let contentHash: String
+    let tombstoned: Bool
+    let tombstonedAt: String?
+    let createdAt: String
+    let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case folderId = "folder_id"
+        case logicalPath = "logical_path"
+        case name
+        case currentVersionId = "current_version_id"
+        case size
+        case contentHash = "content_hash"
+        case tombstoned
+        case tombstonedAt = "tombstoned_at"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+}
+
+/// GET /api/v1/objects?folder=&include_tombstoned= 响应（metadata.go:236-239）。
+struct ObjectsResponse: Codable {
+    let objects: [ObjectView]
+    let includeTombstoned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case objects
+        case includeTombstoned = "include_tombstoned"
+    }
+}
+
+/// PUT /api/v1/objects/{id} 请求体（metadata.go:285-291）。
+/// MVP 客户端不直写元数据（元数据由上传会话代管）；保留 DTO 备用。
+struct ObjectPutRequest: Codable {
+    let folderId: String?
+    let logicalPath: String?
+    let name: String?
+    let size: Int64?
+    let contentHash: String?
+
+    enum CodingKeys: String, CodingKey {
+        case folderId = "folder_id"
+        case logicalPath = "logical_path"
+        case name
+        case size
+        case contentHash = "content_hash"
+    }
+}
+
+/// PUT /api/v1/objects/{id} 响应（metadata.go:294-298）。
+struct ObjectPutResponse: Codable {
+    let object: ObjectView
+    let version: VersionView
+    let created: Bool
+}
+
+/// GET /api/v1/objects/{id} 响应（metadata.go:318-320）。
+struct ObjectGetResponse: Codable {
+    let object: ObjectView
+}
+
+/// DELETE /api/v1/objects/{id} 响应（metadata.go:419-422）。
+struct TombstoneResponse: Codable {
+    let object: ObjectView
+    let alreadyTombstoned: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case object
+        case alreadyTombstoned = "already_tombstoned"
+    }
+}
+
+/// POST /api/v1/objects/{id}/restore 响应（lifecycle_handlers.go:19-21）。
+struct RestoreResponse: Codable {
+    let object: ObjectView
+}
+
+/// 版本视图（metadata.go:124-132）。
+struct VersionView: Codable {
+    let id: String
+    let objectId: String
+    let storageKey: String
+    let contentHash: String
+    let size: Int64
+    let deviceId: String?
+    let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case objectId = "object_id"
+        case storageKey = "storage_key"
+        case contentHash = "content_hash"
+        case size
+        case deviceId = "device_id"
+        case createdAt = "created_at"
+    }
+}
+
+/// 变更日志条目（metadata.go:135-143）。
+/// entityType ∈ folder/object/version；operation ∈ create/update/delete/restore/prune/purge
+/// （Domain 层 ChangelogOperation/ChangelogEntityType enum，rawValue 一致）。
+struct ChangeView: Codable {
+    let seq: Int64
+    let entityType: String
+    let entityId: String
+    let operation: String
+    let versionId: String?
+    let deviceId: String?
+    let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case seq
+        case entityType = "entity_type"
+        case entityId = "entity_id"
+        case operation
+        case versionId = "version_id"
+        case deviceId = "device_id"
+        case createdAt = "created_at"
+    }
+}
+
+/// GET /api/v1/changelog?since=&limit= 响应（metadata.go:471-476）。
+/// latestSeq 是服务端当前最新序号（判断是否追平）；游标推进以 changes 最大 seq 为准。
+struct ChangelogResponse: Codable {
+    let changes: [ChangeView]
+    let since: Int64
+    let latestSeq: Int64
+    let limit: Int
+
+    enum CodingKeys: String, CodingKey {
+        case changes
+        case since
+        case latestSeq = "latest_seq"
+        case limit
+    }
+}

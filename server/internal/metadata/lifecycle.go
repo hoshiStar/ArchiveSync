@@ -1,0 +1,409 @@
+package metadata
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"archivesync/server/internal/versioning"
+)
+
+// 本文件实现里程碑 5 的「版本裁剪」与「回收站生命周期」。
+//
+// 三条职责边界（白砚在 Task#11 预审里点名要求写清楚）：
+//
+//  1. 磁盘删除不进 DB 事务。
+//     SQLite 事务只能回滚数据库，删掉的文件回不来。所以这里的每个函数都只做
+//     「DB 内可回滚的部分」，把要删的磁盘 storage_key 通过返回值交给调用方，
+//     由调用方在事务提交之后删。删盘失败只记日志、留成孤儿文件，等待后续清理
+//     兜底——反过来（先删盘再提交事务）如果事务回滚，就会出现「版本行还在、
+//     内容文件没了」，客户端下载会拿到 500 content_missing，比留孤儿严重得多。
+//
+//  2. 裁剪（prune）与清理（purge）是两件事，不合并。
+//     prune：对象还在，只丢弃超出保留数量的旧版本，记 op=prune。
+//     purge：墓碑超过回收站保留期，对象连同全部版本一起物理删除，记 op=purge。
+//     两者都不改 upload_sessions，也不碰 tmp/ 目录（那是 storage 包的事）。
+//
+//  3. 当前版本永不删除。
+//     objects.current_version_id 指向的版本必须在裁剪后存活，否则对象会指向
+//     一个不存在的版本。恢复旧版本这种场景下「当前版本」可能正是最旧的那个，
+//     所以判定必须显式把 current 排进保留集，不能只按「最近 N 个」算。
+
+// ErrObjectNotTombstoned 表示对象当前不在回收站，无需恢复。
+//
+// 单独一个哨兵错误而不是复用 ErrInvalidInput：API 层要据此返回 409 already_active，
+// 让客户端知道「你拿的是过期状态，对象其实还在」。
+var ErrObjectNotTombstoned = errors.New("metadata: 对象不在回收站")
+
+// 保留策略的默认值。
+//
+// 设计文档第 60 行冻结：每个对象保留最近 5 个版本、回收站保留 30 天。
+// 这两个数改起来等于改产品规则，必须同步改设计文档第 14 节，所以集中放这里。
+const (
+	// DefaultVersionsToKeep 是每个对象保留的版本数。
+	DefaultVersionsToKeep = 5
+	// DefaultRecycleBinRetention 是墓碑对象的保留时长。
+	DefaultRecycleBinRetention = 30 * 24 * time.Hour
+)
+
+// PruneResult 是一次版本裁剪的结果。
+//
+// Pruned 里的版本记录的是「已经从数据库删掉的行」，它们的 StorageKey 交给调用方
+// 在事务外删除磁盘文件；Kept 是裁剪后仍然保留的版本（按创建时间倒序），
+// 便于调用方直接回给客户端或写日志。
+type PruneResult struct {
+	ObjectID string
+	Kept     []ObjectVersion
+	Pruned   []ObjectVersion
+}
+
+// PrunedCount 返回本次裁掉的版本数。
+func (r PruneResult) PrunedCount() int { return len(r.Pruned) }
+
+// PrunedStorageKeys 返回需要删盘的 storage_key 列表。
+func (r PruneResult) PrunedStorageKeys() []string {
+	keys := make([]string, 0, len(r.Pruned))
+	for _, v := range r.Pruned {
+		keys = append(keys, v.StorageKey)
+	}
+	return keys
+}
+
+// PurgedObject 是一个被回收站清理掉的墓碑对象。
+//
+// Versions 里的 StorageKey 同样要在事务外删盘。
+type PurgedObject struct {
+	ObjectID string
+	Versions []ObjectVersion
+}
+
+// PurgedStorageKeys 返回该对象全部需要删盘的 storage_key。
+func (p PurgedObject) PurgedStorageKeys() []string {
+	keys := make([]string, 0, len(p.Versions))
+	for _, v := range p.Versions {
+		keys = append(keys, v.StorageKey)
+	}
+	return keys
+}
+
+// RestoreObject 把对象从回收站恢复（清空 tombstoned_at）并写一条 op=restore。
+//
+// 三种结果：
+//   - 对象不存在（或不属于该用户）→ ErrObjectNotFound；
+//   - 对象当前不在回收站 → ErrObjectNotTombstoned（API 层映射 409 already_active）；
+//   - 成功 → 返回恢复后的对象。
+//
+// 重复恢复不做成幂等成功：客户端拿到 409 才知道自己手里的状态过期了，
+// 静默返回 200 会让它误以为这次调用真的改变了什么。
+func (d *DB) RestoreObject(ctx context.Context, userID, id string, at time.Time) (Object, error) {
+	if strings.TrimSpace(id) == "" {
+		return Object{}, fmt.Errorf("%w: 对象 ID 不能为空", ErrInvalidInput)
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return Object{}, fmt.Errorf("metadata: 开启恢复事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	obj, err := getObjectTx(ctx, tx, userID, id)
+	if err != nil {
+		return Object{}, err
+	}
+	if !obj.Tombstoned() {
+		return Object{}, ErrObjectNotTombstoned
+	}
+
+	// 只清 tombstoned_at，不动 current_version_id / size / content_hash：
+	// 恢复的是「这个对象重新可见」，而不是回滚内容。回滚到某个历史版本是另一个操作。
+	const q = `UPDATE objects SET tombstoned_at = NULL, updated_at = ? WHERE id = ? AND user_id = ?`
+	if _, err := tx.ExecContext(ctx, q, at.UnixMilli(), id, userID); err != nil {
+		return Object{}, fmt.Errorf("metadata: 恢复对象失败: %w", err)
+	}
+
+	if err := insertChange(ctx, tx, userID, EntityObject, id, OpRestore, obj.CurrentVersionID, "", at); err != nil {
+		return Object{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Object{}, fmt.Errorf("metadata: 提交恢复失败: %w", err)
+	}
+
+	obj.TombstonedAt = time.Time{}
+	obj.UpdatedAt = at
+	return obj, nil
+}
+
+// ListVersions 返回某对象的全部版本，按创建时间倒序（最新在前）。
+//
+// 同毫秒创建的版本用 id 兜底排序，避免测试里连续插入拿到不稳定顺序。
+func (d *DB) ListVersions(ctx context.Context, userID, objectID string) ([]ObjectVersion, error) {
+	if _, err := d.GetObject(ctx, userID, objectID); err != nil {
+		return nil, err
+	}
+	return d.listVersionsUnscoped(ctx, objectID)
+}
+
+// listVersionsUnscoped 只按 object_id 取版本，不做归属校验。
+// 调用方必须已经确认过该对象属于这个用户（GetObject / getObjectTx）。
+func (d *DB) listVersionsUnscoped(ctx context.Context, objectID string) ([]ObjectVersion, error) {
+	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at
+	           FROM object_versions WHERE object_id = ?
+	           ORDER BY created_at DESC, id DESC`
+	rows, err := d.QueryContext(ctx, q, objectID)
+	if err != nil {
+		return nil, fmt.Errorf("metadata: 查询对象版本失败: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]ObjectVersion, 0, 8)
+	for rows.Next() {
+		var (
+			v         ObjectVersion
+			deviceID  sql.NullString
+			createdAt int64
+		)
+		if err := rows.Scan(&v.ID, &v.ObjectID, &v.StorageKey, &v.ContentHash,
+			&v.Size, &deviceID, &createdAt); err != nil {
+			return nil, fmt.Errorf("metadata: 解析对象版本失败: %w", err)
+		}
+		v.DeviceID = deviceID.String
+		v.CreatedAt = time.UnixMilli(createdAt)
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("metadata: 遍历对象版本失败: %w", err)
+	}
+	return out, nil
+}
+
+// PruneVersions 把某对象超出 keep 个的旧版本删掉，并写 op=prune 变更记录。
+//
+// keep <= 0 时用 DefaultVersionsToKeep。
+//
+// 返回值里的 Pruned 是「已经从数据库删掉的版本行」，调用方必须在事务提交之后
+// 逐个删掉它们的磁盘文件。反过来做（先删盘再提交事务）在事务回滚时会留下
+// 「版本行还在、文件没了」的坏状态，客户端下载直接 500。
+//
+// 写几条 changelog：每个被裁剪的版本各写一条 op=prune（version_id 指向该版本）。
+// changelog 的 version_id 是单值列，一条汇总行装不下多个版本 ID，而客户端要
+// 把每个被裁掉的版本从本地版本列表里精确移除，因此按版本逐条记。条数即裁剪数量。
+func (d *DB) PruneVersions(ctx context.Context, userID, objectID string, keep int) (PruneResult, error) {
+	if strings.TrimSpace(objectID) == "" {
+		return PruneResult{}, fmt.Errorf("%w: 对象 ID 不能为空", ErrInvalidInput)
+	}
+	if keep <= 0 {
+		keep = DefaultVersionsToKeep
+	}
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return PruneResult{}, fmt.Errorf("metadata: 开启裁剪事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	obj, err := getObjectTx(ctx, tx, userID, objectID)
+	if err != nil {
+		return PruneResult{}, err
+	}
+
+	versions, err := versionsTx(ctx, tx, objectID)
+	if err != nil {
+		return PruneResult{}, err
+	}
+
+	result := PruneResult{ObjectID: objectID}
+	if len(versions) <= keep {
+		result.Kept = versions
+		return result, nil
+	}
+
+	// 保留判定交给 versioning.Plan——产品规则（保留 5 个 + 当前版本永不删）
+	// 集中在那一个纯函数里，由它自己的测试覆盖；这里只负责把判定结果落到库里。
+	plan := make([]versioning.Version, 0, len(versions))
+	for _, v := range versions {
+		plan = append(plan, versioning.Version{
+			ID:          v.ID,
+			ObjectID:    v.ObjectID,
+			StorageKey:  v.StorageKey,
+			ContentHash: v.ContentHash,
+			Size:        v.Size,
+			DeviceID:    v.DeviceID,
+			CreatedAt:   v.CreatedAt,
+		})
+	}
+	retained, pruned := versioning.Plan(plan, obj.CurrentVersionID, keep)
+
+	// 按 ID 回查原始 ObjectVersion，避免在两个结构之间来回转换丢字段。
+	byID := make(map[string]ObjectVersion, len(versions))
+	for _, v := range versions {
+		byID[v.ID] = v
+	}
+	for _, v := range retained {
+		result.Kept = append(result.Kept, byID[v.ID])
+	}
+	for _, v := range pruned {
+		result.Pruned = append(result.Pruned, byID[v.ID])
+	}
+
+	if len(result.Pruned) == 0 {
+		return result, nil
+	}
+
+	const delVersion = `DELETE FROM object_versions WHERE id = ? AND object_id = ?`
+	for _, v := range result.Pruned {
+		if _, err := tx.ExecContext(ctx, delVersion, v.ID, objectID); err != nil {
+			return PruneResult{}, fmt.Errorf("metadata: 删除旧版本失败: %w", err)
+		}
+	}
+
+	now := time.Now()
+	for _, v := range result.Pruned {
+		if err := insertChange(ctx, tx, userID, EntityObject, objectID, OpPrune, v.ID, "", now); err != nil {
+			return PruneResult{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return PruneResult{}, fmt.Errorf("metadata: 提交裁剪失败: %w", err)
+	}
+	return result, nil
+}
+
+// versionsTx 在事务内按创建时间倒序读某对象的全部版本。
+func versionsTx(ctx context.Context, tx *sql.Tx, objectID string) ([]ObjectVersion, error) {
+	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at
+	           FROM object_versions WHERE object_id = ?
+	           ORDER BY created_at DESC, id DESC`
+	rows, err := tx.QueryContext(ctx, q, objectID)
+	if err != nil {
+		return nil, fmt.Errorf("metadata: 查询对象版本失败: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]ObjectVersion, 0, 8)
+	for rows.Next() {
+		var (
+			v         ObjectVersion
+			deviceID  sql.NullString
+			createdAt int64
+		)
+		if err := rows.Scan(&v.ID, &v.ObjectID, &v.StorageKey, &v.ContentHash,
+			&v.Size, &deviceID, &createdAt); err != nil {
+			return nil, fmt.Errorf("metadata: 解析对象版本失败: %w", err)
+		}
+		v.DeviceID = deviceID.String
+		v.CreatedAt = time.UnixMilli(createdAt)
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("metadata: 遍历对象版本失败: %w", err)
+	}
+	return out, nil
+}
+
+// PurgeExpiredTombstones 把墓碑时间早于 now-retention 的对象硬删。
+//
+// retention <= 0 时用 DefaultRecycleBinRetention。设计文档第 62 行冻结为 30 天。
+//
+// 一个事务内完成：读候选 → 读各自的版本（留 storage_key）→ 删 objects 行
+// （object_versions 与 upload_sessions 都有 ON DELETE CASCADE，会跟着走）→
+// 每个对象写一条 op=purge。返回的对象列表里的 storage_key 由调用方在
+// 事务提交后删盘。
+//
+// 只处理「墓碑时间严格早于截止时刻」的对象：等于截止时刻的留在库里，
+// 这样测试用固定时钟能把边界两侧都稳定断言出来。
+func (d *DB) PurgeExpiredTombstones(
+	ctx context.Context, userID string, now time.Time, retention time.Duration,
+) ([]PurgedObject, error) {
+	if retention <= 0 {
+		retention = DefaultRecycleBinRetention
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.Add(-retention)
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("metadata: 开启回收站清理事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const q = `SELECT id FROM objects
+	           WHERE user_id = ? AND tombstoned_at IS NOT NULL AND tombstoned_at < ?
+	           ORDER BY tombstoned_at ASC, id ASC`
+	rows, err := tx.QueryContext(ctx, q, userID, cutoff.UnixMilli())
+	if err != nil {
+		return nil, fmt.Errorf("metadata: 查询过期墓碑失败: %w", err)
+	}
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("metadata: 解析过期墓碑失败: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("metadata: 遍历过期墓碑失败: %w", err)
+	}
+	rows.Close()
+
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	purged := make([]PurgedObject, 0, len(ids))
+	for _, id := range ids {
+		versions, err := versionsTx(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM objects WHERE id = ? AND user_id = ?`, id, userID); err != nil {
+			return nil, fmt.Errorf("metadata: 删除墓碑对象失败: %w", err)
+		}
+		if err := insertChange(ctx, tx, userID, EntityObject, id, OpPurge, "", "", now); err != nil {
+			return nil, err
+		}
+		purged = append(purged, PurgedObject{ObjectID: id, Versions: versions})
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("metadata: 提交回收站清理失败: %w", err)
+	}
+	return purged, nil
+}
+
+// CountExpiredTombstones 只数不清，供启动日志报告与测试断言用。
+func (d *DB) CountExpiredTombstones(
+	ctx context.Context, userID string, now time.Time, retention time.Duration,
+) (int, error) {
+	if retention <= 0 {
+		retention = DefaultRecycleBinRetention
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.Add(-retention)
+
+	var n int
+	err := d.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM objects
+		  WHERE user_id = ? AND tombstoned_at IS NOT NULL AND tombstoned_at < ?`,
+		userID, cutoff.UnixMilli(),
+	).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("metadata: 统计过期墓碑失败: %w", err)
+	}
+	return n, nil
+}

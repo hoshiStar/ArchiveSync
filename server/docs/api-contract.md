@@ -1,0 +1,466 @@
+# ArchiveSync 服务端 API 契约（v1）
+
+> **本文档是 ArchiveSync API 契约的唯一权威来源。**
+> 客户端实现、服务端实现、验收用例三者出现分歧时，以本文档为准；改动契约必须同时改本文档与对应代码，并在同一次提交里说明理由。
+
+本文档覆盖里程碑 3（认证）、里程碑 4（单设备上传下载）与里程碑 5 的回收站／版本保留部分（恢复端点与两个后台清理动作）。字段名、错误码、状态码均与服务端代码逐条对应，对应文件与函数在每节末尾标出。
+
+- 服务端版本：`0.1.0`
+- 基础路径：`/api/v1`
+- 传输：HTTPS（MVP 只做 HTTPS/TLS，由 Caddy 反代终结，见 `server/deploy/`）
+- 请求/响应体：JSON，`Content-Type: application/json; charset=utf-8`；分块上传的请求体是**原始字节**，见 2.2
+
+---
+
+## 0. 认证
+
+除下列两个端点外，`/api/v1` 下所有端点都要求：
+
+```
+Authorization: Bearer <session_token>
+```
+
+| 端点 | 是否需要令牌 |
+|---|---|
+| `POST /api/v1/pairing/request` | 否（匿名） |
+| `POST /api/v1/pairing/verify` | 否（匿名） |
+| 其余全部 `/api/v1` 端点 | 是 |
+
+会话令牌由 `POST /api/v1/pairing/verify` 签发：43 字符 base64url（32 字节熵），服务端只存其 SHA-256 哈希。令牌失效（过期 / 不存在 / 所属设备已撤销）统一返回 `401 unauthorized`，并带响应头：
+
+```
+WWW-Authenticate: Bearer realm="archivesync", error="invalid_token"
+```
+
+**不区分失效原因**是刻意的：告诉客户端「你的令牌过期了」还是「你的设备被撤销了」，等于给攻击者一个探测设备是否存在的信息通道。三种情况客户端处置相同——重新配对。
+
+对应：`internal/api/auth.go` 的 `requireAuth`、`LookupSessionToken`。
+
+**配对端点限流**：`POST /api/v1/pairing/request` 与 `POST /api/v1/pairing/verify` 是仅有的两个匿名端点，也是拿到令牌之前唯一能暴力尝试的入口。两者按来源 IP 做滑动窗口限流（窗口 60 秒）：`verify` 每 IP 每 60 秒 10 次、`request` 每 IP 每 60 秒 5 次，超限返回 `429 too_many_requests` 并带 `Retry-After` 头，客户端按它等待重试即可。正常配对一次只花 1 次 request + 1 次 verify，远低于阈值，不会被误伤。计数只看连接来源（`RemoteAddr`），**不读 `X-Forwarded-For`**——该头可由请求方任意伪造，读了等于给绕过留门；代价是经 Caddy 反代部署后所有客户端共享同一个来源 IP 的配额，这是已知取舍。限流在 HTTP 方法检查之后执行（方法不对先 `405`），配对码本身的一次性与 10 分钟有效期语义不受限流影响。
+
+对应：`internal/api/ratelimit.go` 的 `rateLimiter` / `limitedByRate`、`internal/api/server.go` 的 `WithPairingRateLimit`（仅测试注入用，`<= 0` 关闭；生产默认构造必须开启，没有「空配置绕过」的后门）。
+
+**令牌有效期可配置**：会话令牌默认有效期 30 天（`auth.DefaultTokenTTL`），可用三种方式覆盖，优先级从高到低：命令行 `-token-ttl` > 环境变量 `ARCHIVESYNC_TOKEN_TTL` > 配置文件字段 `"token_ttl"` > 默认值。三种来源共用同一套解析规则（`cmd/archivesync/ttl.go` 的 `parseDurationSetting`）：带单位写法（如 `720h`）走 `time.ParseDuration`；纯数字按**秒**解释（如 `2592000` 即 30 天）。取值必须大于 0 且不超过 100 年，非法或越界一律拒绝启动并说明原因，不会带着危险配置跑起来。有效期在**签发时算定**（`internal/auth/auth.go` 的 `ExpiresAt: now.Add(tokenTTL)`），因此改配置只影响之后新签发的令牌，已在库里的令牌不会被延长或缩短。
+
+对应：`cmd/archivesync/ttl.go`、`cmd/archivesync/main.go` 的 `loadConfig`、`internal/auth/auth.go` 的 `Options.TokenTTL`。
+
+---
+
+## 1. 错误响应格式
+
+所有错误响应都是 JSON，固定两个字段：
+
+```json
+{ "error": "offset_gap", "message": "请求的 offset 超过了服务端已接收的字节数，请按响应里的 byte_offset 续传" }
+```
+
+- `error` — 机器可读的错误码，客户端按它分支。
+- `message` — 中文人话，可直接展示给用户。
+
+服务端**绝不**把内部错误原文、SQL 片段、磁盘路径、约束名放进响应。默认分支统一 `500 internal_error` + 「服务端内部错误」。这一点在 `writeUploadError`、`writeMetadataError`、`writeDownloadError` 的注释里都写明，并由测试反向断言（`internal/api/metadata_test.go:432`、`internal/api/download_test.go:310`）。
+
+---
+
+## 2. 上传
+
+一次上传分三步：开会话 → 传分块 → 提交。三步全部受认证保护。
+
+冻结参数（设计文档第 14 节第 7 条）：
+
+| 参数 | 值 | 说明 |
+|---|---|---|
+| `chunk_size` | `8388608`（8 MiB） | 单个分块上限，开会话时由服务端返回 |
+| 单文件上限 | `4294967296`（4 GiB） | 超过直接拒绝，不开始接收 |
+
+### 2.1 开会话 `POST /api/v1/uploads`
+
+请求体（八个字段，未知字段会被拒绝）：
+
+```json
+{
+  "object_id": "",
+  "folder_id": "fld_docs",
+  "logical_path": "/Documents/report.bin",
+  "name": "report.bin",
+  "size": 300000,
+  "content_hash": "b2aa5e3af4c585ab3845f438c284ba8b277ca8c13130a06435e7deaa3c5680d4",
+  "idempotency_key": "e2e7-001",
+  "base_version_id": "ver_7c1f0a4e9d2b6f8a3c5e1d0b9a8f7c6d"
+}
+```
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `object_id` | 否 | 给已有对象追加新版本时填它；留空表示创建新对象，服务端会生成一个并在响应里返回。填了但对象不存在（或属于别人）→ `404 not_found` |
+| `folder_id` | 是 | 目标文件夹。不存在（或属于别人）→ `404 not_found` |
+| `logical_path` | 是 | 逻辑路径，全局唯一 |
+| `name` | 是 | 用户可见文件名（只进数据库，**不参与磁盘路径**） |
+| `size` | 是 | 总字节数；`> 4 GiB` 直接 `413 object_too_large` |
+| `content_hash` | 是 | 整份内容的 SHA-256，64 位十六进制（可带 `sha256:` 前缀，大小写不敏感） |
+| `idempotency_key` | 是 | 幂等键。命中已有会话且参数一致 → 复用；参数不同 → `409 idempotency_conflict` |
+| `base_version_id` | 否 | **基线版本**（里程碑 5 冲突检测）。填客户端改动时所依据的那个版本 ID；留空表示「没有基线」，提交时不比对，完全保持旧客户端行为。指向不存在的版本或属于别的对象 → `400 invalid_base_version`；提交那一刻它已经不是当前版本 → `409 base_version_conflict`（见 2.3） |
+
+响应 `200`：
+
+```json
+{
+  "upload_id": "upl_7b52bb744f46a89dc5de4616",
+  "object_id": "obj_b1e8e2c28718b1171e7cfe51",
+  "chunk_size": 8388608,
+  "byte_offset": 0,
+  "total_size": 300000,
+  "status": "open",
+  "expires_at": "2026-11-19T06:18:58Z",
+  "created": true
+}
+```
+
+- `created: false` 表示幂等键命中了已有会话，返回的是那个会话的当前状态（`byte_offset` 可能是中间值，客户端应从它续传）。
+- `expires_at` 是会话有效期（默认 24 小时），超期后所有操作返回 `410 upload_expired`。
+
+**为什么先判 `size` 再收字节**：超限在写第一个字节之前就拒绝，客户端不会白传 4 GiB 才发现失败。
+
+**为什么连 `folder_id` / `object_id` 也在开会话时就查库**：早先的实现只把这两个 ID 存进会话行，等到 `complete` 建对象时才由外键撞出来。结果是客户端拿到 `200` 和一个 `upload_id`，把内容全传完，最后只收到一个 `500 internal_error`（外键约束的原文不能回给客户端）——白费带宽，而且看不出「文件夹不存在」这个可以自己动手解决的原因。现在开会话时先查一次库，非法目标立刻 `404 not_found`，一个字节都不会收。
+
+代价是开会话多一次索引查询（`folders.id` / `objects.id` 都是主键），相对随后的分块传输可以忽略。
+
+**为什么 `logical_path` / `name` 也在开会话时就校验**：同理。早先的实现在 `complete` 时才发现这两列缺失，客户端已经把内容传完。现在开会话时先做非空检查（纯空白按缺失处理），缺列立刻 `400 invalid_request`，一个字节都不会收，也不会留下会话行。
+
+本端点的错误：
+
+| 情况 | 状态码 | `error` |
+|---|---|---|
+| 请求体不是合法 JSON、字段缺失或未知字段 | `400` | `invalid_request` |
+| `logical_path` / `name` 缺失或纯空白（开会话时就拒绝，不等 `complete`） | `400` | `invalid_request` |
+| `size` 超过 4 GiB | `413` | `object_too_large` |
+| `content_hash` 不是合法 SHA-256 | `400` | `content_hash_mismatch` |
+| `idempotency_key` 已用于参数不同的会话 | `409` | `idempotency_conflict` |
+| `folder_id` 或 `object_id` 不存在 / 属于别人 | `404` | `not_found` |
+| 逻辑路径已被占用 | `409` | `conflict` |
+| `base_version_id` 指向的版本不存在或属于别的对象 | `400` | `invalid_base_version` |
+| 未带令牌或令牌失效 | `401` | `unauthorized` |
+
+对应：`internal/api/uploads.go` 的 `handleCreateUpload`、`uploadService.Create`；`internal/metadata/upload_store.go` 的 `CreateUploadSession`。
+
+**基线在开会话时只做形状检查，真正的比对在提交那一刻**：开会话时服务端把 `base_version_id` 原样记进会话行（`upload_sessions.base_version_id`），不立刻比对——从此刻到提交之间，其它设备完全可能已经提交了新版本，那时再比才是准的。开会话时就查一次「这个版本存在吗、是不是这个对象的」只是为了早点发现客户端把 ID 传错了（`400 invalid_base_version`），真正的「还是不是当前版本」到 2.3 才判。
+
+### 2.2 传分块 `PUT /api/v1/uploads/{id}?offset=<n>`
+
+**请求体是原始字节，不是 JSON。** 分块最大 8 MiB，包一层 base64 要多传 33% 还要多一次编解码，没有必要。
+
+```
+PUT /api/v1/uploads/upl_7b52bb744f46a89dc5de4616?offset=0
+Content-Type: application/octet-stream
+Content-Length: 262144
+
+<262144 个原始字节>
+```
+
+- `offset` 查询参数**必填**，缺省返回 `400 invalid_request`（服务端不会替你猜位置——猜错就是覆盖已有内容）。
+- 请求体超过 `chunk_size` 返回 `413 chunk_too_large`。
+
+响应 `200`：
+
+```json
+{
+  "upload_id": "upl_7b52bb744f46a89dc5de4616",
+  "byte_offset": 262144,
+  "total_size": 300000,
+  "chunk_size": 8388608
+}
+```
+
+#### byte_offset 回退语义（冻结，不得改写）
+
+设服务端对本次会话**已接收的字节数**为 `received`（即上一响应里的 `byte_offset`），本次请求的 `offset` 为 `n`：
+
+| 情况 | 服务端行为 | 响应 |
+|---|---|---|
+| `n == received` | 正常追加 | `200`，返回新的 `byte_offset = received + len(本次分块)` |
+| `n < received` | **先把临时文件截断到 `n`，再从 `n` 写入本次分块** | `200`，返回新的 `byte_offset = n + len(本次分块)` |
+| `n > received` | 拒绝，中间有缺口 | `409 offset_gap`，响应里不带字节数，客户端应回到上一次成功的 `byte_offset` |
+
+**为什么 `n < received` 是「截断重写」而不是报错**：这是「同一偏移重传幂等」的直接推论，也是断点续传的必要前提。网络中断后客户端只想重传出错的那一块，不必从头再传一遍整个文件。若改成「必须严格等于 `received`」，一次失败就要多两次往返（先问、再传）。
+
+**客户端必须遵守的两条（协议要求，不是建议）**：
+
+1. **以响应里的 `byte_offset` 为准**，不要自己累加本地变量。服务端可能因为截断重写而返回比请求时更小的值。
+2. **严禁乱序并发发送分块**。同一会话的并发追加在服务端会被串行化（按会话加锁），但两个请求各自的 `offset` 都基于旧的 `received`，后到的那个会走「截断重写」把先到的字节抹掉。**同一会话同时只能有一个分块在传。**
+
+对应：`internal/storage/upload.go` 的 `AppendChunk`（偏移三分支）、`internal/api/uploads.go` 的 `handleAppendUpload`。
+
+### 2.3 提交 `POST /api/v1/uploads/{id}/complete`
+
+无请求体（或空 JSON）。服务端做四件事：
+
+1. 比对**已接收字节数**与开会话声明的 `size`，不符 → `400 incomplete_upload`。
+2. 对已接收的完整字节流计算 SHA-256，与声明的 `content_hash` 比对，不符 → `400 content_hash_mismatch`。
+3. 若会话带 `base_version_id`：先做一次**提交前预检**，基线已不是对象的当前版本 → `409 base_version_conflict`；基线指向的版本不存在或不属于该对象 → `400 invalid_base_version`。
+4. 以上都通过，才把临时文件原子落位到正式存储键，并写 `objects` 当前版本 + `object_versions` 新增一行 + `changelog` 一条。
+
+响应 `200`：
+
+```json
+{
+  "object": { "id": "obj_...", "logical_path": "/Documents/report.bin", "size": 300000, "content_hash": "b2aa...", "tombstoned": false, ... },
+  "version": { "id": "ver_...", "object_id": "obj_...", "storage_key": "objects/obj_.../ver_...", "content_hash": "b2aa...", "size": 300000, "created_at": "..." },
+  "created": true
+}
+```
+
+- **哈希不符时既不落库也不落盘**：正式 `objects/` 区不会出现这个文件，`objects` / `object_versions` / `changelog` 三张表也不会多一行。临时 `.part` 文件**保留**，客户端修正后重传出错的分块再 complete 即可。
+- **重复 complete 是幂等的**：第二次调用返回 `created: false` 与第一次相同的版本 ID，不会追加第二个版本行。这是网络重试的必需行为。
+- 已提交完成的会话再传分块 → `409 upload_closed`。
+
+#### 冲突检测（基线比对，里程碑 5）
+
+客户端改动一个文件时，把它所依据的那个版本 ID（基线）作为 `base_version_id` 传上来。服务端在**提交这一刻**与 `objects.current_version_id` 比：
+
+| 情况 | 服务端行为 | 状态码与 `error` |
+|---|---|---|
+| 没带 `base_version_id`（空串） | **完全不比对**，行为与旧客户端一模一样 | 正常提交 `200` |
+| 基线 == 当前版本 | 正常提交，追加一个新版本 | `200` |
+| 基线 != 当前版本（别的设备先提交了） | **不写 `objects` / `object_versions` / `changelog` 三张表，不在正式 `objects/` 区留下内容文件** | `409` `base_version_conflict` |
+| 基线指向的版本不存在，或属于别的对象 | 同上，什么都不写 | `400` `invalid_base_version` |
+
+**冲突时不落库、不落盘**：服务端只回答「你改的那一版已经不是当前版本了」。两份内容都保留——服务端保留已提交的那一份，客户端那份由客户端生成**冲突副本**后另传（副本命名规则见设计文档第 14 节第 5 条：`原名（冲突-<设备>-<时间>）<扩展名>`）。
+
+**为什么基线要在提交那一刻比，而不是开会话时比**：从客户端读到文件、生成改动、传完所有分块，中间可能过去很久；这段时间里别的设备完全可能提交了新版本。开会话时比的是「那一刻还没冲突」，提交时比才是「真正提交前还没冲突」——后者才能保证「先提交的赢，后提交的拿到冲突而不是把别人的改动顶掉」。
+
+**为什么冲突时提交不落盘**：提交接口会先把临时文件挪到正式存储键再写数据库。若先把文件挪过去、然后才在事务里判出冲突，就会留下一个「磁盘上有文件、数据库里没有版本行」的孤儿文件——服务端没有版本行指向它，它会一直占着空间直到被回收。实现的做法是：提交前先在事务外预检一次基线（拦住绝大多数冲突，不动磁盘），事务内再判一次（挡住预检之后、提交之前新冒出来的并发提交）；两处都不通过时临时文件仍留在 `tmp/`，客户端可以带着正确基线重传。
+
+**并发提交的结果是确定的**：两个设备同时基于同一基线提交，一个成功、另一个拿到 `409 base_version_conflict`——不是 `500`。`500` 是服务端内部错误（多半是数据库锁冲突），对客户端毫无意义。服务端为此把写事务改成「一开事务就取写锁」（`BEGIN IMMEDIATE`），避免两个事务都先读后写导致升级锁失败。
+
+本端点的错误：
+
+| 情况 | 状态码 | `error` |
+|---|---|---|
+| 会话不存在（含属于别人） | `404` | `not_found` |
+| 已接收字节数与声明的 `size` 不符 | `400` | `incomplete_upload` |
+| 已接收内容的 SHA-256 与声明不符 | `400` | `content_hash_mismatch` |
+| 基线版本已被其它设备的新版本覆盖 | `409` | `base_version_conflict` |
+| `base_version_id` 指向的版本不存在或不属于该对象 | `400` | `invalid_base_version` |
+| 会话已提交完成（对此端点不算错误，但传分块会撞） | `409` | `upload_closed` |
+| 会话超过有效期 | `410` | `upload_expired` |
+| 会话已作废 | `410` | `upload_aborted` |
+| 目标逻辑路径已被别的对象占用（开会话时还没有对象行，此约束到这一步才触发） | `409` | `conflict` |
+| 未带令牌或令牌失效 | `401` | `unauthorized` |
+
+**`folder_id` 不存在不会在这里失败**——开会话时已经挡掉了（见 2.1）。同理 `object_id` 不存在也在开会话时挡掉。这样本端点只剩「内容对不对」这一类失败，错误处置更简单。
+
+对应：`internal/api/uploads.go` 的 `uploadService.Complete`、`internal/metadata/upload_store.go` 的 `CompleteUploadSession`（基线比对在 `checkBaseVersionTx` / `compareCurrentVersion`）、`internal/metadata/upload_store.go` 的 `CheckBaseVersion`（提交前预检）。
+
+---
+
+## 3. 下载
+
+### 3.1 取内容 `GET /api/v1/objects/{id}/content`
+
+支持 `GET` 与 `HEAD`（`HEAD` 只回头不返体，用于客户端先拿大小与哈希）。
+
+成功响应 `200`，头如下，体是**流式返回的原始字节**（服务端 32 KB 缓冲循环读，4 GiB 文件也只占 32 KB 内存，不整份进内存）：
+
+| 响应头 | 值 | 说明 |
+|---|---|---|
+| `Content-Type` | `application/octet-stream` | 一律按二进制流给，不猜 MIME |
+| `Content-Length` | 磁盘文件的真实字节数 | 取磁盘 `Stat()`，**不是**元数据里的 `size`。两者不一致时以磁盘为准——客户端按这个头分配缓冲，给错会截断或挂死 |
+| `X-Content-SHA256` | 上传时算出的 SHA-256 | **不是下载时现算的**，见下 |
+| `Content-Disposition` | `attachment; filename*=UTF-8''<RFC 5987 编码>` | 中文与空格文件名不会被截断 |
+| `Cache-Control` | `no-store` | 内容可能被新版本替换，不该被中间层缓存 |
+
+**`X-Content-SHA256` 为什么用上传时的哈希而不是现算**：现算需要把流读两遍（一遍算哈希、一遍发字节）或整份缓存进内存，两者都和「流式不占内存」直接冲突。用上传时存下的值有一个额外好处：**若服务端磁盘文件在事后被篡改，客户端拿这个头一校验就会发现**——这正是想要的防篡改信号。
+
+#### 边界四态（冻结）
+
+| 情况 | 状态码 | 响应体 `error` |
+|---|---|---|
+| 对象存在、内容完好 | `200` | —（正常返回字节流） |
+| 对象不存在（从没有过，或属于别的用户） | `404` | `not_found` |
+| 对象已移入回收站（墓碑） | `410` | `object_tombstoned` |
+| 数据库有记录但磁盘文件缺失 | `500` | `content_missing` |
+
+**为什么墓碑用 `410 Gone` 而不是 `404`**：墓碑对象在数据库里查得到，只是内容不可下载。客户端据此能给出正确提示——「这个文件被移到回收站了，30 天内可以恢复」，而不是「文件不存在」让人以为被永久删除。`410` 的语义正是「曾经存在、现在不可用」。
+
+**为什么越权返回 `404` 而不是 `403`**：`403` 等于告诉对方「这个对象 ID 是有效的，只是不归你」，可以被用来枚举他人对象。越权与不存在返回完全相同，不给探测通道。
+
+**`500 content_missing` 不泄漏磁盘路径**：响应体是固定文案「该对象的内容文件在服务端缺失，请联系服务端维护者检查数据目录」，不含任何路径、`storage_key`、对象 ID 片段，长度也在 512 字节以内（测试有反向断言）。
+
+对应：`internal/api/download.go` 的 `handleDownloadContent`、`downloadService.Open`、`writeDownloadError`。
+
+---
+
+## 4. 元数据与生命周期端点
+
+### 4.1 文件夹与对象元数据（里程碑 4 已冻结）
+
+| 方法与路径 | 用途 |
+|---|---|
+| `GET /api/v1/folders` | 列出文件夹 |
+| `PUT /api/v1/folders/{id}` | 创建/更新文件夹；`sync_mode` 三态 `inherit` / `sync` / `localOnly`，非法值 `400 invalid_sync_mode` |
+| `GET /api/v1/objects?folder=<id>` | 列出对象；默认排除墓碑，`?include_tombstoned=true` 包含 |
+| `GET /api/v1/objects/{id}` | 查单个对象的元数据；响应含 `current_version_id`（客户端下一次上传要带的基线版本就是它） |
+| `PUT /api/v1/objects/{id}` | 创建/更新对象（直接写元数据，不走分块上传时用） |
+| `DELETE /api/v1/objects/{id}` | 置墓碑（不物理删除）；幂等，重复删返回 `already_tombstoned` |
+| `GET /api/v1/changelog?since=<seq>` | 增量拉取变更，`seq > since` 升序，响应含 `latest_seq` |
+| `GET /api/v1/devices` | 列出本账号设备 |
+| `DELETE /api/v1/devices/{id}` | 撤销设备；该设备已签发的令牌立即失效 |
+
+`GET /api/v1/objects/{id}` 响应 `200`：
+
+```json
+{
+  "object": {
+    "id": "obj_b1e8e2c28718b1171e7cfe51",
+    "logical_path": "/Documents/report.bin",
+    "name": "report.bin",
+    "current_version_id": "ver_7c1f0a4e9d2b6f8a3c5e1d0b9a8f7c6d",
+    "size": 300000,
+    "content_hash": "b2aa...",
+    "tombstoned": false,
+    "created_at": "...",
+    "updated_at": "..."
+  }
+}
+```
+
+| 情况 | 状态码 | 响应体 `error` |
+|---|---|---|
+| 对象存在 | `200` | — |
+| 对象不存在，或属于别的用户 | `404` | `not_found` |
+| 未带令牌或令牌失效 | `401` | `unauthorized` |
+
+**为什么越权返回 `404` 而不是 `403`**：与 3.1 同一理由——`403` 等于告诉对方「这个对象 ID 是有效的，只是不归你」，可以被用来枚举他人对象。
+
+**为什么这个端点只补字段、不改既有语义**：它返回的对象字段与 `GET /api/v1/objects` 列表里的是同一套（`objectView`），`current_version_id` 本来就在列表里，只是单对象查询此前没有端点。加这个端点只是把同一份数据换个取法，不引入新的字段语义。
+
+对应：`internal/api/metadata.go`、`internal/api/auth.go`。
+
+### 4.2 回收站恢复 `POST /api/v1/objects/{id}/restore`（里程碑 5）
+
+把墓碑对象从回收站恢复为可见。只清 `tombstoned_at`，**不改** `current_version_id` / `size` / `content_hash`——恢复的意思是「重新可见」，不是「回滚内容」。
+
+| 情况 | 状态码 | 响应体 `error` |
+|---|---|---|
+| 恢复成功 | `200` | —（响应体是恢复后的对象，`tombstoned=false`） |
+| 对象不存在，或属于别的用户 | `404` | `not_found` |
+| 对象当前不在回收站 | `409` | `already_active` |
+
+**为什么不在回收站时返回 `409` 而不是静默 `200`**：客户端收到 `200` 会以为这次调用真的改变了什么，之后按「刚恢复」的逻辑走；而对象本来就在，真实状态与它的判断不同步。`409` 让它知道手里的状态过期了，重新拉一次即可。恢复本身没有副作用，重复调用除了多一次查询外无害。
+
+恢复成功后写一条 `changelog.operation = restore`。之后该对象可正常下载（走 3.1）。
+
+对应：`internal/api/lifecycle_handlers.go` 的 `handleRestoreObject`、`internal/api/lifecycle.go` 的 `Lifecycle.Restore`、`internal/metadata/lifecycle.go` 的 `RestoreObject`。
+
+### 4.3 服务端自动执行的两件清理（非端点，无 HTTP 接口）
+
+这两件事**没有 API**，由服务端自己按规则执行；写在这里是因为它们会产生客户端可见的 `changelog` 记录，客户端必须认识这两个 `operation`。
+
+| 动作 | 触发 | 行为 | changelog `operation` |
+|---|---|---|---|
+| 版本裁剪 | 每次提交新版本后 | 每个对象保留最近 **5** 个版本；`objects.current_version_id` 指向的版本**永不删除**（恢复旧版本时它可能排在窗口外） | 每条 `prune`，`version_id` 指向被裁掉的那个版本（裁掉 N 个就写 N 条） |
+| 回收站清理 | 启动跑一次 + 每小时一次 | 墓碑超过 **30** 天（`tombstoned_at` 严格早于截止时刻；正好等于边界时刻的留库）的对象被物理删除：`objects` 行 + 全部 `object_versions` 行 + 全部磁盘内容文件 | 每个被清掉的对象一条 `purge` |
+
+**为什么 `prune` / `purge` 不复用 `delete`**：`delete` 表示「刚进回收站、还能恢复」，`prune` 是「旧版本被丢弃（对象还在）」，`purge` 是「物理删除、不可恢复」。三者客户端处置完全不同：看到 `delete` 去回收站找，看到 `prune` 只把那个版本从本地版本列表移除，看到 `purge` 要彻底从本地删掉。
+
+`changelog.operation` 的取值全集是 6 个：`create` / `update` / `delete` / `restore` / `prune` / `purge`。数据库层由 `migrations/0003_changelog_prune_purge.sql` 的 CHECK 约束限定。
+
+保留天数与版本数都可配置（`-retention-days` / `ARCHIVESYNC_RETENTION_DAYS`，默认 30；版本数固定 5，改它等于改产品规则）。配置为 `<= 0` 时服务启动直接失败，不会带着危险配置跑起来。
+
+对应：`internal/versioning/versioning.go` 的 `Plan`、`internal/metadata/lifecycle.go` 的 `PruneVersions` / `PurgeExpiredTombstones`、`internal/api/lifecycle.go` 的 `Prune` / `PurgeExpired`。
+
+---
+
+## 5. 错误码与 HTTP 状态码对照表
+
+本表由脚本扫描 `internal/api/*.go` 中全部 `errCode` 常量与 `writeJSON` 调用生成，与代码逐条对应。改代码必须同步改本表。
+
+**范围说明**：第 1–4 节描述已冻结的端点（认证、上传、下载、元数据、回收站恢复）。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
+
+| 错误码 | HTTP 状态 | 触发场景 | 定义位置 |
+|---|---|---|---|
+| `invalid_request` | `400` | 请求体不是合法 JSON、字段缺失或越界、路径缺 ID、`offset` 缺失或为负 | `auth.go:26` |
+| `invalid_pairing_code` | `401` | 配对码错误或已被使用（一次性） | `auth.go:27` |
+| `pairing_code_expired` | `401` | 配对码超过 TTL（默认 10 分钟） | `auth.go:28` |
+| `unauthorized` | `401` | 缺 Bearer 令牌、令牌无效/过期/所属设备已撤销 | `auth.go:29` |
+| `not_found` | `404` | 对象、会话、文件夹、设备不存在；越权访问他人对象也返回此码 | `auth.go:30` |
+| `internal_error` | `500` | 服务端内部错误（不泄漏原文） | `auth.go:31` |
+| `object_tombstoned` | `410` | 下载墓碑对象（已移入回收站） | `download.go:34` |
+| `content_missing` | `500` | 数据库有对象记录但磁盘内容文件缺失 | `download.go:38` |
+| `conflict` | `409` | 逻辑路径已被占用 | `metadata.go:32` |
+| `invalid_sync_mode` | `400` | `sync_mode` 不是 `inherit` / `sync` / `localOnly` | `metadata.go:33` |
+| `object_too_large` | `413` | 声明 `size` 超过 4 GiB | `uploads.go:27` |
+| `content_hash_mismatch` | `400` | 已接收字节流的 SHA-256 与声明不符 | `uploads.go:28` |
+| `offset_gap` | `409` | 请求 `offset` 大于服务端已接收字节数（中间有缺口） | `uploads.go:29` |
+| `chunk_too_large` | `413` | 单个分块超过 8 MiB | `uploads.go:30` |
+| `upload_closed` | `409` | 会话已提交完成，不能再传分块 | `uploads.go:31` |
+| `upload_expired` | `410` | 会话超过有效期（默认 24 小时） | `uploads.go:32` |
+| `incomplete_upload` | `400` | 已接收字节数与声明的 `size` 不符 | `uploads.go:33` |
+| `upload_aborted` | `410` | 会话已作废 | `uploads.go:34` |
+| `idempotency_conflict` | `409` | `idempotency_key` 已用于参数不同的会话 | `uploads.go:35` |
+| `base_version_conflict` | `409` | 基线版本已被其它设备的新版本覆盖（客户端手里的状态过期了） | `uploads.go:38` |
+| `invalid_base_version` | `400` | `base_version_id` 指向的版本不存在或不属于该对象 | `uploads.go:41` |
+| `already_active` | `409` | 恢复一个当前不在回收站的对象（客户端手里的状态过期了） | `lifecycle.go:27` |
+| `method_not_allowed` | `405` | 该端点不接受此 HTTP 方法；响应带 `Allow` 头 | `auth.go:199`（字面量，非常量） |
+| `too_many_requests` | `429` | 配对端点每 IP 60 秒滑动窗口超限（`verify` 10 次 / `request` 5 次）；响应带 `Retry-After` 头 | `ratelimit.go:40` |
+
+补充说明：
+
+- `401` 的两种细分（`invalid_pairing_code` / `pairing_code_expired`）只在 `pairing/verify` 出现；令牌失效一律是笼统的 `unauthorized`，不泄露原因。
+- `410` 有三个码（`object_tombstoned` / `upload_expired` / `upload_aborted`），语义都是「资源曾经存在、现在不可用」，但客户端处置不同：前者去回收站恢复，后两者重新创建上传会话。
+- `413` 有两个码（`object_too_large` / `chunk_too_large`），区别是整份文件超限还是单块超限。
+- 「客户端手里的状态过期了」这类语义有两个码：`base_version_conflict`（上传时基线版本被顶掉）和 `already_active`（恢复时对象已不在回收站）。两者都是 `409`，但处置不同：前者要重新拉最新版本再以冲突副本另传，后者重新拉一次对象状态即可。
+- `429` 只有一个码（`too_many_requests`），只出现在两个匿名配对端点，限流细节见第 0 节。
+
+---
+
+## 6. 孤儿临时文件回收与会话状态的关系
+
+服务端在 `tmp/` 目录下存放未提交的分块临时文件（`<uploadID>.part`）。进程被强杀或用户中途放弃时它们会残留，服务端会按以下规则回收：
+
+| 项 | 值 / 行为 |
+|---|---|
+| 回收阈值 | 最后修改时间超过 **24 小时**（`DefaultPartTTL`，与上传会话有效期 `metadata.DefaultUploadTTL` 对齐，测试交叉断言两者相等） |
+| 触发时机 | ① 进程启动时扫一次 ② 运行期间定时扫（间隔默认阈值的 1/4，即 6 小时） |
+| 扫描范围 | **仅 `tmp/` 目录，且仅 `.part` 后缀文件**。正式 `objects/` 区完全不在遍历范围内，非 `.part` 文件也不碰 |
+| 与 DB 的关系 | **只删磁盘文件，不动 `upload_sessions` 表任何一行** |
+
+**为什么回收不动数据库行**：会话状态由会话过期语义管理（超期 complete 返回 `410 upload_expired`，作废返回 `410 upload_aborted`）。若回收顺手删掉会话行，客户端拿着会话 ID 来续传会拿到 `404 not_found`——而正确语义是 `410 gone`。两者对客户端的处置完全不同：`404` 意味着「这个会话从未存在，确认一下是不是传错服务器了」，`410` 意味着「重新建一个会话再传」。
+
+由此产生一个**可接受的状态**：会话 `status=open`，但磁盘上对应的 `.part` 已被回收。客户端此时的行为：
+
+- 用 `offset=0` 重传 → 服务端重建临时文件正常接收。
+- 用中间的 `offset` 续传 → 服务端 `received` 为 0，返回 `409 offset_gap`，客户端按契约回到 `offset=0` 重传即可。
+
+服务端会在回收后报告计数（`Scanned` / `Removed` / `Skipped` / `BytesFreed`），运维据此确认回收真的在跑。
+
+对应：`internal/storage/reclaim.go`。
+
+---
+
+## 7. 未覆盖
+
+- **Range / `206 Partial Content` / `Accept-Ranges`**：断点续传下载未实现。iOS 端若要做断点下载需另开卡。
+- **`ETag` / `If-None-Match` / `304`**：条件请求未实现。
+- **带宽限速**：未实现。
+- **客户端侧的冲突解决**：服务端只负责回答「这次改动有没有冲突」（2.3）。**客户端**怎么把冲突副本造出来、怎么命名、怎么提示用户，属客户端工程，本文档不含。服务端侧的动作只有一件：冲突时不落库、不落盘，让客户端重传。
+- **同步调度（什么时候拉变更、什么时候推）**：属里程碑 5 的剩余部分，本文档不含。
+- **客户端主动触发的版本裁剪 / 回收站清理**：当前两者都只由服务端自动执行（见 4.3），没有「立即清理」的 HTTP 端点。
+- **版本列表查询端点**：`object_versions` 目前只能通过 `GET /api/v1/changelog` 间接看到；独立的「列出某对象的全部版本」端点尚未定义。
+
+---
+
+## 附：本文档与实现的对应关系
+
+| 本文档章节 | 实现文件 |
+|---|---|
+| 0 认证（含配对限流、令牌 TTL 配置） | `internal/api/auth.go`、`internal/api/ratelimit.go`、`internal/auth/auth.go`、`internal/metadata/auth_store.go`、`cmd/archivesync/ttl.go` |
+| 1 错误格式 | `internal/api/auth.go` 的 `errorBody`、各 `writeXxxError` |
+| 2.1 开会话 | `internal/api/uploads.go` 的 `handleCreateUpload`、`uploadService.Create` |
+| 2.2 传分块 | `internal/api/uploads.go` 的 `handleAppendUpload`、`internal/storage/upload.go` 的 `AppendChunk` |
+| 2.3 提交（含冲突检测） | `internal/api/uploads.go` 的 `uploadService.Complete`、`internal/metadata/upload_store.go` 的 `CompleteUploadSession` / `CheckBaseVersion` / `checkBaseVersionTx` / `compareCurrentVersion` |
+| 3 下载 | `internal/api/download.go` |
+| 4.1 元数据（含 `GET /objects/{id}`） | `internal/api/metadata.go` |
+| 4.2 回收站恢复 | `internal/api/lifecycle_handlers.go`、`internal/api/lifecycle.go`、`internal/metadata/lifecycle.go` |
+| 4.3 自动清理 | `internal/versioning/versioning.go`、`internal/metadata/lifecycle.go`、`internal/api/lifecycle.go` |
+| 5 错误码表 | `internal/api/{auth,metadata,uploads,download,lifecycle,ratelimit}.go` |
+| 6 临时文件回收 | `internal/storage/reclaim.go` |

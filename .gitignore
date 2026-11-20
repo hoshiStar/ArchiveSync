@@ -1,0 +1,37 @@
+# ArchiveSync 版本库排除清单
+# 当前工作区还不是 git 仓库；本文件是防御性准备，避免将来 git init 后
+# 把 700MB 以上的工具链和本机运行数据提交进版本库。
+
+# 自备的 Go 工具链（解压即用，约 726 MB：go 236MB + gopath 326MB + gocache 165MB）
+.toolchain/
+
+# 服务端运行数据目录（SQLite 库文件与其 WAL/SHM 旁路文件都落在这里）
+server/data/
+
+# 任何位置出现的 SQLite 数据库与旁路文件（含测试临时库、手工验证留下的库）
+*.db
+*.db-shm
+*.db-wal
+
+# 操作系统生成的缩略图/元数据文件
+.DS_Store
+Thumbs.db
+
+# DSH 会话交接上下文包：DSH 自动 dump 的运行态产物，文件名带时间戳、随会话恢复与交接反复生成，属临时产物不入版本库
+docs/HANDOFF-*.md
+
+# Xcode / Swift Package 产物（Task #16：client/ 客户端工程）
+# Xcode 缓存与构建目录
+DerivedData/
+# Xcode 用户态工作区状态（个人面板布局、断点等，不共享）
+xcuserdata/
+*.xcuserdata
+# Swift Package 构建产物（.build/ 或 build/，Mac 上 swift build 生成）
+.build/
+build/
+# Playgrounds 与 Xcode 工作区临时文件
+*.xcplaygroundpage
+*.xcresult
+# macOS 文件包内目录（.app/.framework 通常只存在于 DerivedData，防御性排除）
+*.app
+*.dSYM

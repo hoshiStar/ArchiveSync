@@ -1,0 +1,74 @@
+# ArchiveSync 客户端真机收口清单
+
+> ⚠️ **未经 Mac 编译验证。** 本仓库在 Windows 侧编写（无 Xcode/Swift 工具链），本清单是可照做的交付模板，不是已执行结果。Mac + Xcode 编译与真机运行属真机收口步骤；收口前不要在真机装载真实数据或做同步验收。
+
+依据：设计文档第 14 节第 9 条（免费 Apple ID 个人签名，§14.9）、第 13 节支持矩阵（§13，文档 L337）与验收断言 #9（L308）、验证环境清单交付物（L338）。技术方案见 [`tech-spec.md`](tech-spec.md) §5.2（内部 CA 证书信任 / ATS 论证），UI 走查见 [`ui-spec.md`](ui-spec.md)。
+
+本清单分四段：**编译 → 签名 → 侧载 → 验收走查**，最后附**验证环境清单**（交付物，填写位待补）。
+
+---
+
+## 一、编译（Mac + Xcode）
+
+- [ ] 取代码：把整个 `client/ArchiveSync/` 目录同步到 Mac（保持目录结构）。
+- [ ] Xcode → File → Open… → 选中 `ArchiveSync/Package.swift`（不是目录）→ Open as Package。本项目零第三方依赖，无需网络拉包。
+- [ ] 若报 swift-tools 版本不符：按 `client/README.md` 第 3 步把 `Package.swift` 首行 `// swift-tools-version:5.9` 改为本机 Xcode 支持的版本（5.7 及以上均可），其余不动。
+- [ ] ⌘B 编译零错误（Windows 侧已完成静态自查，但 Swift 类型检查以 Mac 编译器为准）。
+- [ ] 模拟器启动到 RootView（四页签可见）。
+- [ ] （推荐）首次编译通过后按 `client/README.md` 第 4 步改挂正式 `ArchiveSync.xcodeproj`，便于后续真机签名与归档。本仓库不预置 `.xcodeproj`（理由见 tech-spec §6）。
+
+## 二、签名（免费 Apple ID 个人签名）
+
+对齐设计文档第 14 节第 9 条：**Human 已答复没有付费开发者账号**，采用免费 Apple ID 个人签名真机侧载，不做 TestFlight / App Store。
+
+- [ ] Xcode → Settings → Accounts → 登录 Apple ID（**免费即可**，Personal Team，无需 $99/年付费会员）。
+- [ ] Signing & Capabilities → Team 选 **Personal Team**。
+- [ ] Bundle Identifier 改为全设备唯一值（如 `com.<你的名字>.archivesync`），避免与真机上其他 App 冲突。
+- [ ] 确认未启用需要付费资格的能力（Push Notifications、App Groups、iCloud 等 MVP 均不需要）。
+- [ ] **7 天重签提醒**：免费个人签名 7 天过期，到期后 App 无法启动；每 7 天需用数据线连 Mac 重新 ⌘R 签名安装一次（数据不丢，签名只影响启动）。在日历设一个 7 天周期提醒。
+- [ ] 后续可选升级（不在 MVP）：购买 $99/年付费会员可换 1 年有效期签名并启用 TestFlight / Ad Hoc，免去每 7 天重签。
+
+## 三、侧载（装到两台自有真机）
+
+- [ ] 真机用数据线连接 Mac；首次连接时在手机上点「信任此电脑」。
+- [ ] 选真机 destination → ⌘R 安装运行。
+- [ ] 手机上：设置 → 通用 → VPN与设备管理（旧系统为「描述文件与设备管理」）→ 信任该开发者证书。
+- [ ] 首次连接服务器时按引导页两步信任内部 CA：①安装 Caddy Local Authority 根证书描述文件；②在「证书信任设置」里开启对该根证书的完全信任（两步缺一不可，见 `server/deploy/README.md` §7.5 与 tech-spec §5.2）。
+- [ ] ATS 论证实测：不配置 `NSAppTransportSecurity` 例外的前提下，能向已信任内部 CA 的服务器成功发起 `/healthz` 预检（tech-spec §5.2；若被 ATS 拦截，再按其预案加 `NSExceptionDomains`，属真机验证项）。
+- [ ] 分别对 **iPhone（iOS 27）** 与 **iPad Air 2（iPadOS 15.8.2）** 各完成一次安装与信任。
+
+## 四、验收走查（对齐设计文档 L337 支持矩阵）
+
+在 **iPhone（iOS 27）** 与 **iPad Air 2（iPadOS 15.8.2）** 两台实测设备上，逐项确认下列四步全部走通（App 最低部署目标 iOS/iPadOS 15.0）：
+
+| # | 走查项 | iPhone（iOS 27） | iPad Air 2（iPadOS 15.8.2） |
+| --- | --- | --- | --- |
+| 1 | 本地文件操作（导入 / 浏览 / 打开 / 删除 / 恢复） | [ ] | [ ] |
+| 2 | 配对连接（服务器地址 + 8 位配对码 + 证书信任两步后连上） | [ ] | [ ] |
+| 3 | 上传下载（选中文件上传、从服务端下载，内容一致） | [ ] | [ ] |
+| 4 | 冲突保留（同一基线两设备并发改同名文件，冲突副本保留、两份不丢） | [ ] | [ ] |
+
+**iPad Air 2 真机安装冒烟**（设计文档 L337 列为里程碑 2 前置项，分发改免费签名后不再受 TestFlight iOS 16+ 限制）：
+
+- [ ] 安装成功（能装上并出现在主屏幕）
+- [ ] 启动成功（能打开、不闪退）
+- [ ] 浏览文件列表成功（进入文件页能看到列表 / 空态）
+
+**旧设备专项**（设计文档 §13 风险项）：iPad Air 2 硬件较老，额外确认大文件传输与长列表滚动可用，不承诺与新机型同等的后台调度频率。
+
+---
+
+## 五、验证环境清单（交付物，对齐 L308 / L338）
+
+> 填写位待 Human / 真机收口执行人补齐；补齐后本清单即为设计文档 L338 所述「里程碑交付物」。
+
+| 项 | 要求 | 填写位 |
+| --- | --- | --- |
+| Mac | 能运行下列 Xcode 并用数据线连接两台真机 | 待填（机型 / macOS 版本） |
+| Xcode | 需支持 iOS 15 部署目标并能打开 swift-tools 5.9 的 Swift Package（5.7+ 均可）；实测参考环境 Xcode 27（支持 iOS 15–27 部署目标区间） | 待填（本机 Xcode 版本） |
+| 开发者账号 | **无付费账号**（Human 已答复）→ 免费 Apple ID 个人签名（Personal Team），7 天重签；不走 TestFlight / App Store | 待填（用于签名的 Apple ID，可留邮箱前缀） |
+| 真机 1 | iPhone，iOS 27 | UDID：待填 ｜ 实际系统版本：待填 |
+| 真机 2 | iPad Air 2，iPadOS 15.8.2（该机型系统上限） | UDID：待填 ｜ 实际系统版本：待填 |
+| 重签提醒 | 免费签名 7 天过期，每 7 天重签重装一次 | 已设日历提醒：[ ] |
+
+> UDID 获取：Xcode → Window → Devices and Simulators → 选中设备 → Identifier 字段；真机需在「信任此电脑」后可见。

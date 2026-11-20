@@ -1,0 +1,908 @@
+// SyncEngine.swift — 同步引擎（Task #18 实现；tech-spec §3 全流程）。
+//
+// 五步增量同步循环（tech-spec §3.1）：
+// ① 前置检查：已配置服务器且令牌有效（未配对静默返回）；NSLock 防重入。
+// ② 拉增量：GET /api/v1/changelog?since=<lastSeq>&limit=100，循环到空批或追平
+//    latest_seq；每条变更应用成功后才推进游标（失败即停，下轮同 since 重放）。
+// ③ 合并待办：扫本地待上传（syncEnabled 目录、queuedUpload 态、带 base_version_id）。
+// ④ 传输：并发 ≤ maxConcurrentTransfers(3)（分批并发、批间屏障）。
+// ⑤ 提交基线：currentVersionID ← 响应 current_version_id、lastSyncedHash ← content_hash。
+//
+// 冲突处置（tech-spec §3.2 五步；409 base_version_conflict）：
+// 不覆盖服务端版本；ConflictCopyNaming.makeConflictCopyName 生成
+// `<原名>（冲突-<设备>-yyyyMMdd-HHmmss）<扩展名>` 副本另传（新对象、无基线、
+// 新幂等键）；原文件基线更新为服务端最新并排队下载胜者版本；两份都保留。
+//
+// ⚠️ 本源码未经 Mac 编译验证（Task #18）。
+
+import Foundation
+import CoreData
+
+final class SyncEngine {
+    static let shared = SyncEngine()
+
+    /// 传输并发上限（设计文档 §14.7 冻结初值 3）。
+    static let maxConcurrentTransfers = 3
+
+    /// 最近一轮同步的错误摘要（UI 侧只读；nil = 上轮成功或从未跑过）。
+    private(set) var lastSyncError: String?
+    /// 401 后置位：令牌失效，需要重新配对（ui-spec §1 全局处置）。
+    private(set) var needsReauthentication = false
+
+    private let lock = NSLock()
+    private var syncing = false
+
+    // 暂停/取消意图（Task #19；C1/C2 任务页操作入口）。
+    // shouldContinue 闭包在每个分块间隙被查询（TransferCoordinator.upload 不读库不碰 UI）。
+    private let intentLock = NSLock()
+    private var pausedFileIDs: Set<UUID> = []
+    private var cancelledFileIDs: Set<UUID> = []
+
+    /// 依赖注入（默认单例组合；测试可替换）。
+    private let api: APIClient
+    private let store: PersistenceController
+
+    init(api: APIClient = .shared, store: PersistenceController = .shared) {
+        self.api = api
+        self.store = store
+    }
+
+    // MARK: - 入口
+
+    /// 同步触发时机：前台激活 / 手动「立即同步」/ 后台调度窗口（设计文档 §14.10）。
+    /// 未配置服务器或未登录时静默返回（本地功能不受影响，设计文档 §1 本地优先）。
+    func syncIfNeeded() async {
+        guard lock.try() else { return } // 已在同步：跳过本轮（防重入）
+        defer { lock.unlock() }
+        guard api.config != nil, api.tokenProvider?() != nil else { return }
+
+        do {
+            try await runSyncCycle()
+            lastSyncError = nil
+        } catch let APIClientError.http(err, code) {
+            if code == 401 {
+                // 契约 §0：令牌失效不区分原因，处置统一为重新配对。
+                needsReauthentication = true
+                lastSyncError = "连接已失效，需要重新配对"
+            } else {
+                lastSyncError = describe(error: err, statusCode: code)
+            }
+        } catch {
+            lastSyncError = describe(error: error, statusCode: nil)
+        }
+    }
+
+    /// 中文化错误摘要（ui-spec §11 文案纪律：发生了什么 + 影响 + 下一步）。
+    private func describe(error: Error, statusCode: Int?) -> String {
+        switch error {
+        case TransferError.sizeLimitExceeded:
+            return "文件超过 4 GiB 上限，未上传"
+        case TransferError.fileUnreadable:
+            return "本地文件无法读取，请检查文件是否仍存在"
+        case TransferError.unrecoverableOffset:
+            return "上传进度无法恢复，将从头上传（稍后自动重试）"
+        case TransferError.sessionRebuildExhausted:
+            return "上传会话过期且重建失败，稍后自动重试"
+        case TransferError.hashMismatchAfterComplete:
+            return "服务端校验内容不一致，将重算哈希后重传"
+        case TransferError.downloadHashMismatch:
+            return "下载内容校验失败，已丢弃未落盘"
+        case TransferError.cancelled:
+            // 暂停/取消是 UI 主动行为，uploadOne 的 cancelled 分支已单独落库，
+            // 走到 describe 说明意图在落库后被清除——按可恢复提示处理。
+            return "任务已按你的操作停止，可从任务列表继续"
+        case APIClientError.certificateUntrusted:
+            return "服务器证书未受信任，请先完成证书信任设置"
+        case APIClientError.offline:
+            return "网络不可用，本地文件不受影响，联网后自动继续"
+        case APIClientError.timeout:
+            return "连接超时，稍后自动重试"
+        case APIClientError.decodeFailed:
+            return "服务端响应格式异常"
+        case APIClientError.http(let err, _):
+            return err.message
+        }
+        if statusCode == 429 {
+            return "服务器请求过于频繁，稍后自动重试"
+        }
+        return "同步出现问题，稍后自动重试"
+    }
+
+    /// 重新配对成功后调用：清除令牌失效标志（UI 引导流程回主界面时触达）。
+    func clearReauthentication() {
+        needsReauthentication = false
+    }
+
+    // MARK: - 五步循环
+
+    private func runSyncCycle() async throws {
+        let ctx = store.newBackgroundContext()
+
+        // ②'' 失败重试：上轮失败的 error 态任务重新入队（网络恢复后待办任务可继续）。
+        try await SyncStore.perform(ctx) {
+            try SyncStore.retryFailed(in: $0)
+        }
+
+        // ②' 目录对账先行：changelog 里 object 变更 materialize 时需要目录已就位
+        //    （GET /folders 全量对账 + 三态重算，tech-spec §3.1）。
+        let folders = try await api.requestJSON(expect: FoldersResponse.self,
+                                                path: APIEndpoints.folders,
+                                                method: "GET",
+                                                token: true)
+        try await SyncStore.perform(ctx) {
+            try SyncStore.reconcileFolders(server: folders.folders, in: $0)
+        }
+
+        // ② 拉增量 + 应用（逐条应用成功才推进游标；失败即停本轮）。
+        try await pullAndApplyChanges(ctx: ctx)
+
+        // ③ 收集待上传（带 base_version_id 基线）。
+        let uploads = try await SyncStore.perform(ctx) {
+            try SyncStore.pendingUploadCandidates(in: $0)
+        }
+
+        // ④ 传输：分批并发（批内 ≤3、批间屏障；守住冻结并发上限）。
+        var batch = [PendingUpload]()
+        for candidate in uploads {
+            batch.append(candidate)
+            if batch.count == Self.maxConcurrentTransfers {
+                try await runUploadBatch(batch, ctx: ctx)
+                batch.removeAll()
+            }
+        }
+        if !batch.isEmpty {
+            try await runUploadBatch(batch, ctx: ctx)
+        }
+
+        // ④' 下载（queuedDownload 态；同样分批并发）。
+        let downloads = try await SyncStore.perform(ctx) {
+            // G-2：下载无 Range，暂停=挂起调度（意图集合在本引擎内，跳过暂停行）。
+            try SyncStore.pendingDownloads(in: $0).filter { !hasPauseOrCancelIntent($0.fileID) }
+        }
+        var dbatch = [PendingDownload]()
+        for d in downloads {
+            dbatch.append(d)
+            if dbatch.count == Self.maxConcurrentTransfers {
+                try await runDownloadBatch(dbatch, ctx: ctx)
+                dbatch.removeAll()
+            }
+        }
+        if !dbatch.isEmpty {
+            try await runDownloadBatch(dbatch, ctx: ctx)
+        }
+    }
+
+    // MARK: - 第②步：拉增量并应用
+
+    private func pullAndApplyChanges(ctx: NSManagedObjectContext) async throws {
+        var since = try await SyncStore.perform(ctx) {
+            try SyncStore.loadCursorState(in: $0).lastSeq
+        }
+        var guardCounter = 0
+        while true {
+            guardCounter += 1
+            if guardCounter > 1000 { break } // 极端积压护栏：单轮最多 1000 批（10 万条）
+
+            // GET /api/v1/changelog?since=<seq>&limit=100（服务端默认 100、上限 500）。
+            let path = "\(APIEndpoints.changelog)?since=\(since)&limit=100"
+            let page = try await api.requestJSON(expect: ChangelogResponse.self,
+                                                 path: path,
+                                                 method: "GET",
+                                                 token: true)
+
+            for change in page.changes {
+                try await applyOne(change, ctx: ctx)
+                // 游标逐条推进（每条一个事务；崩溃后从该条重放，幂等安全）。
+                try await SyncStore.perform(ctx) {
+                    try SyncStore.advanceCursor(in: $0, to: change.seq, latestSeq: page.latestSeq)
+                }
+            }
+
+            since = page.changes.last?.seq ?? since
+            // 追平判断：空批或已到 latest_seq（latest_seq 只做追平判断，不推进游标）。
+            if page.changes.isEmpty || since >= page.latestSeq { break }
+        }
+    }
+
+    /// 应用单条变更（六种 operation × 三种 entity 的路由）。
+    private func applyOne(_ change: ChangeView, ctx: NSManagedObjectContext) async throws {
+        switch change.entityType {
+        case "object":
+            // create/update 预取对象快照（materialize 需要真实字段与基线）；
+            // delete/restore/purge/prune 不需要快照（store 按既有本地行处置）。
+            var snapshot: ObjectView?
+            if change.operation == "create" || change.operation == "update" {
+                let resp = try await api.requestJSON(expect: ObjectGetResponse.self,
+                                                     path: APIEndpoints.object(change.entityId),
+                                                     method: "GET",
+                                                     token: true)
+                snapshot = resp.object
+            }
+            // Task #19 修复（白砚顺手项）：create/update 直接复用快照的 folderId 解析
+            // 本地目录，不再对同一对象重复 GET /objects/{id}；
+            // delete/restore/purge 按既有本地行处置，不需要目录归属（传 nil）。
+            var folderID: UUID?
+            if let remoteFolderID = snapshot?.folderId {
+                folderID = try await SyncStore.perform(ctx) {
+                    try SyncStore.folder(byRemoteID: remoteFolderID, in: $0)?.id
+                }
+            }
+            let diskPath: String? = try await SyncStore.perform(ctx) {
+                try SyncStore.applyObjectChange(view: change,
+                                                object: snapshot,
+                                                folderID: folderID,
+                                                in: $0)
+            }
+            if let relative = diskPath {
+                // purge：彻底删除本地副本（盘上文件一并删；行已在 store 内删）。
+                try? FileManager.default.removeItem(at: SyncStore.resolveLocalURL(relative))
+            }
+        case "folder":
+            // ChangeView 不带 name/sync_mode：目录树靠每轮全量对账（runSyncCycle ②'），
+            // folder 级变更条目本身只推动游标。
+            break
+        case "version":
+            // create/update = 新版本（object 行承载基线，无需动作）；
+            // prune = 服务端裁剪旧版本（本地无版本历史，tech-spec §4.2；G-1 缺口）。
+            break
+        default:
+            break // 未知 entity_type 向前兼容：不动本地，游标照常推进
+        }
+    }
+
+    // MARK: - 第③④⑤步：上传批次（含冲突处置）
+
+    private func runUploadBatch(_ batch: [PendingUpload], ctx: NSManagedObjectContext) async throws {
+        await withThrowingTaskGroup(of: Void.self) { group in
+            for candidate in batch {
+                group.addTask {
+                    try await self.uploadOne(candidate, ctx: ctx)
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    private func uploadOne(_ candidate: PendingUpload, ctx: NSManagedObjectContext) async throws {
+        let fileURL = SyncStore.resolveLocalURL(candidate.localURL)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            try await SyncStore.perform(ctx) {
+                try SyncStore.markTaskFailed(fileID: candidate.fileID,
+                                             message: "本地文件无法读取，请检查文件是否仍存在",
+                                             in: $0)
+            }
+            return
+        }
+
+        // 哈希：优先用落库值；缺失则流式计算并落库（大文件纪律：不整读入内存）。
+        var hash = candidate.contentHash
+        if hash == nil || hash?.isEmpty == true {
+            let computed = try ContentHasher.sha256Hex(of: fileURL)
+            try await SyncStore.perform(ctx) {
+                if let f = try SyncStore.fileItem(id: candidate.fileID, in: $0) {
+                    f.contentHash = computed
+                    try $0.save()
+                }
+            }
+            hash = computed
+        }
+        guard let contentHash = hash, !contentHash.isEmpty else {
+            try await SyncStore.perform(ctx) {
+                try SyncStore.markTaskFailed(fileID: candidate.fileID, message: "无法计算文件哈希", in: $0)
+            }
+            return
+        }
+
+        let plan = UploadPlan(objectId: candidate.remoteObjectID,
+                              folderId: candidate.remoteFolderID,
+                              logicalPath: candidate.logicalPath,
+                              name: candidate.name,
+                              size: candidate.size,
+                              contentHash: ContentHasher.normalized(contentHash),
+                              idempotencyKey: candidate.idempotencyKey,
+                              baseVersionId: candidate.baseVersionId)
+
+        try await SyncStore.perform(ctx) {
+            try SyncStore.markTaskRunning(fileID: candidate.fileID, in: $0)
+        }
+
+        do {
+            let resp = try await TransferCoordinator.upload(plan,
+                                                            at: fileURL,
+                                                            api: api,
+                                                            shouldContinue: { [weak self] in
+                                                                guard let self else { return true }
+                                                                return !self.hasPauseOrCancelIntent(candidate.fileID)
+                                                            },
+                                                            onProgress: { offset in
+                                                                Task {
+                                                                    try? await SyncStore.perform(ctx) {
+                                                                        try SyncStore.updateTaskProgress(
+                                                                            fileID: candidate.fileID,
+                                                                            byteOffset: offset,
+                                                                            in: $0)
+                                                                    }
+                                                                }
+                                                            })
+            // ⑤ 提交基线：currentVersionID ← current_version_id；lastSyncedHash ← content_hash。
+            try await SyncStore.perform(ctx) {
+                try SyncStore.commitUploadSuccess(fileID: candidate.fileID,
+                                                  objectID: resp.object.id,
+                                                  currentVersionId: resp.object.currentVersionId ?? resp.version.id,
+                                                  contentHash: resp.object.contentHash,
+                                                  in: $0)
+            }
+        } catch TransferError.baseVersionConflict {
+            // 409 base_version_conflict：不覆盖服务端，转冲突五步（tech-spec §3.2）。
+            try await resolveUploadConflict(candidate: candidate, fileURL: fileURL, contentHash: contentHash, ctx: ctx)
+        } catch TransferError.cancelled {
+            // 暂停/取消（ui-spec §6.2）：分块间隙退出，落库处置归这里。
+            // 暂停：byteOffset 已由 onProgress 落库，回 queuedUpload（恢复=引擎同幂等键续传）；
+            // 取消：意图作废，任务置 done、状态回 localOnly（服务端 .part 由 24h 回收，无需通知）。
+            let wasCancelled = isCancelledIntent(candidate.fileID)
+            try await SyncStore.perform(ctx) {
+                if wasCancelled {
+                    try SyncStore.markUploadCancelled(fileID: candidate.fileID, in: $0)
+                } else {
+                    try SyncStore.setFileItemStatus(fileID: candidate.fileID,
+                                                    status: SyncStatus.queuedUpload.rawValue,
+                                                    in: $0)
+                }
+            }
+            clearIntent(fileID: candidate.fileID)
+        } catch TransferError.hashMismatchAfterComplete {
+            // 400 content_hash_mismatch：重算哈希、换新幂等键（参数变）整段重传一次。
+            let recomputed = try ContentHasher.sha256Hex(of: fileURL)
+            try await SyncStore.perform(ctx) {
+                try SyncStore.swapTaskIdempotencyKey(fileID: candidate.fileID, in: $0)
+                if let f = try SyncStore.fileItem(id: candidate.fileID, in: $0) {
+                    f.contentHash = recomputed
+                    try $0.save()
+                }
+            }
+            let freshKey = try await SyncStore.perform(ctx) {
+                try SyncStore.activeTask(forFileID: candidate.fileID, in: $0)?.idempotencyKey.uuidString
+                    ?? candidate.idempotencyKey
+            }
+            let finalPlan = UploadPlan(objectId: candidate.remoteObjectID,
+                                       folderId: candidate.remoteFolderID,
+                                       logicalPath: candidate.logicalPath,
+                                       name: candidate.name,
+                                       size: candidate.size,
+                                       contentHash: recomputed,
+                                       idempotencyKey: freshKey,
+                                       baseVersionId: candidate.baseVersionId)
+            let resp = try await TransferCoordinator.upload(finalPlan, at: fileURL, api: api, onProgress: { _ in })
+            try await SyncStore.perform(ctx) {
+                try SyncStore.commitUploadSuccess(fileID: candidate.fileID,
+                                                  objectID: resp.object.id,
+                                                  currentVersionId: resp.object.currentVersionId ?? resp.version.id,
+                                                  contentHash: resp.object.contentHash,
+                                                  in: $0)
+            }
+        } catch {
+            try await SyncStore.perform(ctx) {
+                try SyncStore.markTaskFailed(fileID: candidate.fileID,
+                                             message: describe(error: error, statusCode: nil),
+                                             in: $0)
+            }
+        }
+    }
+
+    // MARK: - 冲突五步（409 base_version_conflict；tech-spec §3.2 + ui-spec §7.1）
+
+    private func resolveUploadConflict(candidate: PendingUpload,
+                                       fileURL: URL,
+                                       contentHash: String,
+                                       ctx: NSManagedObjectContext) async throws {
+        // ① 重拉对象取服务端最新状态（先提交成功方保留原名；服务端胜者版本不动）。
+        guard let remoteObjectID = candidate.remoteObjectID else { return } // 新对象不会有基线冲突
+        let serverObject: ObjectView
+        do {
+            let resp = try await api.requestJSON(expect: ObjectGetResponse.self,
+                                                 path: APIEndpoints.object(remoteObjectID),
+                                                 method: "GET",
+                                                 token: true)
+            serverObject = resp.object
+        } catch APIClientError.http(_, 404) {
+            // 对象已不存在（删除竞态）：本地改为全新对象上传（无基线）即可。
+            try await SyncStore.perform(ctx) {
+                let s = try SyncStore.ensureSyncState(forFileID: candidate.fileID, in: $0)
+                s.remoteObjectID = nil
+                s.currentVersionID = nil
+                s.syncStatus = SyncStatus.queuedUpload.rawValue
+                try $0.save()
+            }
+            return
+        }
+
+        // ② 冲突副本名：<原名>（冲突-<设备>-yyyyMMdd-HHmmss）<扩展名>（设备本地时区）。
+        let deviceName = (try await SyncStore.perform(ctx) {
+            SyncStore.deviceDisplayName(in: $0)
+        }) ?? "设备"
+        let copyName = ConflictCopyNaming.makeConflictCopyName(originalName: candidate.name,
+                                                               deviceName: deviceName)
+        let parentRelative = (candidate.localURL as NSString).deletingLastPathComponent
+        let copyRelative = parentRelative.isEmpty ? copyName : parentRelative + "/" + copyName
+
+        // ③ 磁盘复制原内容为副本（copy 语义；原件保留在原路径）。
+        try LocalStorageManager.copyItem(at: fileURL,
+                                         to: SyncStore.resolveLocalURL(copyRelative))
+
+        // ④ 登记副本为独立本地文件（新 fileID、无基线、新幂等键）+
+        //    原文件基线更新为服务端最新、排队下载胜者版本（两份都保留）。
+        //    副本挂在与原文件同一个本地目录下。
+        let registration = try await SyncStore.perform(ctx) {
+            guard let original = try SyncStore.fileItem(id: candidate.fileID, in: $0),
+                  let realFolderID = original.folderID else {
+                throw SyncStoreError.entityMissing
+            }
+            let reg = try SyncStore.registerConflictCopy(name: copyName,
+                                                         relativePath: copyRelative,
+                                                         folderID: realFolderID,
+                                                         size: candidate.size,
+                                                         contentHash: ContentHasher.normalized(contentHash),
+                                                         in: $0)
+            try SyncStore.markConflictOriginal(fileID: candidate.fileID, serverObject: serverObject, in: $0)
+            return reg
+        }
+
+        // ⑤ 副本作为独立新对象上传：新 logical_path（目录不变、文件名=副本名）、
+        //    无 baseVersionId、新幂等键。同秒同名撞车 → 409 conflict → 任务失败提示改名。
+        let copyLogicalPath = parentFolderLogicalPath(of: candidate.logicalPath) + "/" + copyName
+        let copyPlan = UploadPlan(objectId: nil,
+                                  folderId: candidate.remoteFolderID,
+                                  logicalPath: copyLogicalPath,
+                                  name: copyName,
+                                  size: candidate.size,
+                                  contentHash: ContentHasher.normalized(contentHash),
+                                  idempotencyKey: registration.idempotencyKey,
+                                  baseVersionId: nil)
+        do {
+            let resp = try await TransferCoordinator.upload(copyPlan,
+                                                            at: SyncStore.resolveLocalURL(copyRelative),
+                                                            api: api,
+                                                            onProgress: { _ in })
+            try await SyncStore.perform(ctx) {
+                try SyncStore.commitUploadSuccess(fileID: registration.fileID,
+                                                  objectID: resp.object.id,
+                                                  currentVersionId: resp.object.currentVersionId ?? resp.version.id,
+                                                  contentHash: resp.object.contentHash,
+                                                  in: $0)
+            }
+        } catch {
+            try await SyncStore.perform(ctx) {
+                try SyncStore.markTaskFailed(fileID: registration.fileID,
+                                             message: describe(error: error, statusCode: nil),
+                                             in: $0)
+            }
+        }
+    }
+
+    /// 从 logical_path 取父目录部分（"docs/报告.pdf" → "docs"；根级返回空串）。
+    private func parentFolderLogicalPath(of logicalPath: String) -> String {
+        guard let idx = logicalPath.lastIndex(of: "/") else { return "" }
+        return String(logicalPath[logicalPath.startIndex..<idx])
+    }
+
+    // MARK: - 下载批次
+
+    private func runDownloadBatch(_ batch: [PendingDownload], ctx: NSManagedObjectContext) async throws {
+        await withThrowingTaskGroup(of: Void.self) { group in
+            for d in batch {
+                group.addTask {
+                    do {
+                        let destination = SyncStore.resolveLocalURL(d.localURL)
+                        let result = try await TransferCoordinator.download(objectID: d.remoteObjectID,
+                                                                            to: destination,
+                                                                            api: self.api,
+                                                                            onProgress: { _ in })
+                        try await SyncStore.perform(ctx) {
+                            try SyncStore.commitDownloadSuccess(fileID: d.fileID,
+                                                                serverHash: result.hash,
+                                                                size: result.size,
+                                                                in: $0)
+                        }
+                    } catch {
+                        try? await SyncStore.perform(ctx) {
+                            try SyncStore.markDownloadFailed(fileID: d.fileID,
+                                                             message: self.describe(error: error, statusCode: nil),
+                                                             in: $0)
+                        }
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    // MARK: - 冲突处置占位保留（骨架公开签名；内部已由 resolveUploadConflict 承接）
+
+    /// 兼容 #16 骨架公开面：无参冲突处置 = 触发一轮同步（冲突在传输中自动处置）。
+    func handleUploadConflict() async {
+        await syncIfNeeded()
+    }
+
+    // MARK: - UI 只读快照面（Task #19；ViewModel 唯一数据入口）
+    //
+    // tech-spec §1 依赖方向：UI 层不直接碰 Core Data，只经 SyncEngine 拿值快照。
+    // 本节全部只读，不改状态、不发网络请求；结构体字段是 UI 需要的最小集。
+
+    /// 目录树节点快照（B1 文件列表 / B3 文件夹设置）。
+    struct FolderSnapshot {
+        let localID: UUID
+        /// 远端 folder id（本地纯目录为 nil——契约由服务端建目录后才产生）。
+        let remoteID: String?
+        let name: String
+        let logicalPath: String
+        /// 三态原始值（inherit/sync/localOnly，FolderSyncMode.rawValue）。
+        let syncMode: String
+        /// 有效值（继承推导后的落库值，ManagedFolder.syncEnabled）。
+        let syncEnabled: Bool
+        let parentLocalID: UUID?
+    }
+
+    /// 文件行快照（B1 列表 / C1 任务 / C3 冲突 / C4 回收站共用）。
+    /// Identifiable：ForEach 直接用。
+    struct ItemSnapshot: Identifiable {
+        let localID: UUID
+        let name: String
+        let folderLocalID: UUID
+        let size: Int64
+        let modifiedAt: Date?
+        let relativePath: String
+        let isPresentLocally: Bool
+        /// 远端对象 id（nil = 纯本地文件，未上传过）。
+        let remoteObjectID: String?
+        /// 九态（SyncStatus.rawValue；无 state 行时按本地存在性给 localOnly）。
+        let status: String
+        let deletedAt: Date?
+        /// 最近一次同步错误（error 态行内展示）。
+        let lastError: String?
+        /// 字节进度（uploading/downloading 行；来自最近一次 updateTaskProgress）。
+        let byteOffset: Int64
+    }
+
+    /// 任务行快照（C1 任务列表 / C2 任务详情）。Identifiable：ForEach 直接用。
+    struct TaskSnapshot: Identifiable {
+        let id: UUID
+        let fileID: UUID
+        let fileName: String
+        let operation: String
+        let status: String
+        let attemptCount: Int
+        let byteOffset: Int64
+        /// 文件总大小（取自 FileItem.size；进度条总量口径=真实大小，非估算）。
+        let size: Int64
+        let updatedAt: Date?
+        let lastError: String?
+    }
+
+    /// 根目录 + 全部目录（B1 根级渲染与 B3 父链推导都用它；本地内存推导，不发请求）。
+    func fetchFolderTree() async -> [FolderSnapshot] {
+        let ctx = store.newBackgroundContext()
+        return (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.allFolders(in: ctx).map { f in
+                FolderSnapshot(localID: f.id,
+                               remoteID: f.remoteFolderID,
+                               name: f.name ?? "",
+                               logicalPath: f.logicalPath ?? "",
+                               syncMode: f.syncMode ?? FolderSyncMode.inherit.rawValue,
+                               syncEnabled: f.syncEnabled,
+                               parentLocalID: f.parentID)
+            }
+        }) ?? []
+    }
+
+    /// 某目录下的文件行（B1；deletedAt != nil 的行只在回收站查询里出现）。
+    func fetchItems(folderID: UUID, includeDeleted: Bool = false) async -> [ItemSnapshot] {
+        let ctx = store.newBackgroundContext()
+        return (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.fileItems(folderID: folderID, includeDeleted: includeDeleted, in: ctx)
+                .map { Self.makeItemSnapshot($0) }
+        }) ?? []
+    }
+
+    /// B1 根页（nil 文件夹）：不在任何目录下的本地文件行。
+    /// 现实来源：materialize 占位行（folderID 为空 UUID，靠对账补齐——#18 取舍披露）
+    /// 与跨目录导入的兜底；folderID=nil 的 SyncStore.fileItems 即「无目录归属」全集。
+    func fetchRootItems() async -> [ItemSnapshot] {
+        let ctx = store.newBackgroundContext()
+        return (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.fileItems(folderID: nil, includeDeleted: false, in: ctx)
+                .map { Self.makeItemSnapshot($0) }
+        }) ?? []
+    }
+
+    /// 回收站（C4）：全部 deletedAt != nil 的行，按删除时间倒序。
+    func fetchTrashItems() async -> [ItemSnapshot] {
+        let ctx = store.newBackgroundContext()
+        return (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.trashItems(in: ctx).map { Self.makeItemSnapshot($0) }
+        }) ?? []
+    }
+
+    /// 单文件快照（B2 文件详情 / C2 任务详情按 fileID 取行；含回收站行）。
+    /// 返回 nil = 本地无此文件行。
+    func fetchItem(fileID: UUID) async -> ItemSnapshot? {
+        let ctx = store.newBackgroundContext()
+        return (try? await SyncStore.perform(ctx) { ctx in
+            guard let f = try SyncStore.fileItem(id: fileID, in: ctx) else { return nil }
+            return Self.makeItemSnapshot(f)
+        }) ?? nil
+    }
+
+    /// 所在文件夹名（B2 文件详情「所在文件夹」行）：沿 folderLocalID 查树。
+    /// 返回 nil = 文件夹行已不存在（如远端对账后删除）。
+    func folderName(forItem item: ItemSnapshot) async -> String? {
+        let tree = await fetchFolderTree()
+        guard let folder = tree.first(where: { $0.localID == item.folderLocalID }) else { return nil }
+        return folder.name
+    }
+
+    /// 冲突副本行（C3）：按文件名「（冲突-」模式推导。
+    /// 已知缺口（交付披露）：#18 的 SyncStore 不产生 conflict 态（applyObjectChange
+    /// 排除表没有写入点），副本识别只能靠命名模式；引擎侧补 conflict 写入属后续卡。
+    func fetchConflictItems() async -> [ItemSnapshot] {
+        let ctx = store.newBackgroundContext()
+        return (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.fileItems(folderID: nil, includeDeleted: false, in: ctx)
+                .filter { $0.name?.contains("（冲突-") == true }
+                .map { Self.makeItemSnapshot($0) }
+        }) ?? []
+    }
+
+    /// C1 任务列表（三分组的数据源；UI 按 status 分组，这里不做分组）。
+    func fetchTasks() async -> [TaskSnapshot] {
+        let ctx = store.newBackgroundContext()
+        return (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.recentTasks(limit: 200, in: ctx).map { t in
+                TaskSnapshot(id: t.id,
+                             fileID: t.fileID,
+                             fileName: (try? SyncStore.fileItem(id: t.fileID, in: ctx))??.name ?? "",
+                             operation: t.operation ?? "",
+                             status: t.status ?? SyncTaskStatus.pending.rawValue,
+                             attemptCount: Int(t.attemptCount),
+                             byteOffset: t.byteOffset,
+                             size: (try? SyncStore.fileItem(id: t.fileID, in: ctx))??.size ?? 0,
+                             updatedAt: t.updatedAt,
+                             lastError: t.lastError)
+            }
+        }) ?? []
+    }
+
+    /// 同步中心顶部：游标与最近错误。
+    struct SyncCenterSummary {
+        let lastSeq: Int64
+        let latestSeq: Int64
+        let lastSyncError: String?
+        let needsReauthentication: Bool
+    }
+
+    func fetchSyncSummary() async -> SyncCenterSummary {
+        let ctx = store.newBackgroundContext()
+        let cursor = (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.loadCursorState(in: ctx)
+        }) ?? (lastSeq: 0, latestSeq: 0)
+        return SyncCenterSummary(lastSeq: cursor.lastSeq,
+                                 latestSeq: cursor.latestSeq,
+                                 lastSyncError: lastSyncError,
+                                 needsReauthentication: needsReauthentication)
+    }
+
+    private static func makeItemSnapshot(_ f: ManagedFileItem) -> ItemSnapshot {
+        // 状态读取与状态写入分离：这里只读 ManagedSyncState（引擎写），UI 不落库。
+        var status = SyncStatus.localOnly.rawValue
+        var remote: String?
+        var lastError: String?
+        var offset: Int64 = 0
+        if let ctx = f.managedObjectContext,
+           let s = try? SyncStore.syncState(forFileID: f.id, in: ctx) {
+            status = s.syncStatus ?? SyncStatus.localOnly.rawValue
+            remote = s.remoteObjectID
+            lastError = s.lastError
+        }
+        if let ctx = f.managedObjectContext,
+           let t = try? SyncStore.activeTask(forFileID: f.id, in: ctx) {
+            offset = t.byteOffset
+        }
+        return ItemSnapshot(localID: f.id,
+                            name: f.name ?? "",
+                            folderLocalID: f.folderID,
+                            size: f.size ?? 0,
+                            modifiedAt: f.modifiedAt,
+                            relativePath: f.relativePath ?? "",
+                            isPresentLocally: f.isPresentLocally,
+                            remoteObjectID: remote,
+                            status: status,
+                            deletedAt: f.deletedAt,
+                            lastError: lastError,
+                            byteOffset: offset)
+    }
+
+    // MARK: - 暂停/取消意图（Task #19；ui-spec §6.2 真暂停：保留字节进度可恢复）
+
+    /// 查询意图（TransferCoordinator 分块间隙调用；线程安全）。
+    private func hasPauseOrCancelIntent(_ fileID: UUID) -> Bool {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        return pausedFileIDs.contains(fileID) || cancelledFileIDs.contains(fileID)
+    }
+
+    private func isCancelledIntent(_ fileID: UUID) -> Bool {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        return cancelledFileIDs.contains(fileID)
+    }
+
+    private func clearIntent(fileID: UUID) {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        pausedFileIDs.remove(fileID)
+        cancelledFileIDs.remove(fileID)
+    }
+
+    /// 暂停上传（C1/C2 暂停按钮）：挂起分块发送，byteOffset 保留（恢复=同幂等键续传）。
+    /// 若任务不在传输中则无副作用（UI 幂等）。
+    func pauseUpload(fileID: UUID) {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        cancelledFileIDs.remove(fileID)
+        pausedFileIDs.insert(fileID)
+    }
+
+    /// 取消上传（C1/C2 取消按钮）：作废本地意图（服务端 .part 由 24h 回收——契约 §6）。
+    func cancelUpload(fileID: UUID) {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        pausedFileIDs.remove(fileID)
+        cancelledFileIDs.insert(fileID)
+    }
+
+    /// 暂停下载（G-2：契约无 Range，恢复=从头下载；挂起调度即暂停）。
+    /// 下轮 runSyncCycle 前 pendingDownloads 查询会跳过暂停集合里的行。
+    func pauseDownload(fileID: UUID) {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        pausedFileIDs.insert(fileID)
+    }
+
+    /// 恢复任务（暂停的逆操作）：清除意图 + 触发一轮同步（任务回到调度视野）。
+    func resumeTask(fileID: UUID) {
+        clearIntent(fileID: fileID)
+        Task { await syncIfNeeded() }
+    }
+
+    /// 手动「立即同步」（C1 顶部按钮 / 设置页）。
+    func syncNow() {
+        Task { await syncIfNeeded() }
+    }
+
+    // MARK: - 用户动作（Task #19；ui-spec §5.4/§8）
+
+    /// 删除文件（B1 行操作）：本地立即移入回收站目录 + 置 pendingDelete；
+    /// 远端墓碑由引擎下一轮按本地 deletedAt 处置（契约 DELETE /objects/{id} 幂等）。
+    /// 返回 false = 文件不存在（UI 提示刷新）。
+    @discardableResult
+    func moveItemToTrash(fileID: UUID) async -> Bool {
+        let ctx = store.newBackgroundContext()
+        do {
+            let relative: String? = try await SyncStore.perform(ctx) { ctx in
+                guard let f = try SyncStore.fileItem(id: fileID, in: ctx),
+                      f.deletedAt == nil else { return nil }
+                try SyncStore.markLocalDeleted(fileID: fileID, in: ctx)
+                return f.localURL
+            }
+            guard let relative = relative, !relative.isEmpty else { return false }
+            let url = SyncStore.resolveLocalURL(relative)
+            if FileManager.default.fileExists(atPath: url.path) {
+                try LocalStorageManager.trashItem(at: url)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 撤销删除（toast 8 秒窗口）/ 回收站恢复（C4）：POST /objects/{id}/restore。
+    /// 处置（契约 §4）：200 成功回原位；409 already_active 静默刷新（返回 true）；
+    /// 404 该对象已不存在（返回 false，UI 提示列表已刷新）。
+    func restoreObject(fileID: UUID) async -> Bool {
+        guard api.config != nil, api.tokenProvider?() != nil else { return false }
+        let ctx = store.newBackgroundContext()
+        // 先取远端 id（本地行可能已是 pendingDelete）。
+        let objectID: String? = (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.syncState(forFileID: fileID, in: ctx)?.remoteObjectID
+        }) ?? nil
+        guard let objectID = objectID else { return false }
+        do {
+            _ = try await api.requestJSON(expect: RestoreResponse.self,
+                                          path: APIEndpoints.objectRestore(objectID),
+                                          method: "POST",
+                                          token: true)
+            try await SyncStore.perform(ctx) { ctx in
+                try SyncStore.markRestoredLocally(fileID: fileID, in: ctx)
+            }
+            await syncIfNeeded() // 恢复后拉一轮增量，保持九态即时收敛
+            return true
+        } catch APIClientError.http(_, 409) {
+            // already_active：对象本来就不在回收站——本地对齐即可，静默刷新。
+            try? await SyncStore.perform(ctx) { ctx in
+                try SyncStore.markRestoredLocally(fileID: fileID, in: ctx)
+            }
+            return true
+        } catch APIClientError.http(_, 404) {
+            return false
+        } catch {
+            return false
+        }
+    }
+
+    /// 导入文件（B5 sheet）：拷入本地根 + 建元数据行（三态由所在目录决定，
+    /// 上传任务由引擎下轮扫描生成——不在 UI 里直接发请求）。
+    func importFile(at sourceURL: URL, into folderLocalID: UUID) async -> Bool {
+        let ctx = store.newBackgroundContext()
+        do {
+            return try await SyncStore.perform(ctx) { ctx in
+                guard let folder = try SyncStore.folder(id: folderLocalID, in: ctx) else { return false }
+                let item = try SyncStore.importLocalFile(at: sourceURL,
+                                                         folder: folder,
+                                                         in: ctx)
+                _ = item
+                return true
+            }
+        } catch {
+            return false
+        }
+    }
+
+    /// 文件夹三态保存（B3）：写库 + 整树有效值重算（复用 #18 recomputeSyncEnabled，
+    /// UI 不重写推导——qaChecklist ③）。
+    func saveFolderSyncMode(folderLocalID: UUID, mode: FolderSyncMode) async -> Bool {
+        let ctx = store.newBackgroundContext()
+        do {
+            try await SyncStore.perform(ctx) { ctx in
+                try SyncStore.setFolderSyncMode(folderID: folderLocalID,
+                                                mode: mode.rawValue,
+                                                in: ctx)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 诊断摘要（E5 关于与诊断）：版本/连接状态/游标进度/最近错误。
+    /// ui-spec §9 E5 冻结口径：不含文件名或文件内容。
+    func diagnosticSummary() async -> String {
+        var lines: [String] = []
+        let info = Bundle.main.infoDictionary
+        let v = info?["CFBundleShortVersionString"] as? String ?? "—"
+        let b = info?["CFBundleVersion"] as? String ?? "—"
+        lines.append("App 版本：\(v)（构建 \(b)）")
+        if let baseURL = api.config?.baseURL {
+            lines.append("服务器：已配置（\(baseURL.absoluteString)）")
+            let paired = SessionStore.isPaired()
+            lines.append("配对状态：\(paired ? "已配对" : "未完成配对")")
+        } else {
+            lines.append("服务器：未连接")
+        }
+        lines.append("连接有效性：\(needsReauthentication ? "令牌已失效，需要重新配对" : "正常")")
+        if let err = lastSyncError, !err.isEmpty {
+            lines.append("最近一次同步错误：\(err)")
+        } else {
+            lines.append("最近一次同步错误：无")
+        }
+        // 游标进度（只读，不触发网络）。
+        let ctx = store.newBackgroundContext()
+        let cursor = (try? await SyncStore.perform(ctx) { ctx in
+            SyncStore.loadCursorState(in: ctx)
+        }) ?? nil
+        if let (lastSeq, latestSeq) = cursor {
+            lines.append("增量游标：已应用到第 \(lastSeq) 条 / 服务器最新第 \(latestSeq) 条")
+        } else {
+            lines.append("增量游标：不可用")
+        }
+        return lines.joined(separator: "\n")
+    }
+}

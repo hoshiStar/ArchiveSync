@@ -1,0 +1,77 @@
+# ArchiveSync 服务端 Caddy 配置模板（Caddy 2.10.2 实测通过）
+#
+# 作用：在局域网里终结 HTTPS，把请求反代给跑在 127.0.0.1:8080 的 Go 服务。
+# 用之前要做两件事：
+#   1. 把下面 `https://172.20.10.3:8443` 里的 IP 换成这台服务器实际的局域网 IP
+#      （PowerShell 里 `ipconfig` 或 `Get-NetIPAddress -AddressFamily IPv4` 查）。
+#   2. 在 Caddy 所在目录执行校验：
+#      caddy validate --config Caddyfile --adapter caddyfile
+#      看到 `Valid configuration` 且退出码 0 才算过。
+#
+# 注意：caddy 的 info 日志走 stderr。在 Windows PowerShell 里执行 validate 时
+# 那些 JSON 日志会被显示成红色报错（NativeCommandError），但只要 `$LASTEXITCODE`
+# 是 0 就是通过，别被红色文字骗了。
+{
+	# 管理端点留在回环上。`caddy reload` 与 `caddy stop` 都靠它，
+	# 一旦写成 `admin off`，这两条命令都会失败，只能强杀进程。
+	admin 127.0.0.1:2019
+
+	# 本机 :80 普遍被 http.sys / IIS 占着，而 Caddy 默认要占 :80 做 HTTP→HTTPS 跳转，
+	# 占不到会直接启动失败（实测报 listen tcp :80: bind: ... forbidden）。
+	# 局域网场景不需要那个跳转，直接关掉。
+	auto_https disable_redirects
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 情形 A：局域网 / 内网访问（私有 IP 或 .local 主机名）—— 默认启用这一段
+#
+# 公共证书机构不给私有 IP 签发证书，所以这里只能用 Caddy 自带的内部 CA。两个代价：
+#   1. 每台客户端都要手动信任根证书。iOS 上是两步：先安装描述文件，
+#      再到「设置 → 通用 → 关于本机 → 证书信任设置」里把完全信任打开。
+#      只装不信任，浏览器仍然报证书无效。
+#   2. 内部 CA 签发的叶子证书有效期只有 12 小时（Caddy 默认行为，不是配置错误）。
+#      服务停超过半天，设备再来连接会重新握手，通常无感；但如果服务器时间跳变，
+#      或根证书被重新生成，设备就得重新信任一次。
+# ─────────────────────────────────────────────────────────────────────────────
+https://172.20.10.3:8443 {
+	# 内部 CA 签发。想改根证书显示的名字，在全局块里加 pki 配置。
+	tls internal
+
+	encode zstd gzip
+
+	# Go 服务只监听回环明文 HTTP，TLS 在这一层终结（设计文档第 3 节）。
+	reverse_proxy 127.0.0.1:8080
+
+	# 为什么要写文件日志：通过 sc.exe 注册成服务时，进程的 stdout/stderr 没人接，
+	# 访问日志只能落到文件里。%ARCHIVESYNC_LOG_DIR% 没设时默认 C:\ArchiveSync\logs。
+	log {
+		output file {$ARCHIVESYNC_LOG_DIR:C:\ArchiveSync\logs}\caddy-access.log {
+			roll_size 10MiB
+			roll_keep 5
+		}
+		format console
+	}
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 情形 B：公网域名访问 —— 默认注释掉
+#
+# 前提：域名已解析到这台机器，且 :80 与 :443 都能被 Caddy 独占。
+# 这时不要写 `tls internal`，Caddy 会自己走 ACME 向公共 CA 申请并自动续期证书，
+# 客户端不需要装任何根证书 —— 这才是设计文档里「公网域名自动申请与续期证书」那半句。
+#
+# 启用方法：把上面情形 A 的整段（从 https://172.20.10.3:8443 到它的大括号结束）注释掉，
+# 再把下面这段的注释去掉。两段同时启用会因为抢同一个反代上游而互相干扰。
+# ─────────────────────────────────────────────────────────────────────────────
+# archive.example.com {
+# 	encode zstd gzip
+# 	reverse_proxy 127.0.0.1:8080
+#
+# 	log {
+# 		output file {$ARCHIVESYNC_LOG_DIR:C:\ArchiveSync\logs}\caddy-access.log {
+# 			roll_size 10MiB
+# 			roll_keep 5
+# 		}
+# 		format console
+# 	}
+# }

@@ -1,0 +1,300 @@
+//
+//  FilesView.swift
+//  ArchiveSync
+//
+//  Task #19：B1 文件列表（Tab 根 / 子文件夹 push 复用）。
+//  ⚠️ 本源码未经 Mac 编译验证（Task #19）：验收口径为结构审查 + 契约一致性 + 静态自查，
+//  Mac + Xcode 编译属后续真机收口，不在本卡范围。
+//
+//  依据（grep 权威源码留痕）：
+//  - 四态 = ui-spec §5.3；排序/路径回跳 = §5.2；行操作与删除 toast = §5.4/§8.1。
+//  - 九态徽标 = SyncStatusBadge（§5.1 映射）；iPad 双栏由外层 MainTabView 的 NavigationView 处理（§12）。
+//
+
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// B1 文件列表（根页与子文件夹页共用）。
+struct FilesView: View {
+    @StateObject private var vm = FilesViewModel()
+    @State private var sortOrder: SortOrder = .name
+    /// 初始目录（nil = 根）。push 进入时由 init(initialFolder:) 预置，
+    /// .task 统一加载——避免 init 内 Task 与 .task 竞争重置回根目录。
+    private let initialFolder: SyncEngine.FolderSnapshot?
+
+    init(initialFolder: SyncEngine.FolderSnapshot? = nil) {
+        _initialFolder = State(initialValue: initialFolder)
+    }
+
+    enum SortOrder: String, CaseIterable {
+        case name = "名称"
+        case modified = "修改时间"
+        case size = "大小"
+    }
+
+    var body: some View {
+        Group {
+            if let folder = vm.currentFolder {
+                content(navigationTitle: folder.name)
+            } else {
+                content(navigationTitle: "文件")
+            }
+        }
+        .task {
+            await vm.load(folder: initialFolder)
+        }
+        .fileImporter(isPresented: $vm.showImporter,
+                      allowedContentTypes: [.data],
+                      allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result {
+                Task {
+                    for url in urls {
+                        await vm.importFile(at: url)
+                    }
+                }
+            }
+        }
+    }
+
+    private func content(navigationTitle title: String) -> some View {
+        List {
+            if let notice = vm.notice {
+                Section {
+                    InfoBanner(text: notice)
+                }
+                .listRowBackground(Color.clear)
+            }
+
+            // 路径回跳（§5.2：顶部路径可点中间层级）。
+            Section {
+                BreadcrumbBar(vm: vm)
+            }
+            .listRowBackground(Color.clear)
+
+            // 子文件夹（递归 push 同一视图类型——§5.2）。
+            Section {
+                ForEach(vm.subfolders, id: \.localID) { folder in
+                    NavigationLink {
+                        FilesView(initialFolder: folder)
+                    } label: {
+                        HStack {
+                            Image(systemName: "folder")
+                                .foregroundColor(.blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(folder.name)
+                                HStack(spacing: 6) {
+                                    SyncStatusBadge(status: folder.syncEnabled ? "inSync" : "localOnly", showsCaption: false)
+                                    if isOverridden(folder) {
+                                        Text("已覆盖")
+                                            .font(.caption2)
+                                            .foregroundColor(.orange)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .swipeActions {
+                        Button("设置") {
+                            vm.folderSettingsTarget = folder
+                        }
+                        .tint(.blue)
+                    }
+                }
+            } header: {
+                Text("文件夹")
+            }
+
+            // 文件行（九态徽标；冲突行橙色左边框优先级最高——§5.1）。
+            Section {
+                ForEach(sortedItems, id: \.localID) { item in
+                    NavigationLink {
+                        FileDetailView(itemID: item.localID)
+                    } label: {
+                        ItemRow(item: item)
+                    }
+                    .listRowBackground(
+                        Color.clear.overlay(
+                            Rectangle()
+                                .fill(Color.orange)
+                                .frame(width: 4)
+                                .opacity(SyncStatusBadge.ConflictNameBadge.isConflictCopy(item.name) ? 1 : 0),
+                            alignment: .leading
+                        )
+                    )
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            Task { await vm.trashItem(item) }
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                        Button("详情") {
+                            vm.folderSettingsTarget = nil
+                        }
+                        .tint(.gray)
+                    }
+                }
+                .onDelete { offsets in
+                    let targets = offsets.map { sortedItems[$0] }
+                    Task {
+                        for item in targets {
+                            await vm.trashItem(item)
+                        }
+                    }
+                }
+            } header: {
+                Text("文件")
+            }
+
+            // 空态（§5.3：区分「空文件夹」与「启用同步且服务器无内容」）。
+            if vm.subfolders.isEmpty && vm.items.isEmpty {
+                Section {
+                    EmptyStateCard(
+                        icon: "folder",
+                        title: vm.currentFolder == nil ? "还没有文件" : "此文件夹为空",
+                        subtitle: "导入文件后，会按所在文件夹的同步设置决定是否上传。",
+                        actionTitle: "导入文件"
+                    ) {
+                        vm.showImporter = true
+                    }
+                }
+                .listRowBackground(Color.clear)
+            }
+        }
+        .navigationTitle(title)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Menu {
+                    Picker("排序", selection: $sortOrder) {
+                        ForEach(SortOrder.allCases, id: \.self) { order in
+                            Text(order.rawValue).tag(order)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    vm.showImporter = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("导入")
+            }
+        }
+        .sheet(item: $vm.folderSettingsTarget) { folder in
+            NavigationView { // iOS 15 基线：不用 NavigationStack（ui-spec §12）
+                FolderSettingsView(folder: folder)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let toastItem = vm.trashToast {
+                TrashToast(item: toastItem) {
+                    Task { await vm.undoTrash() }
+                } onDismiss: {
+                    vm.trashToast = nil
+                }
+                .padding(.bottom, 12)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: vm.trashToast != nil)
+    }
+
+    private var sortedItems: [SyncEngine.ItemSnapshot] {
+        switch sortOrder {
+        case .name: return vm.items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .modified: return vm.items.sorted { ($0.modifiedAt ?? .distantPast) > ($1.modifiedAt ?? .distantPast) }
+        case .size: return vm.items.sorted { $0.size > $1.size }
+        }
+    }
+
+    /// 覆盖判定（B1 徽标描边；细节收敛在 B3——ui-spec §4）。
+    private func isOverridden(_ folder: SyncEngine.FolderSnapshot) -> Bool {
+        folder.syncMode != FolderSyncMode.inherit.rawValue
+    }
+}
+
+// MARK: - 行组件
+
+private struct ItemRow: View {
+    let item: SyncEngine.ItemSnapshot
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "doc")
+                .foregroundColor(.blue)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name)
+                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    SyncStatusBadge(status: item.status)
+                    if SyncStatusBadge.ConflictNameBadge.isConflictCopy(item.name) {
+                        ConflictNameBadge(name: item.name)
+                    }
+                }
+            }
+            Spacer()
+            Text(ByteFormatter.fileSize(item.size))
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+    }
+}
+
+private struct BreadcrumbBar: View {
+    @ObservedObject var vm: FilesViewModel
+    @State private var chain: [SyncEngine.FolderSnapshot] = []
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                Button("文件") {
+                    Task { await vm.load(folder: nil) }
+                }
+                ForEach(chain, id: \.localID) { folder in
+                    Text("›").foregroundColor(.secondary)
+                    Button(folder.name) {
+                        Task { await vm.load(folder: folder) }
+                    }
+                }
+            }
+            .font(.footnote)
+        }
+        .task {
+            chain = await vm.breadcrumb()
+        }
+    }
+}
+
+/// 删除 toast（§8.1：toast + 8 秒自动消失 + 撤销）。
+private struct TrashToast: View {
+    let item: SyncEngine.ItemSnapshot
+    let undo: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack {
+            Text("「\(item.name)」已移入回收站，30 天内可恢复。")
+                .font(.footnote)
+                .lineLimit(2)
+            Spacer()
+            Button("撤销", action: undo)
+                .font(.footnote.bold())
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+            }
+        }
+        .padding(12)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 16)
+        .task {
+            // ~8 秒自动消失（§8.1）。
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            onDismiss()
+        }
+    }
+}
