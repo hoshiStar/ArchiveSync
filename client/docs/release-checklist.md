@@ -30,8 +30,10 @@
 
 ## 三、侧载（装到两台自有真机）
 
+> **iPhone（iOS 27）安装通道实测记录（2026-11-21）**：本 Mac（Ventura 13.6.9，MBP 2017 系统上限）最高 Xcode 15.2，其 DDI 不含 iOS 27 个性化变体（`0xe800010f PersonalizedBundleMissingVariant`），Xcode ⌘R 与 `devicectl device install` **均被 DDI 挂载拦截**（iOS 27 已把开发者通道安装统一收口到个性化 DDI）。可行替代：Xcode 正常签名构建（destination 选 Any iOS Device，⌘B 不触发 DDI）→ 产物打包 `.ipa`（已存 `~/Downloads/ArchiveSync.ipa`，Personal Team 签名、描述文件含 iPhone UDID、有效期至 2026-11-28）→ **Apple Configurator 侧载**。注意：最新 Configurator 要求 macOS 14+，本机装不上——需在更高 macOS 的 Mac 上装，或改用其他免 DDI 安装工具；iPad（iPadOS 15.8.2）不受此限，Xcode ⌘R 直装。
+
 - [ ] 真机用数据线连接 Mac；首次连接时在手机上点「信任此电脑」。
-- [ ] 选真机 destination → ⌘R 安装运行。
+- [ ] iPhone（iOS 27）：用 `~/Downloads/ArchiveSync.ipa` 经免 DDI 通道侧载（见上方实测记录）；iPad Air 2：选真机 destination → ⌘R 安装运行。
 - [ ] 手机上：设置 → 通用 → VPN与设备管理（旧系统为「描述文件与设备管理」）→ 信任该开发者证书。
 - [ ] 首次连接服务器时按引导页两步信任内部 CA：①安装 Caddy Local Authority 根证书描述文件；②在「证书信任设置」里开启对该根证书的完全信任（两步缺一不可，见 `server/deploy/README.md` §7.5 与 tech-spec §5.2）。
 - [ ] ATS 论证实测：不配置 `NSAppTransportSecurity` 例外的前提下，能向已信任内部 CA 的服务器成功发起 `/healthz` 预检（tech-spec §5.2；若被 ATS 拦截，再按其预案加 `NSExceptionDomains`，属真机验证项）。
