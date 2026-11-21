@@ -35,3 +35,5 @@ build/
 # macOS 文件包内目录（.app/.framework 通常只存在于 DerivedData，防御性排除）
 *.app
 *.dSYM
+# 客户端打包产物（client/ 源码的 zip 快照，由源码目录重打包即可还原，不入版本库）
+client.zip

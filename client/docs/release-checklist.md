@@ -10,10 +10,10 @@
 
 ## 一、编译（Mac + Xcode）
 
-- [ ] 取代码：把整个 `client/ArchiveSync/` 目录同步到 Mac（保持目录结构）。
-- [ ] Xcode → File → Open… → 选中 `ArchiveSync/Package.swift`（不是目录）→ Open as Package。本项目零第三方依赖，无需网络拉包。
-- [ ] 若报 swift-tools 版本不符：按 `client/README.md` 第 3 步把 `Package.swift` 首行 `// swift-tools-version:5.9` 改为本机 Xcode 支持的版本（5.7 及以上均可），其余不动。
-- [ ] ⌘B 编译零错误（Windows 侧已完成静态自查，但 Swift 类型检查以 Mac 编译器为准）。
+- [x] 取代码：把整个 `client/ArchiveSync/` 目录同步到 Mac（保持目录结构）。
+- [x] Xcode → File → Open… → 选中 `ArchiveSync/Package.swift`（不是目录）→ Open as Package。本项目零第三方依赖，无需网络拉包。
+- [x] 若报 swift-tools 版本不符：按 `client/README.md` 第 3 步把 `Package.swift` 首行 `// swift-tools-version:5.9` 改为本机 Xcode 支持的版本（5.7 及以上均可），其余不动。
+- [x] ⌘B 编译零错误（Windows 侧已完成静态自查，但 Swift 类型检查以 Mac 编译器为准）。
 - [ ] 模拟器启动到 RootView（四页签可见）。
 - [ ] （推荐）首次编译通过后按 `client/README.md` 第 4 步改挂正式 `ArchiveSync.xcodeproj`，便于后续真机签名与归档。本仓库不预置 `.xcodeproj`（理由见 tech-spec §6）。
 
