@@ -9,15 +9,21 @@
 - Info.plist 模板：[`ArchiveSync/Info.plist`](ArchiveSync/Info.plist)（局域网用途声明；挂接方法见下节）
 - 最低部署目标：**iOS/iPadOS 15.0**（实测设备 iPhone + iPad Air 2 iPadOS 15.8.2）
 
-## 工程形态：Swift Package（非 .xcodeproj）
+## 工程形态：Swift Package + 正式 xcodeproj（双形态）
 
 源码组织为 **Swift Package**（`ArchiveSync/Package.swift`，纯文本、可审计）：
 Xcode 13+ 可直接打开 Package 运行 iOS App，因此不需要在 Windows 侧手写 `.xcodeproj/project.pbxproj`（该格式带 UUID，跨 Xcode 版本手工维护不可靠）。
 
+**2026-11-21 起仓库同时携带正式工程 `ArchiveSync/ArchiveSync.xcodeproj`**（Mac 上 Xcode 15.2 生成后迁移入库：单 target `ArchiveSync`、38 个源码全量挂载、部署目标 iOS 15.0，`xcodebuild -sdk iphonesimulator` 完整构建已实测通过）：
+
 ```
-ArchiveSync/Package.swift        # swift-tools 5.9；platforms: iOS 15
-ArchiveSync/Sources/ArchiveSync/ # App 入口 / Domain / Networking / Persistence / Security / Features
+ArchiveSync/Package.swift            # swift-tools 5.9；platforms: iOS 15（CLI 类型检查基线保留）
+ArchiveSync/ArchiveSync.xcodeproj/   # 正式 iOS App 工程：真机签名、归档、模拟器运行用
+ArchiveSync/Sources/ArchiveSync/     # 两形态共享的唯一源码树
+ArchiveSync/Info.plist               # 正式工程挂接的 Info.plist 模板
 ```
+
+> 两形态并存：**改源码只改 `Sources/ArchiveSync/`**，xcodeproj 与 Package 都直接引用该目录、无副本。新增/删除 Swift 文件时，Package 形态自动收录，xcodeproj 需在 Xcode 里同步维护成员。
 
 ## 在 Mac 上编译运行（首次收口步骤）
 
@@ -25,22 +31,21 @@ ArchiveSync/Sources/ArchiveSync/ # App 入口 / Domain / Networking / Persistenc
 2. **打开**：Xcode → File → Open… → 选中 `ArchiveSync/Package.swift`（不是目录）→ Open as Package。Xcode 会自动解析 SPM 依赖（本项目**零第三方依赖**，无需网络拉包）。
 3. **选目标**：顶部 destination 选任一 iOS 15+ 模拟器（如 iPhone 15 / iOS 17）→ ⌘R 运行。
    - 若报 swift-tools 版本不符：把 `Package.swift` 首行 `// swift-tools-version:5.9` 改成你本机 Xcode 支持的版本（5.7 及以上任意值均可），其余不动（tech-spec §9 风险标注）。
-4. **（推荐）改挂正式 xcodeproj**：首次编译通过后，建议在 Mac 上 File → New → Project → iOS App（Interface: SwiftUI）创建 `ArchiveSync.xcodeproj`，然后把 `Sources/ArchiveSync/**` 全部拖入并添加为本地 Swift Package 依赖——这样后续真机签名/归档用标准工程承载。本卡不预置 pbxproj（理由见 tech-spec §6）。
+4. **（已完成 2026-11-21）正式 xcodeproj 已入库**：`ArchiveSync/ArchiveSync.xcodeproj`（单 target `ArchiveSync`，部署目标 iOS 15.0，bundle id 占位 `com.archivesync.app`）。后续真机签名/归档直接打开它；Swift Package 形态仅作 CLI 类型检查基线保留。
 
-### 挂接 Info.plist（`ArchiveSync/Info.plist`）
+### Info.plist 挂接（已按「二选一」落定：INFOPLIST_FILE 方式）
 
-Swift Package 形态由 SPM 自动生成 Info.plist，不需要本模板；**仅在 Mac 上改用正式 xcodeproj 时需要挂接**本仓库提供的模板：
+正式工程已用 **Build Settings `INFOPLIST_FILE = "Info.plist"`** 挂接仓库模板，同时保留 `GENERATE_INFOPLIST_FILE = YES` 让 Xcode 自动补齐必需键（CFBundleExecutable 等）。产物实测合并正确：模板的 `NSLocalNetworkUsageDescription` 与生成的 `CFBundleIdentifier` / `MinimumOSVersion` / `UILaunchScreen` 并存，无键冲突。
 
-1. 在 Xcode 里选中 Target → **Build Settings** → 搜索 `Info.plist File`，把路径指向 `ArchiveSync/Info.plist`（或从 Finder 把该文件拖进工程并勾选「Copy items if needed」后在 Build Settings 指向它）。
-2. 或走图形界面：Target → **Info** → **Custom iOS Target Properties**，把模板里的 `NSLocalNetworkUsageDescription` 一项加进去（键名照抄、文案可按需微调，但须说明用途）。
-3. 两种方式**二选一**，不要两边都加，避免键重复定义。
-4. 模板已写明为何**不配** `NSAppTransportSecurity` 例外与 `NSBonjourServices`（论证见 `docs/tech-spec.md` §5.2）：信任内部 CA 后走系统信任链，且本 App 手动输入 IP 直连、无 Bonjour 发现；真机若被 ATS 拦截再按 §5.2 预案处理。
+> 仓库模板有意**不配** `NSAppTransportSecurity` 例外与 `NSBonjourServices`（论证见 `docs/tech-spec.md` §5.2）：信任内部 CA 后走系统信任链，且本 App 手动输入 IP 直连、无 Bonjour 发现；真机若被 ATS 拦截再按 §5.2 预案处理。
 
 ## 真机侧载（免费 Apple ID 个人签名，设计文档 §14.9）
 
+打开 `ArchiveSync/ArchiveSync.xcodeproj`（不是 Package）：
+
 1. Xcode → Settings → Accounts → 登录 Apple ID（免费即可，Personal Team）。
 2. 真机用数据线连接 Mac；首次连接时在手机上点「信任」。
-3. Xcode → Signing & Capabilities → Team 选 Personal Team；Bundle Identifier 改为唯一值（如 `com.<你的名字>.archivesync`）。
+3. Xcode → Signing & Capabilities → Team 选 Personal Team；Bundle Identifier 把占位值 `com.archivesync.app` 改为唯一值（如 `com.<你的名字>.archivesync`）。
 4. 选择真机 destination → ⌘R 安装运行；手机上需在 设置 → 通用 → VPN与设备管理 信任该开发者证书。
 5. **免费签名 7 天过期**：到期后需重新 ⌘R（数据不丢，签名只影响启动）。
 

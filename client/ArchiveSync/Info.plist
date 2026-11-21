@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  ArchiveSync 客户端 Info.plist 模板（未经 Mac 编译验证）。
+  ArchiveSync 客户端 Info.plist 模板（2026-11-21 已由正式工程挂接并构建验证）。
 
-  用法见 client/README.md「挂接 Info.plist」一节：Mac 自建 xcodeproj 后，
-  在 Target → Info → Custom iOS Target Properties 中合并下面的键，
-  或在 Build Settings → Info.plist File 指向本文件（二者取其一，勿重复定义）。
-
+  正式工程 client/ArchiveSync/ArchiveSync.xcodeproj 通过 Build Settings
+  INFOPLIST_FILE = "Info.plist" 指向本文件，同时保留 GENERATE_INFOPLIST_FILE = YES
+  自动补齐必需键（CFBundleExecutable 等）；产物 Info.plist 已实测合并正确。
+  若需增删键：默认改本模板（勿在 Target → Info 面板里重复定义同一键）。
   设计依据：
   - 设计文档 §14.9：免费 Apple ID 个人签名真机侧载，最低部署目标 iOS/iPadOS 15.0。
   - tech-spec.md §5.2：内部 CA 证书信任与 ATS 论证。
