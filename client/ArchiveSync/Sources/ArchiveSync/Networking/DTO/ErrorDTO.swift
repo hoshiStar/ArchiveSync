@@ -5,7 +5,8 @@
 import Foundation
 
 /// 服务端错误体（契约 §1 固定形状；服务端绝不泄漏内部原文）。
-struct APIError: Codable {
+/// 同时遵循 Error：catch 模式绑定后可直接作为 Error 传入 describe 等摘要函数。
+struct APIError: Codable, Error {
     let code: String
     let message: String
 

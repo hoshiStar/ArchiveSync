@@ -101,6 +101,8 @@ final class SyncEngine {
             return "服务端响应格式异常"
         case APIClientError.http(let err, _):
             return err.message
+        default:
+            break // 其余错误类型落到下方通用文案（按状态码细分 429）
         }
         if statusCode == 429 {
             return "服务器请求过于频繁，稍后自动重试"
@@ -157,7 +159,7 @@ final class SyncEngine {
         // ④' 下载（queuedDownload 态；同样分批并发）。
         let downloads = try await SyncStore.perform(ctx) {
             // G-2：下载无 Range，暂停=挂起调度（意图集合在本引擎内，跳过暂停行）。
-            try SyncStore.pendingDownloads(in: $0).filter { !hasPauseOrCancelIntent($0.fileID) }
+            try SyncStore.pendingDownloads(in: $0).filter { !self.hasPauseOrCancelIntent($0.fileID) }
         }
         var dbatch = [PendingDownload]()
         for d in downloads {
@@ -253,7 +255,7 @@ final class SyncEngine {
     // MARK: - 第③④⑤步：上传批次（含冲突处置）
 
     private func runUploadBatch(_ batch: [PendingUpload], ctx: NSManagedObjectContext) async throws {
-        await withThrowingTaskGroup(of: Void.self) { group in
+        try await withThrowingTaskGroup(of: Void.self) { group in
             for candidate in batch {
                 group.addTask {
                     try await self.uploadOne(candidate, ctx: ctx)
@@ -383,7 +385,7 @@ final class SyncEngine {
         } catch {
             try await SyncStore.perform(ctx) {
                 try SyncStore.markTaskFailed(fileID: candidate.fileID,
-                                             message: describe(error: error, statusCode: nil),
+                                             message: self.describe(error: error, statusCode: nil),
                                              in: $0)
             }
         }
@@ -433,13 +435,12 @@ final class SyncEngine {
         //    原文件基线更新为服务端最新、排队下载胜者版本（两份都保留）。
         //    副本挂在与原文件同一个本地目录下。
         let registration = try await SyncStore.perform(ctx) {
-            guard let original = try SyncStore.fileItem(id: candidate.fileID, in: $0),
-                  let realFolderID = original.folderID else {
+            guard let original = try SyncStore.fileItem(id: candidate.fileID, in: $0) else {
                 throw SyncStoreError.entityMissing
             }
             let reg = try SyncStore.registerConflictCopy(name: copyName,
                                                          relativePath: copyRelative,
-                                                         folderID: realFolderID,
+                                                         folderID: original.folderID,
                                                          size: candidate.size,
                                                          contentHash: ContentHasher.normalized(contentHash),
                                                          in: $0)
@@ -473,7 +474,7 @@ final class SyncEngine {
         } catch {
             try await SyncStore.perform(ctx) {
                 try SyncStore.markTaskFailed(fileID: registration.fileID,
-                                             message: describe(error: error, statusCode: nil),
+                                             message: self.describe(error: error, statusCode: nil),
                                              in: $0)
             }
         }
@@ -488,7 +489,7 @@ final class SyncEngine {
     // MARK: - 下载批次
 
     private func runDownloadBatch(_ batch: [PendingDownload], ctx: NSManagedObjectContext) async throws {
-        await withThrowingTaskGroup(of: Void.self) { group in
+        try await withThrowingTaskGroup(of: Void.self) { group in
             for d in batch {
                 group.addTask {
                     do {
@@ -529,8 +530,11 @@ final class SyncEngine {
     // 本节全部只读，不改状态、不发网络请求；结构体字段是 UI 需要的最小集。
 
     /// 目录树节点快照（B1 文件列表 / B3 文件夹设置）。
-    struct FolderSnapshot {
+    /// Identifiable：sheet(item:) / ForEach 直接用。
+    struct FolderSnapshot: Identifiable {
         let localID: UUID
+        /// Identifiable 要求：与 localID 同值（行唯一键 = Folder.id）。
+        var id: UUID { localID }
         /// 远端 folder id（本地纯目录为 nil——契约由服务端建目录后才产生）。
         let remoteID: String?
         let name: String
@@ -546,6 +550,8 @@ final class SyncEngine {
     /// Identifiable：ForEach 直接用。
     struct ItemSnapshot: Identifiable {
         let localID: UUID
+        /// Identifiable 要求：与 localID 同值（行唯一键 = FileItem.id）。
+        var id: UUID { localID }
         let name: String
         let folderLocalID: UUID
         let size: Int64
@@ -709,7 +715,7 @@ final class SyncEngine {
         return ItemSnapshot(localID: f.id,
                             name: f.name ?? "",
                             folderLocalID: f.folderID,
-                            size: f.size ?? 0,
+                            size: f.size,
                             modifiedAt: f.modifiedAt,
                             relativePath: f.relativePath ?? "",
                             isPresentLocally: f.isPresentLocally,
@@ -840,11 +846,12 @@ final class SyncEngine {
 
     /// 导入文件（B5 sheet）：拷入本地根 + 建元数据行（三态由所在目录决定，
     /// 上传任务由引擎下轮扫描生成——不在 UI 里直接发请求）。
-    func importFile(at sourceURL: URL, into folderLocalID: UUID) async -> Bool {
+    /// folderLocalID 传 nil = 根级导入（B1 根页兜底来源；与 fetchRootItems 口径一致）。
+    func importFile(at sourceURL: URL, into folderLocalID: UUID?) async -> Bool {
         let ctx = store.newBackgroundContext()
         do {
             return try await SyncStore.perform(ctx) { ctx in
-                guard let folder = try SyncStore.folder(id: folderLocalID, in: ctx) else { return false }
+                let folder = try folderLocalID.flatMap { try SyncStore.folder(id: $0, in: ctx) }
                 let item = try SyncStore.importLocalFile(at: sourceURL,
                                                          folder: folder,
                                                          in: ctx)
@@ -896,7 +903,7 @@ final class SyncEngine {
         // 游标进度（只读，不触发网络）。
         let ctx = store.newBackgroundContext()
         let cursor = (try? await SyncStore.perform(ctx) { ctx in
-            SyncStore.loadCursorState(in: ctx)
+            try SyncStore.loadCursorState(in: ctx)
         }) ?? nil
         if let (lastSeq, latestSeq) = cursor {
             lines.append("增量游标：已应用到第 \(lastSeq) 条 / 服务器最新第 \(latestSeq) 条")

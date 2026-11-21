@@ -42,9 +42,9 @@ enum PersistenceModel {
         let folder = entity("CDFolder", "ManagedFolder", [
             attr("id", .UUIDAttributeType),
             attr("parentID", .UUIDAttributeType, optional: true),
-            attr("name", .stringAttributeType),
-            attr("logicalPath", .stringAttributeType),
-            attr("syncMode", .stringAttributeType),      // inherit/sync/localOnly 字面值
+            attr("name", .stringAttributeType, optional: true),
+            attr("logicalPath", .stringAttributeType, optional: true),
+            attr("syncMode", .stringAttributeType, optional: true),      // inherit/sync/localOnly 字面值
             attr("syncEnabled", .booleanAttributeType),  // 推导有效值落库
             attr("remoteFolderID", .stringAttributeType, optional: true),
             attr("createdAt", .dateAttributeType),
@@ -55,13 +55,13 @@ enum PersistenceModel {
         let fileItem = entity("CDFileItem", "ManagedFileItem", [
             attr("id", .UUIDAttributeType),
             attr("folderID", .UUIDAttributeType),
-            attr("name", .stringAttributeType),
-            attr("relativePath", .stringAttributeType),
+            attr("name", .stringAttributeType, optional: true),
+            attr("relativePath", .stringAttributeType, optional: true),
             attr("mimeType", .stringAttributeType, optional: true),
             attr("size", .integer64AttributeType),
-            attr("modifiedAt", .dateAttributeType),
+            attr("modifiedAt", .dateAttributeType, optional: true),
             attr("contentHash", .stringAttributeType, optional: true), // 懒算（上传前）
-            attr("localURL", .stringAttributeType),                    // 沙盒相对路径
+            attr("localURL", .stringAttributeType, optional: true),    // 沙盒相对路径（占位行可为空）
             attr("isPresentLocally", .booleanAttributeType),
             attr("deletedAt", .dateAttributeType, optional: true)      // 回收站本地镜像
         ])
@@ -72,7 +72,7 @@ enum PersistenceModel {
             attr("remoteObjectID", .stringAttributeType, optional: true),
             attr("currentVersionID", .stringAttributeType, optional: true), // 下次上传 base_version_id
             attr("lastSyncedHash", .stringAttributeType, optional: true),
-            attr("syncStatus", .stringAttributeType),  // 九态字面值
+            attr("syncStatus", .stringAttributeType, optional: true),  // 九态字面值
             attr("lastSyncedAt", .dateAttributeType, optional: true),
             attr("lastError", .stringAttributeType, optional: true)
         ])
@@ -81,23 +81,23 @@ enum PersistenceModel {
         let syncTask = entity("CDSyncTask", "ManagedSyncTask", [
             attr("id", .UUIDAttributeType),
             attr("fileID", .UUIDAttributeType),
-            attr("operation", .stringAttributeType),  // upload/download/delete/manifest
-            attr("status", .stringAttributeType),
+            attr("operation", .stringAttributeType, optional: true),  // upload/download/delete/manifest
+            attr("status", .stringAttributeType, optional: true),
             attr("attemptCount", .integer32AttributeType),
             attr("byteOffset", .integer64AttributeType), // 断点续传落点（上传侧）
             attr("uploadID", .stringAttributeType, optional: true),
             attr("idempotencyKey", .UUIDAttributeType),  // 持久化，重试复用
             attr("createdAt", .dateAttributeType),
-            attr("updatedAt", .dateAttributeType),
+            attr("updatedAt", .dateAttributeType, optional: true),
             attr("lastError", .stringAttributeType, optional: true)
         ])
 
         // CDDevice：本机设备记录（凭据引用不存明文）。
         let device = entity("CDDevice", "ManagedDevice", [
             attr("id", .UUIDAttributeType),
-            attr("displayName", .stringAttributeType),
-            attr("platform", .stringAttributeType),
-            attr("credentialReference", .stringAttributeType), // Keychain 项引用
+            attr("displayName", .stringAttributeType, optional: true),
+            attr("platform", .stringAttributeType, optional: true),
+            attr("credentialReference", .stringAttributeType, optional: true), // Keychain 项引用
             attr("lastSeenAt", .dateAttributeType, optional: true)
         ])
 
@@ -121,9 +121,9 @@ enum PersistenceModel {
 public final class ManagedFolder: NSManagedObject {
     @NSManaged public var id: UUID
     @NSManaged public var parentID: UUID?
-    @NSManaged public var name: String
-    @NSManaged public var logicalPath: String
-    @NSManaged public var syncMode: String
+    @NSManaged public var name: String?
+    @NSManaged public var logicalPath: String?
+    @NSManaged public var syncMode: String?
     @NSManaged public var syncEnabled: Bool
     @NSManaged public var remoteFolderID: String?
     @NSManaged public var createdAt: Date
@@ -134,13 +134,13 @@ public final class ManagedFolder: NSManagedObject {
 public final class ManagedFileItem: NSManagedObject {
     @NSManaged public var id: UUID
     @NSManaged public var folderID: UUID
-    @NSManaged public var name: String
-    @NSManaged public var relativePath: String
+    @NSManaged public var name: String?
+    @NSManaged public var relativePath: String?
     @NSManaged public var mimeType: String?
-    @NSManaged public var size: Int64
-    @NSManaged public var modifiedAt: Date
+    @NSManaged public var size: Int64   // 标量可选（Int64?）无法桥接 ObjC，保持非可选；占位行落 0
+    @NSManaged public var modifiedAt: Date?
     @NSManaged public var contentHash: String?
-    @NSManaged public var localURL: String
+    @NSManaged public var localURL: String?
     @NSManaged public var isPresentLocally: Bool
     @NSManaged public var deletedAt: Date?
 }
@@ -151,7 +151,7 @@ public final class ManagedSyncState: NSManagedObject {
     @NSManaged public var remoteObjectID: String?
     @NSManaged public var currentVersionID: String?
     @NSManaged public var lastSyncedHash: String?
-    @NSManaged public var syncStatus: String
+    @NSManaged public var syncStatus: String?
     @NSManaged public var lastSyncedAt: Date?
     @NSManaged public var lastError: String?
 }
@@ -160,23 +160,23 @@ public final class ManagedSyncState: NSManagedObject {
 public final class ManagedSyncTask: NSManagedObject {
     @NSManaged public var id: UUID
     @NSManaged public var fileID: UUID
-    @NSManaged public var operation: String
-    @NSManaged public var status: String
+    @NSManaged public var operation: String?
+    @NSManaged public var status: String?
     @NSManaged public var attemptCount: Int32
     @NSManaged public var byteOffset: Int64
     @NSManaged public var uploadID: String?
     @NSManaged public var idempotencyKey: UUID
     @NSManaged public var createdAt: Date
-    @NSManaged public var updatedAt: Date
+    @NSManaged public var updatedAt: Date?
     @NSManaged public var lastError: String?
 }
 
 @objc(ManagedDevice)
 public final class ManagedDevice: NSManagedObject {
     @NSManaged public var id: UUID
-    @NSManaged public var displayName: String
-    @NSManaged public var platform: String
-    @NSManaged public var credentialReference: String
+    @NSManaged public var displayName: String?
+    @NSManaged public var platform: String?
+    @NSManaged public var credentialReference: String?
     @NSManaged public var lastSeenAt: Date?
 }
 

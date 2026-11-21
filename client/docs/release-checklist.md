@@ -1,6 +1,6 @@
 # ArchiveSync 客户端真机收口清单
 
-> ⚠️ **未经 Mac 编译验证。** 本仓库在 Windows 侧编写（无 Xcode/Swift 工具链），本清单是可照做的交付模板，不是已执行结果。Mac + Xcode 编译与真机运行属真机收口步骤；收口前不要在真机装载真实数据或做同步验收。
+> ⚠️ **编译已验证，运行验收未开始。** 2026-11-21 已在本 Mac 用 Xcode 15.2 (15C500b) 工具链对全部源码做 iOS 15 模拟器目标全量类型检查：**零错误**（4 警告，2 个已顺手清掉，遗留 2 个见下）。模拟器启动与真机走查仍属待办；真机收口前不要在真机装载真实数据或做同步验收。
 
 依据：设计文档第 14 节第 9 条（免费 Apple ID 个人签名，§14.9）、第 13 节支持矩阵（§13，文档 L337）与验收断言 #9（L308）、验证环境清单交付物（L338）。技术方案见 [`tech-spec.md`](tech-spec.md) §5.2（内部 CA 证书信任 / ATS 论证），UI 走查见 [`ui-spec.md`](ui-spec.md)。
 
@@ -13,8 +13,8 @@
 - [x] 取代码：把整个 `client/ArchiveSync/` 目录同步到 Mac（保持目录结构）。
 - [x] Xcode → File → Open… → 选中 `ArchiveSync/Package.swift`（不是目录）→ Open as Package。本项目零第三方依赖，无需网络拉包。
 - [x] 若报 swift-tools 版本不符：按 `client/README.md` 第 3 步把 `Package.swift` 首行 `// swift-tools-version:5.9` 改为本机 Xcode 支持的版本（5.7 及以上均可），其余不动。
-- [x] ⌘B 编译零错误（Windows 侧已完成静态自查，但 Swift 类型检查以 Mac 编译器为准）。
-- [ ] 模拟器启动到 RootView（四页签可见）。
+- [x] ⌘B 编译零错误（**2026-11-21 Mac 实测**：Xcode 15.2 工具链 `swiftc -typecheck -target x86_64-apple-ios15.0-simulator` 全量源码零错误；当日早些时候 Xcode IDE 首轮构建报出的全部编译错误——Identifiable、Equatable、Core Data 可选性、ChangelogOperation 全覆盖等——已在本轮修复集中清零）。遗留 2 个非阻断警告，属后续独立卡：①`SyncEngine.swift:55` `NSLock.try()` 异步上下文告警（Swift 6 将变错误，涉及引擎锁策略）；②`FileDetailView.swift:189` QuickLook 强转桥接告警（数据源契约下安全）。
+- [ ] 模拟器启动到 RootView（四页签可见）。**前置**：本机 Xcode 15.2 尚未安装 iOS 模拟器 Runtime（`xcrun simctl list devices available` 为空），需先在 Xcode → Settings → Platforms 下载。
 - [ ] （推荐）首次编译通过后按 `client/README.md` 第 4 步改挂正式 `ArchiveSync.xcodeproj`，便于后续真机签名与归档。本仓库不预置 `.xcodeproj`（理由见 tech-spec §6）。
 
 ## 二、签名（免费 Apple ID 个人签名）

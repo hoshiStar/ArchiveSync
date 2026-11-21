@@ -28,9 +28,11 @@ enum CertificateTrust {
             _ = (response as? HTTPURLResponse)?.statusCode
             return .reachable
         } catch {
-            return APIClient.classify(error) == .certificateUntrusted
-                ? .certificateUntrusted
-                : .unreachable
+            // APIClientError 未实现 Equatable，用模式匹配判定（保持错误枚举冻结，#16）。
+            if case APIClientError.certificateUntrusted = APIClient.classify(error) {
+                return .certificateUntrusted
+            }
+            return .unreachable
         }
     }
 }

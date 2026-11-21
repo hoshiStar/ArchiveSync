@@ -198,7 +198,8 @@ final class ConflictDetailViewModel: ObservableObject {
 
     /// 副本名 = <stem>（冲突-…）<ext>；同名判定按主干（保留最后一点）。
     private func stemMatches(original: String, copyName: String) -> Bool {
-        let stem = copyName.split(separator: "（冲突-").first.map(String.init) ?? copyName
+        // iOS 15 兼容：split(separator: String) 重载是 iOS 16+，用 Foundation 的 components。
+        let stem = copyName.components(separatedBy: "（冲突-").first ?? copyName
         return original.hasPrefix(stem)
     }
 

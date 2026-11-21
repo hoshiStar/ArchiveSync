@@ -20,7 +20,7 @@ struct FilesView: View {
     @State private var sortOrder: SortOrder = .name
     /// 初始目录（nil = 根）。push 进入时由 init(initialFolder:) 预置，
     /// .task 统一加载——避免 init 内 Task 与 .task 竞争重置回根目录。
-    private let initialFolder: SyncEngine.FolderSnapshot?
+    @State private var initialFolder: SyncEngine.FolderSnapshot?
 
     init(initialFolder: SyncEngine.FolderSnapshot? = nil) {
         _initialFolder = State(initialValue: initialFolder)
@@ -117,7 +117,7 @@ struct FilesView: View {
                             Rectangle()
                                 .fill(Color.orange)
                                 .frame(width: 4)
-                                .opacity(SyncStatusBadge.ConflictNameBadge.isConflictCopy(item.name) ? 1 : 0),
+                                .opacity(ConflictNameBadge.isConflictCopy(item.name) ? 1 : 0),
                             alignment: .leading
                         )
                     )
@@ -229,7 +229,7 @@ private struct ItemRow: View {
                     .lineLimit(1)
                 HStack(spacing: 8) {
                     SyncStatusBadge(status: item.status)
-                    if SyncStatusBadge.ConflictNameBadge.isConflictCopy(item.name) {
+                    if ConflictNameBadge.isConflictCopy(item.name) {
                         ConflictNameBadge(name: item.name)
                     }
                 }

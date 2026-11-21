@@ -1,6 +1,6 @@
 # ArchiveSync 客户端（iOS/iPadOS · SwiftUI）
 
-> ⚠️ **本卡（Task #16）全部源码未经 Mac 编译验证。** 本仓库在 Windows 侧编写（无 Xcode/Swift 工具链），交付口径为「结构审查 + 契约一致性 + 静态自查」（见 `docs/tech-spec.md` §8）；Mac + Xcode 编译与真机运行属后续真机收口，收口前不要在真机装载数据或做同步验收。
+> 编译状态（2026-11-21 更新）：已在本 Mac 用 Xcode 15.2 工具链完成全量源码类型检查（iOS 15 模拟器目标，**零错误**）；首轮 Xcode 构建报出的全部编译错误已在修复集中清零，遗留 2 个非阻断警告见 [`docs/release-checklist.md`](docs/release-checklist.md)。模拟器 Runtime 尚未安装，启动运行与真机走查仍属待办。
 
 - 技术方案：[`docs/tech-spec.md`](docs/tech-spec.md)（分层架构、契约逐项映射、SyncEngine、Core Data 实体、网络层）
 - UI 设计：[`docs/ui-spec.md`](docs/ui-spec.md)（知微交付；本卡只做工程骨架，页面实现按其分卡推进）

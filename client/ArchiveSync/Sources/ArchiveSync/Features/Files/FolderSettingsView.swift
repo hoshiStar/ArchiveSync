@@ -129,15 +129,15 @@ struct FolderSettingsView: View {
         selectedMode = FolderSyncMode(rawValue: folder.syncMode) ?? .inherit
         // 有效值与最近显式祖先（推导只调 resolve——白砚口径③）。
         effectiveEnabled = EffectiveSyncEnabled.resolve(
-            EffectiveSyncEnabled.FolderSnapshot(id: folder.localID,
-                                                parentID: folder.parentLocalID,
-                                                syncMode: folder.syncMode)
+            FolderSnapshot(id: folder.localID,
+                           parentID: folder.parentLocalID,
+                           syncMode: FolderSyncMode(rawValue: folder.syncMode) ?? .inherit)
         ) { parentID in
             guard let parentID = parentID,
                   let parent = tree.first(where: { $0.localID == parentID }) else { return nil }
-            return EffectiveSyncEnabled.FolderSnapshot(id: parent.localID,
-                                                       parentID: parent.parentLocalID,
-                                                       syncMode: parent.syncMode)
+            return FolderSnapshot(id: parent.localID,
+                                  parentID: parent.parentLocalID,
+                                  syncMode: FolderSyncMode(rawValue: parent.syncMode) ?? .inherit)
         }
         inheritedFromName = nil
         if folder.syncMode == FolderSyncMode.inherit.rawValue {

@@ -24,8 +24,9 @@ enum LocalStorageManager {
 
     // MARK: - 目录与文件操作（结构占位；实现按里程碑 2「本地文件 MVP」补齐）
 
-    static func createFolder(named name: String, under parent: URL) throws -> URL {
-        let target = parent.appendingPathComponent(name, isDirectory: true)
+    static func createFolder(named name: String, under parent: URL?) throws -> URL {
+        // parent 为 nil = 建在归档根目录下（B1 根页新建文件夹）。
+        let target = (parent ?? rootDirectory).appendingPathComponent(name, isDirectory: true)
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
         return target
     }

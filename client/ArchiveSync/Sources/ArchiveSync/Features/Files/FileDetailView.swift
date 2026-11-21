@@ -84,7 +84,7 @@ struct FileDetailView: View {
                 row("名称", item.name)
                 row("大小", ByteFormatter.fileSize(item.size))
                 row("类型", MimeTypeText.display(for: item.name))
-                row("修改时间", DateFormatter.localizedString(from: item.modifiedAt, dateStyle: .long, timeStyle: .short))
+                row("修改时间", item.modifiedAt.map { DateFormatter.localizedString(from: $0, dateStyle: .long, timeStyle: .short) } ?? "—")
                 if let folderName = folderName {
                     row("所在文件夹", folderName)
                 }

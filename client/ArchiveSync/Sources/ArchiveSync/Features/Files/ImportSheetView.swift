@@ -90,7 +90,8 @@ struct ImportSheetView: View {
 
     private func importAll(_ urls: [URL]) async {
         for url in urls {
-            let ok = await SyncEngine.shared.importFile(at: url, into: folder)
+            // folder 为 nil = 根级导入（B1 根页兜底来源，engine 侧落 localOnly 占位）。
+            let ok = await SyncEngine.shared.importFile(at: url, into: folder?.localID)
             if ok { importedCount += 1 } else { failedCount += 1 }
         }
         phase = .done

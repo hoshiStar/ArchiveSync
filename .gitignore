@@ -32,6 +32,8 @@ build/
 # Playgrounds 与 Xcode 工作区临时文件
 *.xcplaygroundpage
 *.xcresult
+# Xcode 打开 Swift Package 时自动生成的 .swiftpm 工作区状态（2026-11-21 真机收口新增）
+.swiftpm/
 # macOS 文件包内目录（.app/.framework 通常只存在于 DerivedData，防御性排除）
 *.app
 *.dSYM

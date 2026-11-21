@@ -30,7 +30,8 @@ struct ArchiveSyncApp: App {
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 // Task #19 接线：恢复会话后触发一轮同步（引擎内部判断未配置/未登录静默跳过）。
-                SyncEngine.shared.syncIfNeeded()
+                // syncIfNeeded 是 async 函数，onChange 闭包不支持并发调用，用 Task 包裹。
+                Task { await SyncEngine.shared.syncIfNeeded() }
             }
         }
     }

@@ -278,6 +278,8 @@ private struct CertificateTrustPage: View {
                 Text("信任")
             }
 
+            // 注意：无 header 的裸多语句 Section 在 iOS 16+ SDK 会解析到 Table 行变体
+            // （要求 TableRowContent）；显式空 header 强制选中 View 版 Section。
             Section {
                 Button {
                     vm.certificateVerified()
@@ -285,12 +287,14 @@ private struct CertificateTrustPage: View {
                     Text("验证连接")
                         .frame(maxWidth: .infinity)
                 }
-                Button(role: .button) {
+                Button {
                     vm.skipCertificate()
                 } label: {
                     Text("稍后再试，先返回地址页")
                         .frame(maxWidth: .infinity)
                 }
+            } header: {
+                EmptyView()
             }
             .listRowBackground(Color.clear)
         }

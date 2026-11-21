@@ -62,15 +62,20 @@ enum SyncStore {
     // MARK: - 通用（后台执行包装）
 
     /// 在后台 context 上串行执行写块（ctx.perform 的 async 适配）。
-    static func perform<T>(_ ctx: NSManagedObjectContext, _ body: @escaping () throws -> T) async throws -> T {
+    /// body 接收同一 context（调用点统一写 `perform(ctx) { ctx in ... }`）。
+    static func perform<T>(_ ctx: NSManagedObjectContext, _ body: @escaping (NSManagedObjectContext) throws -> T) async throws -> T {
         let box = ResultBox<T>()
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             ctx.perform {
-                box.result = Result { try body() }
+                box.result = Result { try body(ctx) }
                 cont.resume()
             }
         }
-        switch box.result {
+        guard let result = box.result else {
+            // perform 块必然先写结果再 resume；走到这里即编码错误。
+            fatalError("SyncStore.perform: body 未产生结果")
+        }
+        switch result {
         case .success(let v): return v
         case .failure(let e): throw e
         }
@@ -138,22 +143,22 @@ enum SyncStore {
 
     /// 服务端 FolderView → 本地行（upsert）。父级链接按 remoteFolderID 匹配本地行。
     static func upsertFolder(from view: FolderView, in ctx: NSManagedObjectContext) throws -> ManagedFolder {
-        let folder: ManagedFolder
+        let managed: ManagedFolder
         if let existing = try folder(byRemoteID: view.id, in: ctx) {
-            folder = existing
+            managed = existing
         } else {
-            folder = ManagedFolder(context: ctx)
-            folder.id = UUID()
-            folder.remoteFolderID = view.id
-            folder.createdAt = Date()
+            managed = ManagedFolder(context: ctx)
+            managed.id = UUID()
+            managed.remoteFolderID = view.id
+            managed.createdAt = Date()
         }
-        folder.name = view.name
-        folder.logicalPath = view.logicalPath
-        folder.syncMode = view.syncMode
-        folder.updatedAt = Date()
-        folder.parentID = try view.parentId.flatMap { try folder(byRemoteID: $0, in: ctx)?.id }
+        managed.name = view.name
+        managed.logicalPath = view.logicalPath
+        managed.syncMode = view.syncMode
+        managed.updatedAt = Date()
+        managed.parentID = try view.parentId.flatMap { try folder(byRemoteID: $0, in: ctx)?.id }
         try ctx.save()
-        return folder
+        return managed
     }
 
     /// 三态有效值整树重算落库（tech-spec §3.5；父链或目录树变化后调用）。
@@ -163,13 +168,13 @@ enum SyncStore {
         for f in folders {
             let snap = FolderSnapshot(id: f.id,
                                       parentID: f.parentID,
-                                      syncMode: FolderSyncMode(rawValue: f.syncMode) ?? .inherit)
+                                      syncMode: FolderSyncMode(rawValue: f.syncMode ?? "") ?? .inherit)
             f.syncEnabled = EffectiveSyncEnabled.resolve(snap) { parentID in
                 guard let pid = parentID else { return nil }
                 guard let parent = byID[pid] else { return nil }
                 return FolderSnapshot(id: parent.id,
                                       parentID: parent.parentID,
-                                      syncMode: FolderSyncMode(rawValue: parent.syncMode) ?? .inherit)
+                                      syncMode: FolderSyncMode(rawValue: parent.syncMode ?? "") ?? .inherit)
             }
         }
         try ctx.save()
@@ -198,7 +203,7 @@ enum SyncStore {
     /// 移除目录行：已同步文件标记 pendingDelete（等 object 级墓碑/清理变更），
     /// 本地-only 文件保留但目录行删除后由 UI 层按 orphan 兜底显示（本卡不做 UI）。
     static func removeFolderRow(_ folder: ManagedFolder, in ctx: NSManagedObjectContext) throws {
-        guard let fid = folder.id else { throw SyncStoreError.invalidRecord }
+        let fid = folder.id
         let req = NSFetchRequest<ManagedFileItem>(entityName: "CDFileItem")
         req.predicate = NSPredicate(format: "folderID == %@ AND deletedAt == nil", fid as CVarArg)
         let items = try ctx.fetch(req)
@@ -310,9 +315,6 @@ enum SyncStore {
             // 本地无版本历史实体（tech-spec §4.2 无版本表；版本列表是 ui-spec G-1 缺口），
             // current_version_id 由服务端保证永不被裁，本地基线不受影响 → 无动作。
             return nil
-
-        case .conflict:
-            return nil // ChangelogOperation 无此值；switch 全覆盖编译器要求占位
         }
     }
 
@@ -379,7 +381,8 @@ enum SyncStore {
         let folders = try allFolders(in: ctx).filter { $0.syncEnabled && $0.remoteFolderID != nil }
         var out: [PendingUpload] = []
         for folder in folders {
-            guard let fid = folder.id, let rid = folder.remoteFolderID else { continue }
+            let fid = folder.id
+            guard let rid = folder.remoteFolderID else { continue }
             let req = NSFetchRequest<ManagedFileItem>(entityName: "CDFileItem")
             req.predicate = NSPredicate(format: "folderID == %@ AND deletedAt == nil AND isPresentLocally == YES",
                                         fid as CVarArg)
@@ -612,7 +615,7 @@ enum SyncStore {
         if let f = try fileItem(id: s.fileID, in: ctx) {
             f.isPresentLocally = true
             f.deletedAt = nil
-            if let sz = f.size, sz == 0 { f.size = size }
+            if f.size == 0 { f.size = size } // 占位行（size 0）用服务端实际大小补齐
         }
         if let t = try activeTask(forFileID: fileID, in: ctx) {
             t.status = SyncTaskStatus.done.rawValue
@@ -698,7 +701,7 @@ enum SyncStore {
     /// 删除文件落库（B1 行操作第一半）：pendingDelete + deletedAt + 移除进行中任务。
     /// 盘上文件移动（trashItem）由 engine 在事务外执行（文件系统操作不进 Core Data 事务）。
     static func markLocalDeleted(fileID: UUID, in ctx: NSManagedObjectContext) throws {
-        let f = try fileItem(id: fileID, in: ctx)
+        guard let f = try fileItem(id: fileID, in: ctx) else { return } // 无行则无需落库
         let s = try ensureSyncState(forFileID: fileID, in: ctx)
         f.deletedAt = Date()
         // 契约语义：删除 = 远端置墓碑（幂等）；本地九态进回收站视图。
@@ -730,18 +733,19 @@ enum SyncStore {
 
     /// 导入落库（B5 sheet）：拷入本地根 + 建 FileItem 行 + queuedUpload（若目录启用同步）。
     /// 文件拷贝在 store 内做（destined 路径由 relativePath 决定，必须同事务一致）。
+    /// folder 为 nil = 根级导入（B1 根页兜底来源）：无 logicalPath 前缀、无目录归属
+    /// （folderID 落占位 UUID，与 ensureMaterializedState 的对账补齐约定一致）。
     static func importLocalFile(at sourceURL: URL,
-                                folder: ManagedFolder,
+                                folder: ManagedFolder?,
                                 in ctx: NSManagedObjectContext) throws -> ManagedFileItem {
-        let root = rootDirectory
-        let logical = (folder.logicalPath ?? "") + "/" + (sourceURL.lastPathComponent)
+        let logical = (folder?.logicalPath ?? "") + "/" + (sourceURL.lastPathComponent)
         let relative = relativePath(forLogicalPath: logical)
         let dest = resolveLocalURL(relative)
-        try LocalStorageManager.importFile(from: sourceURL, into: dest)
+        _ = try LocalStorageManager.importFile(from: sourceURL, into: dest)
 
         let f = ManagedFileItem(context: ctx)
         f.id = UUID()
-        f.folderID = folder.id
+        f.folderID = folder?.id ?? UUID() // 根级导入：无目录归属占位，对账/移动后补齐
         f.name = sourceURL.lastPathComponent
         f.relativePath = relative
         f.mimeType = nil // MVP 不做类型嗅探（QuickLook 按扩展名渲染）
@@ -753,10 +757,11 @@ enum SyncStore {
         f.deletedAt = nil
 
         let s = try ensureSyncState(forFileID: f.id, in: ctx)
-        s.syncStatus = folder.syncEnabled
+        let syncEnabled = folder?.syncEnabled ?? false // 根级导入默认 localOnly（无三态上下文）
+        s.syncStatus = syncEnabled
             ? SyncStatus.queuedUpload.rawValue
             : SyncStatus.localOnly.rawValue
-        if folder.syncEnabled {
+        if syncEnabled {
             _ = try ensureTaskKey(fileID: f.id, in: ctx)
         }
         try ctx.save()

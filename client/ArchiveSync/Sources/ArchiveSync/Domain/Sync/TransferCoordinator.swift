@@ -15,6 +15,7 @@
 // ⚠️ 本源码未经 Mac 编译验证（Task #18；Task #19 增补 shouldContinue 协作式暂停/取消）。
 
 import Foundation
+import CryptoKit // SHA256（下载流式哈希，X-Content-SHA256 校验）
 
 /// 上传计划（engine 从 PendingUpload 组装；TransferCoordinator 不认识 Core Data）。
 struct UploadPlan {

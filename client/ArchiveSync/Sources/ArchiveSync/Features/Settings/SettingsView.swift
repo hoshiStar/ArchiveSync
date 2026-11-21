@@ -133,16 +133,20 @@ struct NetworkPolicyView: View {
 struct StoragePolicyView: View {
     var body: some View {
         List {
-            Section("服务端策略（只读）") {
+            Section {
                 row("版本保留", "每个对象保留最近 5 个版本")
                 row("回收站", "删除的文件保留 30 天，到期自动清除")
+            } header: {
+                Text("服务端策略（只读）")
             } footer: {
                 Text("依据：服务端 MaxVersionsPerObject=5、RecycleBinRetention=30 天（versioning.go / lifecycle.go，已实现）。")
             }
-            Section("传输参数（初值）") {
+            Section {
                 row("单文件上限", ByteFormatter.fileSize(APIEndpoints.maxFileSize))
                 row("分块大小", ByteFormatter.fileSize(APIEndpoints.chunkSize))
                 row("并发任务", "最多 \(APIEndpoints.maxConcurrentTransfers) 个")
+            } header: {
+                Text("传输参数（初值）")
             } footer: {
                 Text("以上为初值，性能测量后可能调整（设计文档 §14.7）。分块与并发由客户端执行；服务端在配对会话中下发实际分块大小。")
             }
@@ -174,14 +178,16 @@ struct AboutDiagnosticsView: View {
 
     var body: some View {
         List {
-            Section("关于") {
+            Section {
                 row("App 版本", appVersion)
                 row("分发方式", "免费 Apple ID 个人签名（7 天有效，需每 7 天重签）")
                 row("最低系统", "iOS / iPadOS 15.0")
+            } header: {
+                Text("关于")
             } footer: {
                 Text("免费个人签名的构建 7 天后过期；若 App 无法打开，用 Xcode 重新运行即可（见 client/README.md）。")
             }
-            Section("诊断") {
+            Section {
                 Button {
                     Task {
                         let summary = await SyncEngine.shared.diagnosticSummary()
@@ -195,6 +201,8 @@ struct AboutDiagnosticsView: View {
                     Text("已复制到剪贴板（不含任何文件内容）。")
                         .font(.caption).foregroundColor(.secondary)
                 }
+            } header: {
+                Text("诊断")
             } footer: {
                 Text("诊断信息仅包含 App 版本、连接与同步状态，不包含文件名或文件内容。")
             }
