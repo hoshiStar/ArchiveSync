@@ -21,8 +21,8 @@
 
 对齐设计文档第 14 节第 9 条：**Human 已答复没有付费开发者账号**，采用免费 Apple ID 个人签名真机侧载，不做 TestFlight / App Store。
 
-- [ ] Xcode → Settings → Accounts → 登录 Apple ID（**免费即可**，Personal Team，无需 $99/年付费会员）。
-- [ ] Signing & Capabilities → Team 选 **Personal Team**。
+- [x] Xcode → Settings → Accounts → 登录 Apple ID（**2026-11-21 已完成**：Apple ID `8617328337102` 已登录，Team 显示「兴磊 陈 (Personal Team)」，Role: User——免费个人签名前提就绪，无需付费会员）。
+- [ ] Signing & Capabilities → Team 选 **兴磊 陈 (Personal Team)**。
 - [ ] Bundle Identifier：工程当前为占位值 `com.archivesync.app`，签名前在 Xcode → Signing & Capabilities 改为全设备唯一值（如 `com.<你的名字>.archivesync`），避免与真机上其他 App 冲突。
 - [ ] 确认未启用需要付费资格的能力（Push Notifications、App Groups、iCloud 等 MVP 均不需要）。
 - [ ] **7 天重签提醒**：免费个人签名 7 天过期，到期后 App 无法启动；每 7 天需用数据线连 Mac 重新 ⌘R 签名安装一次（数据不丢，签名只影响启动）。在日历设一个 7 天周期提醒。
@@ -66,7 +66,7 @@
 | --- | --- | --- |
 | Mac | 能运行下列 Xcode 并用数据线连接两台真机 | 待填（机型 / macOS 版本） |
 | Xcode | 需支持 iOS 15 部署目标并能打开 swift-tools 5.9 的 Swift Package（5.7+ 均可）；实测参考环境 Xcode 27（支持 iOS 15–27 部署目标区间） | 待填（本机 Xcode 版本） |
-| 开发者账号 | **无付费账号**（Human 已答复）→ 免费 Apple ID 个人签名（Personal Team），7 天重签；不走 TestFlight / App Store | 待填（用于签名的 Apple ID，可留邮箱前缀） |
+| 开发者账号 | **无付费账号**（Human 已答复）→ 免费 Apple ID 个人签名（Personal Team），7 天重签；不走 TestFlight / App Store | 已用 Apple ID：8617328337102（手机号）；Team：兴磊 陈 (Personal Team) |
 | 真机 1 | iPhone，iOS 27 | UDID：待填 ｜ 实际系统版本：待填 |
 | 真机 2 | iPad Air 2，iPadOS 15.8.2（该机型系统上限） | UDID：待填 ｜ 实际系统版本：待填 |
 | 重签提醒 | 免费签名 7 天过期，每 7 天重签重装一次 | 已设日历提醒：[ ] |
