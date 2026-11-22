@@ -863,6 +863,58 @@ final class SyncEngine {
         }
     }
 
+    /// 导入一个文件夹树：逐目录登记元数据、逐文件进入现有上传队列。
+    func importFolder(at sourceURL: URL, into folderLocalID: UUID?) async throws {
+        let rootAccess = sourceURL.startAccessingSecurityScopedResource()
+        defer { if rootAccess { sourceURL.stopAccessingSecurityScopedResource() } }
+        let rootName = sourceURL.lastPathComponent
+        let rootCtx = store.newBackgroundContext()
+        let rootFolder = try await SyncStore.perform(rootCtx) { ctx -> UUID in
+            let parent = try folderLocalID.flatMap { try SyncStore.folder(id: $0, in: ctx) }
+            let parentPath = parent?.logicalPath ?? ""
+            let path = parentPath.isEmpty ? rootName : "\(parentPath)/\(rootName)"
+            return try SyncStore.ensureLocalFolder(named: rootName, logicalPath: path, parent: parent, in: ctx).id
+        }
+        guard let enumerator = FileManager.default.enumerator(at: sourceURL, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isHiddenKey]) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        for case let url as URL in enumerator {
+            let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isHiddenKey])
+            if values.isHidden == true { continue }
+            let relative = String(url.path.dropFirst(sourceURL.path.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !relative.isEmpty else { continue }
+            let parts = relative.split(separator: "/").map(String.init)
+            var parentID = rootFolder
+            var path = rootName
+            if parts.count > 1 {
+                for part in parts.dropLast() {
+                    path += "/" + part
+                    let ctx = store.newBackgroundContext()
+                    parentID = try await SyncStore.perform(ctx) { c in
+                        let p = try SyncStore.folder(id: parentID, in: c)
+                        return try SyncStore.ensureLocalFolder(named: part, logicalPath: path, parent: p, in: c).id
+                    }
+                }
+            }
+            if values.isDirectory == true {
+                path += "/" + parts.last!
+                let ctx = store.newBackgroundContext()
+                _ = try await SyncStore.perform(ctx) { c in
+                    try SyncStore.ensureLocalFolder(named: parts.last!, logicalPath: path, parent: SyncStore.folder(id: parentID, in: c), in: c)
+                }
+            } else if values.isRegularFile == true {
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                let ctx = store.newBackgroundContext()
+                try await SyncStore.perform(ctx) { c in
+                    guard let parent = try SyncStore.folder(id: parentID, in: c) else { throw SyncStoreError.entityMissing }
+                    _ = try SyncStore.importLocalFile(at: url, folder: parent, in: c)
+                }
+            }
+        }
+        await syncIfNeeded()
+    }
+
     /// 文件夹三态保存（B3）：写库 + 整树有效值重算（复用 #18 recomputeSyncEnabled，
     /// UI 不重写推导——qaChecklist ③）。
     func saveFolderSyncMode(folderLocalID: UUID, mode: FolderSyncMode) async -> Bool {

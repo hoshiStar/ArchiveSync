@@ -21,6 +21,9 @@ struct FilesView: View {
     /// 初始目录（nil = 根）。push 进入时由 init(initialFolder:) 预置，
     /// .task 统一加载——避免 init 内 Task 与 .task 竞争重置回根目录。
     @State private var initialFolder: SyncEngine.FolderSnapshot?
+    @State private var importerKind: ImportKind = .files
+
+    private enum ImportKind { case files, folder }
 
     init(initialFolder: SyncEngine.FolderSnapshot? = nil) {
         _initialFolder = State(initialValue: initialFolder)
@@ -44,12 +47,14 @@ struct FilesView: View {
             await vm.load(folder: initialFolder)
         }
         .fileImporter(isPresented: $vm.showImporter,
-                      allowedContentTypes: [.data],
+                      allowedContentTypes: importerKind == .files ? [.data] : [.folder],
                       allowsMultipleSelection: true) { result in
             if case .success(let urls) = result {
                 Task {
-                    for url in urls {
-                        await vm.importFile(at: url)
+                    if importerKind == .folder {
+                        for url in urls { await vm.importFolder(at: url) }
+                    } else {
+                        for url in urls { await vm.importFile(at: url) }
                     }
                 }
             }
@@ -164,6 +169,20 @@ struct FilesView: View {
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Menu {
+                    Button { importerKind = .files; vm.showImporter = true } label: {
+                        Label("导入文件", systemImage: "doc.badge.plus")
+                    }
+                    Button { importerKind = .folder; vm.showImporter = true } label: {
+                        Label("导入文件夹", systemImage: "folder.badge.plus")
+                    }
+                    Button { vm.showCreateFolder = true } label: {
+                        Label("新建文件夹", systemImage: "folder")
+                    }
+                } label: { Image(systemName: "plus") }
+                .accessibilityLabel("添加内容")
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Menu {
                     Picker("排序", selection: $sortOrder) {
                         ForEach(SortOrder.allCases, id: \.self) { order in
                             Text(order.rawValue).tag(order)
@@ -173,19 +192,16 @@ struct FilesView: View {
                     Image(systemName: "arrow.up.arrow.down")
                 }
             }
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button {
-                    vm.showImporter = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .accessibilityLabel("导入")
-            }
         }
         .sheet(item: $vm.folderSettingsTarget) { folder in
             NavigationView { // iOS 15 基线：不用 NavigationStack（ui-spec §12）
                 FolderSettingsView(folder: folder)
             }
+        }
+        .alert("新建文件夹", isPresented: $vm.showCreateFolder) {
+            TextField("文件夹名称", text: $vm.newFolderName)
+            Button("取消", role: .cancel) { vm.newFolderName = "" }
+            Button("创建") { Task { await vm.createSubfolder(named: vm.newFolderName); vm.newFolderName = "" } }
         }
         .overlay(alignment: .bottom) {
             if let toastItem = vm.trashToast {

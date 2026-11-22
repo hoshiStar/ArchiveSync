@@ -29,6 +29,8 @@ final class FilesViewModel: ObservableObject {
     @Published var notice: String?
     /// 导入 sheet（B5）。
     @Published var showImporter = false
+    @Published var showCreateFolder = false
+    @Published var newFolderName = ""
     /// 删除 toast（§8.1：「已移入回收站，30 天内可恢复」+ 撤销）。
     @Published var trashToast: SyncEngine.ItemSnapshot?
     /// 文件夹设置 sheet（B3）。
@@ -93,6 +95,16 @@ final class FilesViewModel: ObservableObject {
             await load(folder: currentFolder)
         } else {
             notice = "导入失败：文件未能拷入本地库，原文件保持原位不受影响。请确认存储空间后重试。"
+        }
+    }
+
+    /// 递归导入系统 Files 中选中的目录，保留相对目录结构。
+    func importFolder(at url: URL) async {
+        do {
+            try await engine.importFolder(at: url, into: currentFolder?.localID)
+            await load(folder: currentFolder)
+        } catch {
+            notice = "导入文件夹失败：\(error.localizedDescription)"
         }
     }
 

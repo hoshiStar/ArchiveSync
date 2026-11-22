@@ -134,6 +134,23 @@ enum SyncStore {
         return try ctx.fetch(req).first
     }
 
+    /// 为本地导入创建目录行，默认继承父目录的同步策略。
+    static func ensureLocalFolder(named name: String, logicalPath: String, parent: ManagedFolder?, in ctx: NSManagedObjectContext) throws -> ManagedFolder {
+        if let existing = try allFolders(in: ctx).first(where: { $0.logicalPath == logicalPath }) { return existing }
+        let f = ManagedFolder(context: ctx)
+        f.id = UUID()
+        f.name = name
+        f.logicalPath = logicalPath
+        f.parentID = parent?.id
+        f.syncMode = FolderSyncMode.inherit.rawValue
+        f.syncEnabled = parent?.syncEnabled ?? false
+        f.remoteFolderID = nil
+        f.createdAt = Date()
+        f.updatedAt = Date()
+        try ctx.save()
+        return f
+    }
+
     static func folder(byRemoteID remoteID: String, in ctx: NSManagedObjectContext) throws -> ManagedFolder? {
         let req = NSFetchRequest<ManagedFolder>(entityName: "CDFolder")
         req.predicate = NSPredicate(format: "remoteFolderID == %@", remoteID)
@@ -741,6 +758,8 @@ enum SyncStore {
         let logical = (folder?.logicalPath ?? "") + "/" + (sourceURL.lastPathComponent)
         let relative = relativePath(forLogicalPath: logical)
         let dest = resolveLocalURL(relative)
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
         _ = try LocalStorageManager.importFile(from: sourceURL, into: dest)
 
         let f = ManagedFileItem(context: ctx)
