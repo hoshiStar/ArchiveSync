@@ -191,6 +191,10 @@ enum SyncStore {
             managed.id = UUID()
             managed.remoteFolderID = view.id
             managed.createdAt = Date()
+            // syncEnabled 是必填字段：新建行必须先落一个初值，随后由
+            // recomputeSyncEnabled 按父链三态整树重算覆盖；不赋值会让 save 抛
+            // NSValidationMissingMandatoryProperty(1570)，整轮同步在目录对账阶段失败。
+            managed.syncEnabled = false
         }
         managed.name = view.name
         managed.logicalPath = view.logicalPath

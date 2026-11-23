@@ -909,7 +909,9 @@ final class SyncEngine {
             try SyncStore.applyFileRelocation(fileID: fileID,
                                               name: name,
                                               relativePath: newRelative,
-                                              folderID: nil,
+                                              // 改名不动目录归属：必须回填原 folderID（传 nil 会被当成
+                                              // 「移到根目录」，写进一个不属于任何目录的占位 id）。
+                                              folderID: info.folderID,
                                               in: ctx)
         }
         return await alignFileRemoteAfterRelocation(fileID: fileID,
