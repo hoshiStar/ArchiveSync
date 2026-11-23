@@ -90,7 +90,9 @@ struct FilesView: View {
                                 HStack(spacing: 6) {
                                     SyncStatusBadge(status: folder.syncEnabled ? "inSync" : "localOnly", showsCaption: false)
                                     if isOverridden(folder) {
-                                        Text("已覆盖")
+                                        // 语义 = 该目录自带策略、不继承上级（不是文件被覆盖），
+                                        // 所以文案写「独立策略」避免误读成「已覆盖文件」。
+                                        Text("独立策略")
                                             .font(.caption2)
                                             .foregroundColor(.orange)
                                     }
@@ -356,9 +358,10 @@ private struct MoveDestinationView: View {
                                     .foregroundColor(.blue)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(folder.name)
-                                    // 根级目录的 logicalPath 就是名字本身，重复显示没有信息量。
-                                    if folder.logicalPath != folder.name {
-                                        Text(folder.logicalPath)
+                                    // 根级目录的 logicalPath 是「/名字」，去掉前导斜杠后与名字相同，
+                                    // 重复显示没有信息量。
+                                    if let path = displayPath(for: folder) {
+                                        Text(path)
                                             .font(.caption2)
                                             .foregroundColor(.secondary)
                                             .lineLimit(1)
@@ -396,6 +399,13 @@ private struct MoveDestinationView: View {
                 loading = false
             }
         }
+    }
+
+    /// 目录行副标题：逻辑路径去掉前导「/」后与名字相同就不显示（避免「SyncTest / /SyncTest」）。
+    private func displayPath(for folder: SyncEngine.FolderSnapshot) -> String? {
+        let raw = folder.logicalPath
+        let normalized = raw.hasPrefix("/") ? String(raw.dropFirst()) : raw
+        return normalized == folder.name ? nil : raw
     }
 }
 

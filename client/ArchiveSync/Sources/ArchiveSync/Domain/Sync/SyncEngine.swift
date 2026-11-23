@@ -57,6 +57,8 @@ final class SyncEngine {
 
     /// 最近一轮同步的错误摘要（UI 侧只读；nil = 上轮成功或从未跑过）。
     private(set) var lastSyncError: String?
+    /// 跳过同步的原因（已配置服务器但令牌缺失等）；UI 侧只读，用于解释「为什么没同步」。
+    private(set) var lastSkipReason: String?
     /// 401 后置位：令牌失效，需要重新配对（ui-spec §1 全局处置）。
     private(set) var needsReauthentication = false
 
@@ -81,27 +83,51 @@ final class SyncEngine {
     // MARK: - 入口
 
     /// 同步触发时机：前台激活 / 手动「立即同步」/ 后台调度窗口（设计文档 §14.10）。
-    /// 未配置服务器或未登录时静默返回（本地功能不受影响，设计文档 §1 本地优先）。
+    /// 未配置服务器时静默返回（本地功能不受影响，设计文档 §1 本地优先）；
+    /// 已配置但令牌读不到时不算静默——置 needsReauthentication 并给出可见原因，
+    /// 否则用户会以为「已连接、已同步」（P4：发生了什么 + 影响 + 下一步）。
     func syncIfNeeded() async {
         guard lock.try() else { return } // 已在同步：跳过本轮（防重入）
         defer { lock.unlock() }
-        guard api.config != nil, api.tokenProvider?() != nil else { return }
 
+        guard api.config != nil else {
+            lastSkipReason = nil // 未配对属正常本地态，由 B1 顶部连接提示承担
+            notifySyncCycleFinished()
+            return
+        }
+        guard api.tokenProvider?() != nil else {
+            needsReauthentication = true
+            lastSkipReason = "同步令牌已丢失（本机读不到）。本地内容仍可用，重新配对后才能与服务端对齐。"
+            notifySyncCycleFinished()
+            return
+        }
+
+        lastSkipReason = nil
         do {
             try await runSyncCycle()
             lastSyncError = nil
+            needsReauthentication = false // 本轮通得过授权：解除失效标记
         } catch let APIClientError.http(err, code) {
             if code == 401 {
                 // 契约 §0：令牌失效不区分原因，处置统一为重新配对。
                 needsReauthentication = true
-                lastSyncError = "连接已失效，需要重新配对"
+                lastSyncError = "连接已失效，需要重新配对。本地内容不受影响。"
             } else {
                 lastSyncError = describe(error: err, statusCode: code)
             }
         } catch {
             lastSyncError = describe(error: error, statusCode: nil)
         }
+        notifySyncCycleFinished()
     }
+
+    /// 每轮同步结束后广播：列表页据此刷新状态徽标（否则同步成功仍显示「待上传」）。
+    private func notifySyncCycleFinished() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .archiveSyncSyncCycleFinished, object: self)
+        }
+    }
+
 
     /// 中文化错误摘要（ui-spec §11 文案纪律：发生了什么 + 影响 + 下一步）。
     private func describe(error: Error, statusCode: Int?) -> String {
@@ -1290,4 +1316,12 @@ final class SyncEngine {
         }
         return lines.joined(separator: "\n")
     }
+}
+
+// MARK: - 通知
+
+extension Notification.Name {
+    /// 每轮同步结束（成功 / 失败 / 跳过）后广播一次：列表页据此重算状态徽标与顶部提示。
+    /// 用通知而非 SwiftUI 观察态，避免在 Domain 层引入 UI 框架依赖。
+    static let archiveSyncSyncCycleFinished = Notification.Name("archiveSync.syncCycleFinished")
 }

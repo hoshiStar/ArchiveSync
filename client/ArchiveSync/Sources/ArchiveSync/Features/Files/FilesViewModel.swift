@@ -79,9 +79,33 @@ final class FilesViewModel: ObservableObject {
     }
 
     private let engine: SyncEngine
+    /// 同步结束通知（本地仍显示旧徽标 = 用户以为没同步，故同步结束即重算一次）。
+    private var syncObserver: NSObjectProtocol?
 
     init(engine: SyncEngine = .shared) {
         self.engine = engine
+        syncObserver = NotificationCenter.default.addObserver(
+            forName: .archiveSyncSyncCycleFinished,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshAfterSyncCycle()
+            }
+        }
+    }
+
+    deinit {
+        if let syncObserver = syncObserver {
+            NotificationCenter.default.removeObserver(syncObserver)
+        }
+    }
+
+    /// 同步结束后的静默刷新：只重算列表与徽标，不弹提示；
+    /// 弹窗进行中（改名/移动）先不动，避免把用户正在操作的界面换掉。
+    private func refreshAfterSyncCycle() async {
+        guard moveTarget == nil, !showRename, !showCreateFolder else { return }
+        await load(folder: currentFolder)
     }
 
     // MARK: 加载
@@ -111,8 +135,12 @@ final class FilesViewModel: ObservableObject {
     private func refreshConnectionNotice() async {
         if !SessionStore.isPaired() {
             notice = "未连接服务器：以下为本地内容，连接服务器后可选择同步。"
-        } else if SyncEngine.shared.needsReauthentication {
-            notice = "连接已失效，需要重新配对。本地功能不受影响。"
+        } else if engine.needsReauthentication {
+            // 令牌缺失/401 时给出具体原因（「为什么没同步」），而不是笼统的已失效。
+            notice = engine.lastSkipReason ?? "连接已失效，需要重新配对。本地功能不受影响。"
+        } else if let err = engine.lastSyncError, !err.isEmpty {
+            // 同步失败必须可见：否则用户会以为本地内容已经上传（P4）。
+            notice = err
         } else {
             notice = nil
         }
