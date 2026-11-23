@@ -41,6 +41,9 @@ final class FilesViewModel: ObservableObject {
     @Published var renameText = ""
     /// 移动目标选择 sheet（文件或文件夹；nil = 不展示）。
     @Published var moveTarget: MoveTarget?
+    /// 面包屑路径（B1 §5.2）：由 VM 在每次 load 后重算，
+    /// 避免用面包屑回跳/目录改名后面包屑仍停在旧路径。
+    @Published var breadcrumbChain: [SyncEngine.FolderSnapshot] = []
 
     /// 重命名对象（文件或文件夹同一入口）。
     enum RenameTarget {
@@ -95,6 +98,7 @@ final class FilesViewModel: ObservableObject {
             currentFolder = nil
         }
         subfolders = tree.filter { $0.parentLocalID == currentFolder?.localID }
+        breadcrumbChain = breadcrumbChain(in: tree, for: currentFolder)
         if let folderID = currentFolder?.localID {
             items = await engine.fetchItems(folderID: folderID, includeDeleted: false)
         } else {
@@ -118,12 +122,20 @@ final class FilesViewModel: ObservableObject {
 
     /// 顶部路径（B1：可点中间层级回跳——ui-spec §5.2）。
     func breadcrumb() async -> [SyncEngine.FolderSnapshot] {
-        guard var folder = currentFolder else { return [] }
-        var chain = [folder]
         let tree = await engine.fetchFolderTree()
-        while let parent = folder.parentLocalID.flatMap({ id in tree.first(where: { $0.localID == id }) }) {
+        return breadcrumbChain(in: tree, for: currentFolder)
+    }
+
+    /// 由已知的目录树推导面包屑（父链上溯）；不触发二次取树。
+    private func breadcrumbChain(in tree: [SyncEngine.FolderSnapshot], for folder: SyncEngine.FolderSnapshot?) -> [SyncEngine.FolderSnapshot] {
+        guard var folder = folder else { return [] }
+        var chain = [folder]
+        var guardCount = 0
+        while let parent = folder.parentLocalID.flatMap({ id in tree.first(where: { $0.localID == id }) }),
+              guardCount < tree.count {
             chain.insert(parent, at: 0)
             folder = parent
+            guardCount += 1
         }
         return chain
     }

@@ -290,7 +290,6 @@ private struct ItemRow: View {
 
 private struct BreadcrumbBar: View {
     @ObservedObject var vm: FilesViewModel
-    @State private var chain: [SyncEngine.FolderSnapshot] = []
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -298,7 +297,7 @@ private struct BreadcrumbBar: View {
                 Button("文件") {
                     Task { await vm.load(folder: nil) }
                 }
-                ForEach(chain, id: \.localID) { folder in
+                ForEach(vm.breadcrumbChain, id: \.localID) { folder in
                     Text("›").foregroundColor(.secondary)
                     Button(folder.name) {
                         Task { await vm.load(folder: folder) }
@@ -306,9 +305,6 @@ private struct BreadcrumbBar: View {
                 }
             }
             .font(.footnote)
-        }
-        .task {
-            chain = await vm.breadcrumb()
         }
     }
 }
