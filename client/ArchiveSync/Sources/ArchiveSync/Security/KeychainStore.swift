@@ -22,10 +22,18 @@ enum KeychainStore {
 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess,
-              let data = item as? Data,
-              let value = String(data: data, encoding: .utf8) else { return nil }
-        return value
+        if status == errSecSuccess,
+           let data = item as? Data,
+           let value = String(data: data, encoding: .utf8) {
+            return value
+        }
+        // 模拟器（无开发者证书签名）里 Keychain 会返回 -25300/-34018：
+        // 只在该环境下回退到沙盒内的调试文件，真机行为不变。
+        #if targetEnvironment(simulator)
+        return simulatorFallbackToken(service: service)
+        #else
+        return nil
+        #endif
     }
 
     /// 写令牌（verify 成功后调用；已存在则更新）。
@@ -43,15 +51,18 @@ enum KeychainStore {
         if updateStatus == errSecItemNotFound {
             query[kSecAttrAccount as String] = accountDevice
             query.merge(attributes) { _, new in new }
-            return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+            if SecItemAdd(query as CFDictionary, nil) == errSecSuccess { return true }
+            return storeSimulatorFallbackToken(token, service: service)
         }
-        return updateStatus == errSecSuccess
+        if updateStatus == errSecSuccess { return true }
+        return storeSimulatorFallbackToken(token, service: service)
     }
 
     /// 删令牌（401 处置「重新配对」或用户主动断开时调用）。
     @discardableResult
     static func deleteToken(service: String = serviceToken) -> Bool {
         let status = SecItemDelete(baseQuery(service: service) as CFDictionary)
+        removeSimulatorFallbackToken(service: service)
         return status == errSecSuccess || status == errSecItemNotFound
     }
 
@@ -62,4 +73,39 @@ enum KeychainStore {
             kSecAttrAccount as String: accountDevice
         ]
     }
+
+    // MARK: - 仅模拟器的令牌回退（真机构建不参与编译）
+
+    #if targetEnvironment(simulator)
+    private static func fallbackURL(service: String) -> URL? {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory,
+                                           in: .userDomainMask).first
+        return dir?.appendingPathComponent("\(service).simulator-token")
+    }
+
+    private static func simulatorFallbackToken(service: String) -> String? {
+        guard let url = fallbackURL(service: service),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func storeSimulatorFallbackToken(_ token: String, service: String) -> Bool {
+        guard let url = fallbackURL(service: service) else { return false }
+        do {
+            try token.write(to: url, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func removeSimulatorFallbackToken(service: String) {
+        guard let url = fallbackURL(service: service) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+    #else
+    private static func storeSimulatorFallbackToken(_ token: String, service: String) -> Bool { false }
+    private static func removeSimulatorFallbackToken(service: String) {}
+    #endif
 }
