@@ -342,6 +342,7 @@ private struct MoveDestinationView: View {
                         }
                     } header: {
                         Text("把「\(target.name)」移动到")
+                            .textCase(nil) // 分组列表会把 header 自动大写，文件名要保持原样
                     }
                 }
 
@@ -355,10 +356,13 @@ private struct MoveDestinationView: View {
                                     .foregroundColor(.blue)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(folder.name)
-                                    Text(folder.logicalPath)
-                                        .font(.caption2)
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
+                                    // 根级目录的 logicalPath 就是名字本身，重复显示没有信息量。
+                                    if folder.logicalPath != folder.name {
+                                        Text(folder.logicalPath)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                                 Spacer()
                             }
@@ -366,6 +370,7 @@ private struct MoveDestinationView: View {
                     }
                 } header: {
                     Text(canMoveToRoot ? "或移动到某个文件夹" : "把「\(target.name)」移动到")
+                        .textCase(nil)
                 }
 
                 if !loading && folders.isEmpty {
