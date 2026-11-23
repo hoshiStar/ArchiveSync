@@ -35,6 +35,45 @@ final class FilesViewModel: ObservableObject {
     @Published var trashToast: SyncEngine.ItemSnapshot?
     /// 文件夹设置 sheet（B3）。
     @Published var folderSettingsTarget: SyncEngine.FolderSnapshot?
+    /// 重命名弹窗（文件或文件夹；nil = 不展示）。
+    @Published var renameTarget: RenameTarget?
+    @Published var showRename = false
+    @Published var renameText = ""
+    /// 移动目标选择 sheet（文件或文件夹；nil = 不展示）。
+    @Published var moveTarget: MoveTarget?
+
+    /// 重命名对象（文件或文件夹同一入口）。
+    enum RenameTarget {
+        case file(SyncEngine.ItemSnapshot)
+        case folder(SyncEngine.FolderSnapshot)
+
+        var name: String {
+            switch self {
+            case .file(let item): return item.name
+            case .folder(let folder): return folder.name
+            }
+        }
+    }
+
+    /// 移动对象（sheet(item:) 需要 Identifiable）。
+    enum MoveTarget: Identifiable {
+        case file(SyncEngine.ItemSnapshot)
+        case folder(SyncEngine.FolderSnapshot)
+
+        var id: UUID {
+            switch self {
+            case .file(let item): return item.localID
+            case .folder(let folder): return folder.localID
+            }
+        }
+
+        var name: String {
+            switch self {
+            case .file(let item): return item.name
+            case .folder(let folder): return folder.name
+            }
+        }
+    }
 
     private let engine: SyncEngine
 
@@ -48,10 +87,15 @@ final class FilesViewModel: ObservableObject {
     /// 根页文件 = folderID 不匹配任何目录行的行（materialize 占位/纯本地根级文件）；
     /// 引擎侧 fetchRootItems 用 SyncStore.fileItems(folderID: nil) 过滤（Task #19 增补）。
     func load(folder: SyncEngine.FolderSnapshot?) async {
-        currentFolder = folder
         let tree = await engine.fetchFolderTree()
-        subfolders = tree.filter { $0.parentLocalID == folder?.localID }
-        if let folderID = folder?.localID {
+        // 目录改名/移动后快照会过期：按 localID 重新取一次，导航标题与路径跟着刷新。
+        if let folder = folder {
+            currentFolder = tree.first(where: { $0.localID == folder.localID }) ?? folder
+        } else {
+            currentFolder = nil
+        }
+        subfolders = tree.filter { $0.parentLocalID == currentFolder?.localID }
+        if let folderID = currentFolder?.localID {
             items = await engine.fetchItems(folderID: folderID, includeDeleted: false)
         } else {
             items = await engine.fetchRootItems()
@@ -89,8 +133,8 @@ final class FilesViewModel: ObservableObject {
     /// 导入（B5 Files 选择器回调）：按所在文件夹三态决定是否生成上传任务。
     /// importFile 非 throws（失败返回 false）——错误文案按 P4 三要素给「下一步」。
     func importFile(at url: URL) async {
-        guard let folder = currentFolder else { return }
-        let ok = await engine.importFile(at: url, into: folder.localID)
+        // nil 表示根目录；SyncEngine.importFile 支持根级文件导入。
+        let ok = await engine.importFile(at: url, into: currentFolder?.localID)
         if ok {
             await load(folder: currentFolder)
         } else {
@@ -126,27 +170,104 @@ final class FilesViewModel: ObservableObject {
         await load(folder: currentFolder)
     }
 
-    /// 重命名（行操作；本地文件与元数据一起改，同步由引擎按基线对账）。
-    func renameItem(_ item: SyncEngine.ItemSnapshot, to newName: String) async {
+    // MARK: 重命名 / 移动（行操作；盘上与元数据一起改，服务器靠重传对齐）
+
+    func beginRename(item: SyncEngine.ItemSnapshot) {
+        renameTarget = .file(item)
+        renameText = item.name
+        showRename = true
+    }
+
+    func beginRename(folder: SyncEngine.FolderSnapshot) {
+        renameTarget = .folder(folder)
+        renameText = folder.name
+        showRename = true
+    }
+
+    func cancelRename() {
+        renameTarget = nil
+        renameText = ""
+    }
+
+    /// 提交改名：先让弹窗关闭，再执行；失败时用顶部提示给出下一步。
+    func commitRename() async {
+        guard let target = renameTarget else { return }
+        let name = renameText
+        renameTarget = nil
+        renameText = ""
         do {
-            let fileURL = SyncStore.resolveLocalURL(item.relativePath)
-            _ = try LocalStorageManager.renameItem(at: fileURL, to: newName)
+            let outcome: SyncEngine.MutationOutcome
+            switch target {
+            case .file(let item):
+                outcome = try await engine.renameItem(fileID: item.localID, to: name)
+            case .folder(let folder):
+                outcome = try await engine.renameFolder(folderID: folder.localID, to: name)
+            }
             await load(folder: currentFolder)
+            notice = outcome.warning
         } catch {
-            notice = "重命名失败：\(error.localizedDescription)。"
+            notice = error.localizedDescription
         }
     }
 
-    /// 移动到其他文件夹（行操作）。
-    func moveItem(_ item: SyncEngine.ItemSnapshot, to folder: SyncEngine.FolderSnapshot) async {
-        do {
-            let sourceURL = SyncStore.resolveLocalURL(item.relativePath)
-            let targetDir = SyncStore.resolveLocalURL(folder.logicalPath)
-            try LocalStorageManager.moveItem(at: sourceURL, to: targetDir)
-            await load(folder: currentFolder)
-        } catch {
-            notice = "移动失败：\(error.localizedDescription)。"
+    func beginMove(item: SyncEngine.ItemSnapshot) {
+        moveTarget = .file(item)
+    }
+
+    func beginMove(folder: SyncEngine.FolderSnapshot) {
+        moveTarget = .folder(folder)
+    }
+
+    /// 可用的移动目标：文件可去任意其他文件夹；文件夹不能去自己或自己的子树。
+    func moveDestinations() async -> [SyncEngine.FolderSnapshot] {
+        let tree = await engine.fetchFolderTree()
+        let sorted = tree.sorted { $0.logicalPath.localizedStandardCompare($1.logicalPath) == .orderedAscending }
+        guard let target = moveTarget else { return sorted }
+        switch target {
+        case .file(let item):
+            return sorted.filter { $0.localID != item.folderLocalID }
+        case .folder(let folder):
+            let blocked = descendantIDs(of: folder.localID, in: tree).union([folder.localID])
+            return sorted.filter { !blocked.contains($0.localID) }
         }
+    }
+
+    /// 提交移动；成功即关闭 sheet，失败保留 sheet 并在顶部说明原因。
+    func commitMove(to folder: SyncEngine.FolderSnapshot) async {
+        guard let target = moveTarget else { return }
+        do {
+            let outcome: SyncEngine.MutationOutcome
+            switch target {
+            case .file(let item):
+                outcome = try await engine.moveItem(fileID: item.localID, toFolderID: folder.localID)
+            case .folder(let source):
+                outcome = try await engine.moveFolder(folderID: source.localID, toParentID: folder.localID)
+            }
+            moveTarget = nil
+            await load(folder: currentFolder)
+            notice = outcome.warning
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
+    private func descendantIDs(of folderID: UUID, in tree: [SyncEngine.FolderSnapshot]) -> Set<UUID> {
+        var ids: Set<UUID> = []
+        var changed = true
+        var guardCounter = 0
+        while changed {
+            changed = false
+            guardCounter += 1
+            if guardCounter > tree.count + 1 { break }
+            for f in tree {
+                guard let parent = f.parentLocalID else { continue }
+                if (parent == folderID || ids.contains(parent)), !ids.contains(f.localID) {
+                    ids.insert(f.localID)
+                    changed = true
+                }
+            }
+        }
+        return ids
     }
 
     // MARK: 三态（B3）
@@ -156,6 +277,10 @@ final class FilesViewModel: ObservableObject {
         do {
             let parentURL = currentFolder.map { SyncStore.resolveLocalURL($0.logicalPath) }
             _ = try LocalStorageManager.createFolder(named: name, under: parentURL)
+            guard await engine.createLocalFolder(named: name, parentLocalID: currentFolder?.localID) else {
+                notice = "文件夹已创建，但列表记录保存失败。请重新进入文件页刷新。"
+                return
+            }
             await load(folder: currentFolder)
         } catch {
             notice = "新建文件夹失败：\(error.localizedDescription)。"

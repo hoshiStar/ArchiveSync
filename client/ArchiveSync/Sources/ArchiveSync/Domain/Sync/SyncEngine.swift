@@ -18,6 +18,37 @@
 import Foundation
 import CoreData
 
+/// 重命名/移动的用户可见错误（LocalizedError 直接给 P4 三要素文案：发生了什么 + 下一步）。
+enum FileMutationError: LocalizedError {
+    case emptyName
+    case invalidName
+    case nameTaken
+    case itemMissing
+    case folderMissing
+    case invalidTarget
+    case fileOperation(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyName:
+            return "名称不能为空，请输入新的名称。"
+        case .invalidName:
+            return "名称不能包含「/」「:」，也不能是「.」或「..」，请换一个名称。"
+        case .nameTaken:
+            return "同一位置已有同名内容，请换一个名称。"
+        case .itemMissing:
+            return "该文件不存在或已在回收站，请刷新列表后重试。"
+        case .folderMissing:
+            return "目标文件夹不存在，请刷新列表后重试。"
+        case .invalidTarget:
+            return "不能把文件夹移动到它自己或它的子文件夹里，请换一个位置。"
+        case .fileOperation(let message):
+            return "文件操作失败：\(message)"
+        }
+    }
+}
+
+
 final class SyncEngine {
     static let shared = SyncEngine()
 
@@ -611,12 +642,11 @@ final class SyncEngine {
 
     /// B1 根页（nil 文件夹）：不在任何目录下的本地文件行。
     /// 现实来源：materialize 占位行（folderID 为空 UUID，靠对账补齐——#18 取舍披露）
-    /// 与跨目录导入的兜底；folderID=nil 的 SyncStore.fileItems 即「无目录归属」全集。
+    /// 与跨目录导入的兜底；store 侧排除已存在的目录 id，避免根页把子目录文件也列出来。
     func fetchRootItems() async -> [ItemSnapshot] {
         let ctx = store.newBackgroundContext()
         return (try? await SyncStore.perform(ctx) { ctx in
-            try SyncStore.fileItems(folderID: nil, includeDeleted: false, in: ctx)
-                .map { Self.makeItemSnapshot($0) }
+            try SyncStore.rootFileItems(in: ctx).map { Self.makeItemSnapshot($0) }
         }) ?? []
     }
 
@@ -844,6 +874,264 @@ final class SyncEngine {
         }
     }
 
+    // MARK: - 重命名 / 移动（B1 行操作；本地优先，服务器对齐尽力而为）
+
+    /// 重命名/移动的结果：本地一定已生效；warning 只描述服务器侧尚未对齐的情况。
+    struct MutationOutcome {
+        let warning: String?
+        static let ok = MutationOutcome(warning: nil)
+    }
+
+    /// 重命名文件：盘上改名 → 元数据更新 → 已同步对象排队重传（服务端按新路径落库）。
+    func renameItem(fileID: UUID, to newName: String) async throws -> MutationOutcome {
+        let name = try Self.validatedName(newName)
+        let ctx = store.newBackgroundContext()
+        let snapshot = try await SyncStore.perform(ctx) { ctx in
+            try SyncStore.fileLocation(fileID: fileID, in: ctx)
+        }
+        guard let info = snapshot else { throw FileMutationError.itemMissing }
+        guard info.name != name else { return .ok }
+
+        let oldURL = SyncStore.resolveLocalURL(info.relativePath)
+        let newURL = oldURL.deletingLastPathComponent().appendingPathComponent(name)
+        if info.isPresentLocally, FileManager.default.fileExists(atPath: oldURL.path) {
+            if FileManager.default.fileExists(atPath: newURL.path) { throw FileMutationError.nameTaken }
+            do {
+                _ = try LocalStorageManager.renameItem(at: oldURL, to: name)
+            } catch {
+                throw FileMutationError.fileOperation(error.localizedDescription)
+            }
+        }
+
+        let parentRelative = (info.relativePath as NSString).deletingLastPathComponent
+        let newRelative = parentRelative.isEmpty ? name : "\(parentRelative)/\(name)"
+        try await SyncStore.perform(ctx) { ctx in
+            try SyncStore.applyFileRelocation(fileID: fileID,
+                                              name: name,
+                                              relativePath: newRelative,
+                                              folderID: nil,
+                                              in: ctx)
+        }
+        return await alignFileRemoteAfterRelocation(fileID: fileID,
+                                                    hadRemoteObject: info.remoteObjectID != nil,
+                                                    action: "改名")
+    }
+
+    /// 移动文件到另一个文件夹：盘上移动 → 归属与路径更新 → 已同步对象排队重传。
+    func moveItem(fileID: UUID, toFolderID: UUID) async throws -> MutationOutcome {
+        let ctx = store.newBackgroundContext()
+        let payload = try await SyncStore.perform(ctx) { ctx -> (FileLocationSnapshot?, FolderLocationSnapshot?) in
+            (try SyncStore.fileLocation(fileID: fileID, in: ctx),
+             try SyncStore.folderLocation(folderID: toFolderID, in: ctx))
+        }
+        guard let info = payload.0 else { throw FileMutationError.itemMissing }
+        guard let target = payload.1 else { throw FileMutationError.folderMissing }
+        guard target.id != info.folderID else { return .ok }
+
+        let sourceURL = SyncStore.resolveLocalURL(info.relativePath)
+        let targetDir = SyncStore.resolveLocalURL(target.logicalPath)
+        if info.isPresentLocally, FileManager.default.fileExists(atPath: sourceURL.path) {
+            let destURL = targetDir.appendingPathComponent(info.name)
+            if FileManager.default.fileExists(atPath: destURL.path) { throw FileMutationError.nameTaken }
+            do {
+                try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                try LocalStorageManager.moveItem(at: sourceURL, to: destURL)
+            } catch {
+                throw FileMutationError.fileOperation(error.localizedDescription)
+            }
+        }
+
+        let base = SyncStore.relativePath(forLogicalPath: target.logicalPath)
+        let newRelative = base.isEmpty ? info.name : "\(base)/\(info.name)"
+        try await SyncStore.perform(ctx) { ctx in
+            try SyncStore.applyFileRelocation(fileID: fileID,
+                                              name: info.name,
+                                              relativePath: newRelative,
+                                              folderID: target.id,
+                                              in: ctx)
+        }
+        guard info.remoteObjectID != nil else { return .ok }
+        guard target.syncEnabled, target.remoteFolderID != nil else {
+            return MutationOutcome(warning: "已在本机移动。目标文件夹未启用同步，服务器上的原对象仍留在旧位置。")
+        }
+        _ = try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.scheduleReuploadAfterRelocation(fileID: fileID, in: ctx)
+        }
+        syncNow()
+        return .ok
+    }
+
+    /// 重命名文件夹：盘上改名 → 自身与子树路径重写 → 远端目录树尽力推送。
+    func renameFolder(folderID: UUID, to newName: String) async throws -> MutationOutcome {
+        let name = try Self.validatedName(newName)
+        let ctx = store.newBackgroundContext()
+        let snapshot = try await SyncStore.perform(ctx) { ctx in
+            try SyncStore.folderLocation(folderID: folderID, in: ctx)
+        }
+        guard let folder = snapshot else { throw FileMutationError.folderMissing }
+        guard folder.name != name else { return .ok }
+
+        let oldURL = SyncStore.resolveLocalURL(folder.logicalPath)
+        let newURL = oldURL.deletingLastPathComponent().appendingPathComponent(name, isDirectory: true)
+        if FileManager.default.fileExists(atPath: oldURL.path) {
+            if FileManager.default.fileExists(atPath: newURL.path) { throw FileMutationError.nameTaken }
+            do {
+                _ = try LocalStorageManager.renameItem(at: oldURL, to: name)
+            } catch {
+                throw FileMutationError.fileOperation(error.localizedDescription)
+            }
+        }
+
+        let parentLogical = (folder.logicalPath as NSString).deletingLastPathComponent
+        let parentPrefix = parentLogical == "/" ? "" : parentLogical
+        let newLogical = Self.childLogicalPath(parent: parentPrefix, name: name)
+        try await SyncStore.perform(ctx) { ctx in
+            try SyncStore.applyFolderRelocation(folderID: folderID,
+                                                newName: name,
+                                                newParentID: folder.parentLocalID,
+                                                newLogicalPath: newLogical,
+                                                in: ctx)
+        }
+        return await alignFolderRemoteAfterRelocation(folderID: folderID,
+                                                      hadRemoteFolder: folder.remoteFolderID != nil,
+                                                      action: "改名")
+    }
+
+    /// 移动文件夹（连同子树）：防环校验 → 盘上移动 → 子树路径重写 → 远端尽力推送。
+    func moveFolder(folderID: UUID, toParentID: UUID) async throws -> MutationOutcome {
+        let tree = await fetchFolderTree()
+        guard let folder = tree.first(where: { $0.localID == folderID }) else {
+            throw FileMutationError.folderMissing
+        }
+        guard let parent = tree.first(where: { $0.localID == toParentID }) else {
+            throw FileMutationError.folderMissing
+        }
+        guard parent.localID != folder.localID else { throw FileMutationError.invalidTarget }
+        // 目标不能落在自己的子树里：沿目标父链上溯，碰到自己就说明是「移动到自己下面」。
+        var cursor: FolderSnapshot? = parent
+        var guardCounter = 0
+        while let current = cursor {
+            if current.localID == folder.localID { throw FileMutationError.invalidTarget }
+            cursor = current.parentLocalID.flatMap { id in tree.first(where: { $0.localID == id }) }
+            guardCounter += 1
+            if guardCounter > tree.count + 1 { break }
+        }
+        let newLogical = Self.childLogicalPath(parent: parent.logicalPath, name: folder.name)
+        guard newLogical != folder.logicalPath else { return .ok } // 已在该父目录下
+
+        let sourceURL = SyncStore.resolveLocalURL(folder.logicalPath)
+        let targetParentURL = SyncStore.resolveLocalURL(parent.logicalPath)
+        let destURL = targetParentURL.appendingPathComponent(folder.name, isDirectory: true)
+        if FileManager.default.fileExists(atPath: sourceURL.path) {
+            if FileManager.default.fileExists(atPath: destURL.path) { throw FileMutationError.nameTaken }
+            do {
+                try FileManager.default.createDirectory(at: targetParentURL, withIntermediateDirectories: true)
+                try LocalStorageManager.moveItem(at: sourceURL, to: destURL)
+            } catch {
+                throw FileMutationError.fileOperation(error.localizedDescription)
+            }
+        }
+
+        let ctx = store.newBackgroundContext()
+        try await SyncStore.perform(ctx) { ctx in
+            try SyncStore.applyFolderRelocation(folderID: folderID,
+                                                newName: folder.name,
+                                                newParentID: parent.localID,
+                                                newLogicalPath: newLogical,
+                                                in: ctx)
+        }
+        return await alignFolderRemoteAfterRelocation(folderID: folderID,
+                                                      hadRemoteFolder: folder.remoteID != nil,
+                                                      action: "移动")
+    }
+
+    /// 文件改名/移动后的服务器对齐：已同步对象排队重传（服务端只认上传落库的新路径）。
+    private func alignFileRemoteAfterRelocation(fileID: UUID,
+                                                hadRemoteObject: Bool,
+                                                action: String) async -> MutationOutcome {
+        guard hadRemoteObject else { return .ok }
+        let ctx = store.newBackgroundContext()
+        let scheduled = (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.scheduleReuploadAfterRelocation(fileID: fileID, in: ctx)
+        }) ?? false
+        if scheduled {
+            syncNow()
+            return .ok
+        }
+        return MutationOutcome(warning: "已在本机\(action)。该文件所在文件夹未启用同步，服务器上的旧位置不会自动更新。")
+    }
+
+    /// 目录改名/移动后的服务器对齐：父级先于子级 PUT /api/v1/folders/{id}。
+    private func alignFolderRemoteAfterRelocation(folderID: UUID,
+                                                  hadRemoteFolder: Bool,
+                                                  action: String) async -> MutationOutcome {
+        guard hadRemoteFolder else { return .ok }
+        let pushed = await pushFolderSubtree(folderID: folderID)
+        if pushed {
+            syncNow()
+            return .ok
+        }
+        return MutationOutcome(warning: "已在本地\(action)。服务器暂未更新这个目录的位置，连接服务器后可再触发一次同步。")
+    }
+
+    /// 把目录子树位置推给服务端（有远端 id 的目录逐个 PUT；父先子后）。
+    private func pushFolderSubtree(folderID: UUID) async -> Bool {
+        guard api.config != nil, api.tokenProvider?() != nil else { return false }
+        let ctx = store.newBackgroundContext()
+        let folders = (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.folderSubtreeLocations(folderID: folderID, in: ctx)
+        }) ?? []
+        var allOK = true
+        for folder in folders {
+            guard let remoteID = folder.remoteFolderID else { continue }
+            let ok = await pushFolderLocation(remoteID: remoteID,
+                                              name: folder.name,
+                                              logicalPath: folder.logicalPath,
+                                              parentRemoteID: folder.remoteParentID)
+            if !ok { allOK = false }
+        }
+        return allOK
+    }
+
+    private func pushFolderLocation(remoteID: String,
+                                    name: String,
+                                    logicalPath: String,
+                                    parentRemoteID: String?) async -> Bool {
+        guard api.config != nil, api.tokenProvider?() != nil else { return false }
+        do {
+            _ = try await api.requestJSON(FolderPutRequest(logicalPath: logicalPath,
+                                                           name: name,
+                                                           parentId: parentRemoteID,
+                                                           syncMode: nil),
+                                          expect: FolderPutResponse.self,
+                                          path: APIEndpoints.folder(remoteID),
+                                          method: "PUT",
+                                          token: true)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 名称校验（空名/路径分隔符/相对路径特殊名一律拒绝，先于任何盘上操作）。
+    private static func validatedName(_ raw: String) throws -> String {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw FileMutationError.emptyName }
+        guard !name.contains("/"),
+              !name.contains(":"),
+              name != ".",
+              name != ".." else {
+            throw FileMutationError.invalidName
+        }
+        return name
+    }
+
+    private static func childLogicalPath(parent: String, name: String) -> String {
+        var prefix = parent
+        while prefix.hasSuffix("/") { prefix.removeLast() }
+        return prefix + "/" + name
+    }
+
     /// 导入文件（B5 sheet）：拷入本地根 + 建元数据行（三态由所在目录决定，
     /// 上传任务由引擎下轮扫描生成——不在 UI 里直接发请求）。
     /// folderLocalID 传 nil = 根级导入（B1 根页兜底来源；与 fetchRootItems 口径一致）。
@@ -924,6 +1212,25 @@ final class SyncEngine {
                 try SyncStore.setFolderSyncMode(folderID: folderLocalID,
                                                 mode: mode.rawValue,
                                                 in: ctx)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 创建本地文件夹元数据，使文件页树与沙盒目录保持一致。
+    func createLocalFolder(named name: String, parentLocalID: UUID?) async -> Bool {
+        let ctx = store.newBackgroundContext()
+        do {
+            try await SyncStore.perform(ctx) { ctx in
+                let parent = try parentLocalID.flatMap { try SyncStore.folder(id: $0, in: ctx) }
+                let parentPath = parent?.logicalPath ?? ""
+                let logicalPath = parentPath.isEmpty ? name : "\(parentPath)/\(name)"
+                _ = try SyncStore.ensureLocalFolder(named: name,
+                                                    logicalPath: logicalPath,
+                                                    parent: parent,
+                                                    in: ctx)
             }
             return true
         } catch {

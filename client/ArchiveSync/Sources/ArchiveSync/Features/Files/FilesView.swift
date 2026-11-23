@@ -98,7 +98,19 @@ struct FilesView: View {
                             }
                         }
                     }
-                    .swipeActions {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button {
+                            vm.beginMove(folder: folder)
+                        } label: {
+                            Label("移动", systemImage: "folder")
+                        }
+                        .tint(.indigo)
+                        Button {
+                            vm.beginRename(folder: folder)
+                        } label: {
+                            Label("重命名", systemImage: "pencil")
+                        }
+                        .tint(.orange)
                         Button("设置") {
                             vm.folderSettingsTarget = folder
                         }
@@ -126,16 +138,24 @@ struct FilesView: View {
                             alignment: .leading
                         )
                     )
-                    .swipeActions {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
                             Task { await vm.trashItem(item) }
                         } label: {
                             Label("删除", systemImage: "trash")
                         }
-                        Button("详情") {
-                            vm.folderSettingsTarget = nil
+                        Button {
+                            vm.beginMove(item: item)
+                        } label: {
+                            Label("移动", systemImage: "folder")
                         }
-                        .tint(.gray)
+                        .tint(.indigo)
+                        Button {
+                            vm.beginRename(item: item)
+                        } label: {
+                            Label("重命名", systemImage: "pencil")
+                        }
+                        .tint(.orange)
                     }
                 }
                 .onDelete { offsets in
@@ -202,6 +222,16 @@ struct FilesView: View {
             TextField("文件夹名称", text: $vm.newFolderName)
             Button("取消", role: .cancel) { vm.newFolderName = "" }
             Button("创建") { Task { await vm.createSubfolder(named: vm.newFolderName); vm.newFolderName = "" } }
+        }
+        .alert("重命名", isPresented: $vm.showRename, presenting: vm.renameTarget) { _ in
+            TextField("新名称", text: $vm.renameText)
+            Button("取消", role: .cancel) { vm.cancelRename() }
+            Button("保存") { Task { await vm.commitRename() } }
+        } message: { target in
+            Text("「\(target.name)」将改为新名称，本机立即生效。")
+        }
+        .sheet(item: $vm.moveTarget) { target in
+            MoveDestinationView(vm: vm, target: target)
         }
         .overlay(alignment: .bottom) {
             if let toastItem = vm.trashToast {
@@ -279,6 +309,64 @@ private struct BreadcrumbBar: View {
         }
         .task {
             chain = await vm.breadcrumb()
+        }
+    }
+}
+
+/// 移动目标选择（§5.4 行操作）：列出可用文件夹，点选后由 ViewModel 提交。
+/// 文件可去任意其他文件夹；文件夹的候选已剔除自己与子树（VM 侧防环）。
+private struct MoveDestinationView: View {
+    @ObservedObject var vm: FilesViewModel
+    let target: FilesViewModel.MoveTarget
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var folders: [SyncEngine.FolderSnapshot] = []
+    @State private var loading = true
+
+    var body: some View {
+        NavigationView { // iOS 15 基线：不用 NavigationStack（ui-spec §12）
+            List {
+                Section {
+                    ForEach(folders, id: \.localID) { folder in
+                        Button {
+                            Task { await vm.commitMove(to: folder) }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "folder")
+                                    .foregroundColor(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(folder.name)
+                                    Text(folder.logicalPath)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                            }
+                        }
+                    }
+                } header: {
+                    Text("把「\(target.name)」移动到")
+                }
+
+                if !loading && folders.isEmpty {
+                    Section {
+                        Text("还没有可以移动到的其他文件夹。先在文件页新建一个文件夹。")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("移动")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .task {
+                folders = await vm.moveDestinations()
+                loading = false
+            }
         }
     }
 }

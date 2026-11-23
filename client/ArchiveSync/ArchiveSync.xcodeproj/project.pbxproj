@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		04FF684930B17DA400A3FD6A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 04FF684830B17DA400A3FD6A /* Assets.xcassets */; };
+		04FF684C30B17DA400A3FD6A /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 04FF684B30B17DA400A3FD6A /* Preview Assets.xcassets */; };
 		BBBBBBBB0000000000000000 /* ArchiveSyncApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000000 /* ArchiveSyncApp.swift */; };
 		BBBBBBBB0000000000000001 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000001 /* RootView.swift */; };
 		BBBBBBBB0000000000000002 /* ChangelogOperation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000002 /* ChangelogOperation.swift */; };
@@ -45,14 +47,12 @@
 		BBBBBBBB0000000000000023 /* PersistenceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000023 /* PersistenceModel.swift */; };
 		BBBBBBBB0000000000000024 /* SyncStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000024 /* SyncStore.swift */; };
 		BBBBBBBB0000000000000025 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000025 /* KeychainStore.swift */; };
-		04FF684930B17DA400A3FD6A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 04FF684830B17DA400A3FD6A /* Assets.xcassets */; };
-		04FF684C30B17DA400A3FD6A /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 04FF684B30B17DA400A3FD6A /* Preview Assets.xcassets */; };
 /* End PBXBuildFile section */
 
-/* Begin PBXContainerItemProxy section */
-/* End PBXContainerItemProxy section */
-
 /* Begin PBXFileReference section */
+		04FF684130B17D4100A3FD6A /* ArchiveSync.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ArchiveSync.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		04FF684830B17DA400A3FD6A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		04FF684B30B17DA400A3FD6A /* Preview Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Preview Assets.xcassets"; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000000 /* ArchiveSyncApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveSyncApp.swift; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000001 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000002 /* ChangelogOperation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangelogOperation.swift; sourceTree = "<group>"; };
@@ -91,9 +91,6 @@
 		AAAAAAAA0000000000000023 /* PersistenceModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersistenceModel.swift; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000024 /* SyncStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStore.swift; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000025 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
-		04FF684130B17D4100A3FD6A /* ArchiveSync.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ArchiveSync.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		04FF684830B17DA400A3FD6A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
-		04FF684B30B17DA400A3FD6A /* Preview Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Preview Assets.xcassets"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -107,6 +104,45 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		04FF683830B17D4000A3FD6A = {
+			isa = PBXGroup;
+			children = (
+				04FF684330B17D4100A3FD6A /* Sources/ArchiveSync */,
+				04FF684230B17D4100A3FD6A /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		04FF684230B17D4100A3FD6A /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				04FF684130B17D4100A3FD6A /* ArchiveSync.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		04FF684330B17D4100A3FD6A /* Sources/ArchiveSync */ = {
+			isa = PBXGroup;
+			children = (
+				04FF684A30B17DA400A3FD6A /* Preview Content */,
+				CCCCCCCC0000000000000000 /* App */,
+				CCCCCCCC0000000000000001 /* Domain */,
+				CCCCCCCC0000000000000005 /* Features */,
+				CCCCCCCC000000000000000C /* Networking */,
+				CCCCCCCC000000000000000E /* Persistence */,
+				CCCCCCCC000000000000000F /* Security */,
+			);
+			path = Sources/ArchiveSync;
+			sourceTree = "<group>";
+		};
+		04FF684A30B17DA400A3FD6A /* Preview Content */ = {
+			isa = PBXGroup;
+			children = (
+				04FF684830B17DA400A3FD6A /* Assets.xcassets */,
+				04FF684B30B17DA400A3FD6A /* Preview Assets.xcassets */,
+			);
+			path = "Preview Content";
+			sourceTree = "<group>";
+		};
 		CCCCCCCC0000000000000000 /* App */ = {
 			isa = PBXGroup;
 			children = (
@@ -267,45 +303,6 @@
 			path = Security;
 			sourceTree = "<group>";
 		};
-		04FF683830B17D4000A3FD6A = {
-			isa = PBXGroup;
-			children = (
-				04FF684330B17D4100A3FD6A /* ArchiveSync */,
-				04FF684230B17D4100A3FD6A /* Products */,
-			);
-			sourceTree = "<group>";
-		};
-		04FF684230B17D4100A3FD6A /* Products */ = {
-			isa = PBXGroup;
-			children = (
-				04FF684130B17D4100A3FD6A /* ArchiveSync.app */,
-			);
-			name = Products;
-			sourceTree = "<group>";
-		};
-		04FF684330B17D4100A3FD6A /* ArchiveSync */ = {
-			isa = PBXGroup;
-			children = (
-				04FF684830B17DA400A3FD6A /* Assets.xcassets */,
-				04FF684A30B17DA400A3FD6A /* Preview Content */,
-				CCCCCCCC0000000000000000 /* App */,
-				CCCCCCCC0000000000000001 /* Domain */,
-				CCCCCCCC0000000000000005 /* Features */,
-				CCCCCCCC000000000000000C /* Networking */,
-				CCCCCCCC000000000000000E /* Persistence */,
-				CCCCCCCC000000000000000F /* Security */,
-			);
-			path = "Sources/ArchiveSync";
-			sourceTree = "<group>";
-		};
-		04FF684A30B17DA400A3FD6A /* Preview Content */ = {
-			isa = PBXGroup;
-			children = (
-				04FF684B30B17DA400A3FD6A /* Preview Assets.xcassets */,
-			);
-			path = "Preview Content";
-			sourceTree = "<group>";
-		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -418,9 +415,6 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
-
-/* Begin PBXTargetDependency section */
-/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		04FF686330B17DB500A3FD6A /* Debug */ = {
@@ -550,9 +544,11 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_ASSET_PATHS = "\"Sources/ArchiveSync/Preview Content\"";
+				DEVELOPMENT_TEAM = 579YKF26S8;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "Info.plist";
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "ArchiveSync 需要在你主动配对后访问局域网内你指定的自建服务器，用于浏览文件与在设备间同步文件；App 不会在后台扫描局域网。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -563,7 +559,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.archivesync.app;
+				PRODUCT_BUNDLE_IDENTIFIER = com.chenxinglei.archivesync;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
@@ -579,9 +575,11 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_ASSET_PATHS = "\"Sources/ArchiveSync/Preview Content\"";
+				DEVELOPMENT_TEAM = 579YKF26S8;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "Info.plist";
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "ArchiveSync 需要在你主动配对后访问局域网内你指定的自建服务器，用于浏览文件与在设备间同步文件；App 不会在后台扫描局域网。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -592,7 +590,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.archivesync.app;
+				PRODUCT_BUNDLE_IDENTIFIER = com.chenxinglei.archivesync;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;

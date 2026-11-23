@@ -27,12 +27,22 @@ enum LocalStorageManager {
     static func createFolder(named name: String, under parent: URL?) throws -> URL {
         // parent 为 nil = 建在归档根目录下（B1 根页新建文件夹）。
         let target = (parent ?? rootDirectory).appendingPathComponent(name, isDirectory: true)
+        // 允许“补登记”：旧版本可能已经创建了磁盘目录，却没有写入目录元数据。
+        // 只有目标确实是目录时才按幂等成功处理；同名普通文件仍然报错。
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: target.path, isDirectory: &isDirectory) {
+            if isDirectory.boolValue { return target }
+            throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: target.path])
+        }
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
         return target
     }
 
     /// 导入（Files picker / 分享导入；copy 语义：来源可删除，本地持有完整副本）。
     static func importFile(from source: URL, into folder: URL) throws -> URL {
+        // 首次导入时归档目录尚不存在；同时兼容导入到尚未物化的子目录。
+        try FileManager.default.createDirectory(at: folder,
+                                                withIntermediateDirectories: true)
         let target = folder.appendingPathComponent(source.lastPathComponent)
         try FileManager.default.copyItem(at: source, to: target)
         return target

@@ -57,6 +57,26 @@ struct CopyRegistration {
     let idempotencyKey: String
 }
 
+/// 文件位置快照（重命名/移动前读取；引擎据此做盘上操作与远端对齐）。
+struct FileLocationSnapshot {
+    let name: String
+    let relativePath: String
+    let folderID: UUID
+    let remoteObjectID: String?
+    let isPresentLocally: Bool
+}
+
+/// 文件夹位置快照（重命名/移动/远端推送用）。
+struct FolderLocationSnapshot {
+    let id: UUID
+    let name: String
+    let logicalPath: String
+    let parentLocalID: UUID?
+    let syncEnabled: Bool
+    let remoteFolderID: String?
+    let remoteParentID: String?
+}
+
 enum SyncStore {
 
     // MARK: - 通用（后台执行包装）
@@ -699,6 +719,17 @@ enum SyncStore {
         return try ctx.fetch(req)
     }
 
+    /// 根页文件（B1 根目录）：不归属任何目录行的文件行。
+    /// 不能直接复用 fileItems(folderID: nil)——那条谓词只过滤 deletedAt，会把子目录
+    /// 里的文件也带出来（根页显示全库文件）。这里显式排除已存在的目录 id。
+    static func rootFileItems(in ctx: NSManagedObjectContext) throws -> [ManagedFileItem] {
+        let folderIDs = Set(try allFolders(in: ctx).map { $0.id })
+        let all = try ctx.fetch(NSFetchRequest<ManagedFileItem>(entityName: "CDFileItem"))
+        return all
+            .filter { $0.deletedAt == nil && !folderIDs.contains($0.folderID) }
+            .sorted { ($0.name ?? "").localizedStandardCompare($1.name ?? "") == .orderedAscending }
+    }
+
     /// 回收站（C4）：deletedAt != nil，按删除时间倒序。
     static func trashItems(in ctx: NSManagedObjectContext) throws -> [ManagedFileItem] {
         let req = NSFetchRequest<ManagedFileItem>(entityName: "CDFileItem")
@@ -760,7 +791,8 @@ enum SyncStore {
         let dest = resolveLocalURL(relative)
         let accessed = sourceURL.startAccessingSecurityScopedResource()
         defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
-        _ = try LocalStorageManager.importFile(from: sourceURL, into: dest)
+        _ = try LocalStorageManager.importFile(from: sourceURL,
+                                               into: dest.deletingLastPathComponent())
 
         let f = ManagedFileItem(context: ctx)
         f.id = UUID()
@@ -785,6 +817,160 @@ enum SyncStore {
         }
         try ctx.save()
         return f
+    }
+
+    // MARK: - 重命名 / 移动（B1 行操作；本地优先，服务器对齐由引擎尽力而为）
+
+    /// 改名/移动前的文件位置快照。回收站行（deletedAt != nil）不算可操作对象。
+    static func fileLocation(fileID: UUID, in ctx: NSManagedObjectContext) throws -> FileLocationSnapshot? {
+        guard let f = try fileItem(id: fileID, in: ctx), f.deletedAt == nil else { return nil }
+        let remote = try syncState(forFileID: fileID, in: ctx)?.remoteObjectID
+        return FileLocationSnapshot(name: f.name ?? "",
+                                    relativePath: f.relativePath ?? f.localURL ?? "",
+                                    folderID: f.folderID,
+                                    remoteObjectID: remote,
+                                    isPresentLocally: f.isPresentLocally)
+    }
+
+    /// 文件夹位置快照（含远端 id 与父级远端 id，供 PUT /folders 推送）。
+    static func folderLocation(folderID: UUID, in ctx: NSManagedObjectContext) throws -> FolderLocationSnapshot? {
+        guard let f = try folder(id: folderID, in: ctx) else { return nil }
+        let remoteParent = try f.parentID.flatMap { pid in
+            try folder(id: pid, in: ctx)?.remoteFolderID
+        }
+        return FolderLocationSnapshot(id: f.id,
+                                      name: f.name ?? "",
+                                      logicalPath: f.logicalPath ?? "",
+                                      parentLocalID: f.parentID,
+                                      syncEnabled: f.syncEnabled,
+                                      remoteFolderID: f.remoteFolderID,
+                                      remoteParentID: remoteParent)
+    }
+
+    /// 子树文件夹（含自身），按层级从浅到深排序——远端推送必须父先子后，
+    /// 否则子目录的 parent_id 指向一个还没改名的父目录。
+    static func folderSubtreeLocations(folderID: UUID, in ctx: NSManagedObjectContext) throws -> [FolderLocationSnapshot] {
+        let all = try allFolders(in: ctx)
+        var ids: Set<UUID> = [folderID]
+        var changed = true
+        var guardCounter = 0
+        while changed {
+            changed = false
+            guardCounter += 1
+            if guardCounter > all.count + 1 { break } // 数据环护栏
+            for f in all {
+                guard let parent = f.parentID, ids.contains(parent), !ids.contains(f.id) else { continue }
+                ids.insert(f.id)
+                changed = true
+            }
+        }
+        return all
+            .filter { ids.contains($0.id) }
+            .sorted { ($0.logicalPath ?? "").split(separator: "/").count < ($1.logicalPath ?? "").split(separator: "/").count }
+            .compactMap { try? folderLocation(folderID: $0.id, in: ctx) }
+    }
+
+    /// 改名/移动落库：name / relativePath / localURL 一起改；folderID 非 nil 时改归属。
+    /// 盘上文件移动由 engine 在事务外先完成（文件系统操作不进 Core Data 事务）。
+    static func applyFileRelocation(fileID: UUID,
+                                    name: String,
+                                    relativePath: String,
+                                    folderID: UUID?,
+                                    in ctx: NSManagedObjectContext) throws {
+        guard let f = try fileItem(id: fileID, in: ctx) else {
+            throw SyncStoreError.entityMissing
+        }
+        f.name = name
+        f.relativePath = relativePath
+        f.localURL = relativePath
+        if let folderID = folderID { f.folderID = folderID }
+        f.modifiedAt = Date()
+        try ctx.save()
+    }
+
+    /// 已同步文件改名/移动后重新排队上传（服务端靠新路径的上传落库对齐路径）。
+    /// 刻意不走 PUT /objects/{id}：那条接口会追加一条没有内容文件的版本行，
+    /// 对象的 current_version_id 指过去之后，下载会 500 content_missing。
+    /// 返回 false = 所在目录没启用同步 / 没远端目录，无法排队（纯本地操作）。
+    @discardableResult
+    static func scheduleReuploadAfterRelocation(fileID: UUID, in ctx: NSManagedObjectContext) throws -> Bool {
+        guard let f = try fileItem(id: fileID, in: ctx), f.deletedAt == nil, f.isPresentLocally else { return false }
+        guard let s = try syncState(forFileID: fileID, in: ctx), s.remoteObjectID != nil else { return false }
+        if s.syncStatus == SyncStatus.pendingDelete.rawValue { return false }
+        guard let folder = try folder(id: f.folderID, in: ctx),
+              folder.syncEnabled,
+              folder.remoteFolderID != nil else { return false }
+        // 旧任务的幂等键绑定了旧路径参数，必须先作废再取新键（契约：同键参数不同 → 409）。
+        if let t = try activeTask(forFileID: fileID, in: ctx) {
+            t.status = SyncTaskStatus.done.rawValue
+            t.updatedAt = Date()
+        }
+        s.syncStatus = SyncStatus.queuedUpload.rawValue
+        s.lastError = nil
+        _ = try ensureTaskKey(fileID: fileID, in: ctx)
+        try ctx.save()
+        return true
+    }
+
+    /// 目录改名/移动落库：自身字段 + 子树 logicalPath 与文件 relativePath 批量重写，
+    /// 子树内已同步文件一并排队重传（服务端路径靠上传落库对齐）。父链变化后重算三态。
+    static func applyFolderRelocation(folderID: UUID,
+                                      newName: String,
+                                      newParentID: UUID?,
+                                      newLogicalPath: String,
+                                      in ctx: NSManagedObjectContext) throws {
+        guard let target = try folder(id: folderID, in: ctx) else {
+            throw SyncStoreError.entityMissing
+        }
+        let oldPrefix = target.logicalPath ?? ""
+
+        target.name = newName
+        target.parentID = newParentID
+        target.logicalPath = newLogicalPath
+        target.updatedAt = Date()
+
+        // 子树（BFS；数据环护栏避免死循环）。
+        let all = try allFolders(in: ctx)
+        var subtree: Set<UUID> = [folderID]
+        var changed = true
+        var guardCounter = 0
+        while changed {
+            changed = false
+            guardCounter += 1
+            if guardCounter > all.count + 1 { break }
+            for f in all {
+                guard let parent = f.parentID, subtree.contains(parent), !subtree.contains(f.id) else { continue }
+                subtree.insert(f.id)
+                changed = true
+            }
+        }
+
+        // 后代目录：保留相对后缀，只换前缀（"/A/B" 在 A→X 后变 "/X/B"）。
+        for f in all where subtree.contains(f.id) && f.id != folderID {
+            guard !oldPrefix.isEmpty,
+                  let path = f.logicalPath,
+                  path.hasPrefix(oldPrefix + "/") else { continue }
+            f.logicalPath = newLogicalPath + String(path.dropFirst(oldPrefix.count))
+            f.updatedAt = Date()
+        }
+
+        // 子树内文件：relativePath/localURL 按新目录路径重算（名字不变）。
+        let folderByID = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let items = try ctx.fetch(NSFetchRequest<ManagedFileItem>(entityName: "CDFileItem"))
+        for item in items where item.deletedAt == nil && subtree.contains(item.folderID) {
+            guard let f = folderByID[item.folderID] else { continue }
+            let relative = relativePath(forLogicalPath: logicalPath(for: item, folder: f))
+            item.relativePath = relative
+            item.localURL = relative
+        }
+
+        try recomputeSyncEnabled(in: ctx) // 父链变化 → 三态整树重算
+        try ctx.save()
+
+        // 已同步文件的远端路径同样要对齐（内容不变，但服务端只认上传落库的新路径）。
+        for item in items where item.deletedAt == nil && subtree.contains(item.folderID) {
+            _ = try? scheduleReuploadAfterRelocation(fileID: item.id, in: ctx)
+        }
     }
 
     /// 三态保存（B3）：写 sync_mode + 整树有效值重算（recomputeSyncEnabled）。
