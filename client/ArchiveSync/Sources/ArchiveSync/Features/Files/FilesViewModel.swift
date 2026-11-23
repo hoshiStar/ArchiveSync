@@ -231,29 +231,48 @@ final class FilesViewModel: ObservableObject {
     }
 
     /// 可用的移动目标：文件可去任意其他文件夹；文件夹不能去自己或自己的子树。
-    func moveDestinations() async -> [SyncEngine.FolderSnapshot] {
+    /// 根目录选项只在当前浏览的是某个文件夹时提供（在根页移动没有意义）。
+    struct MoveDestinations {
+        let canMoveToRoot: Bool
+        let folders: [SyncEngine.FolderSnapshot]
+    }
+
+    func moveDestinations() async -> MoveDestinations {
         let tree = await engine.fetchFolderTree()
         let sorted = tree.sorted { $0.logicalPath.localizedStandardCompare($1.logicalPath) == .orderedAscending }
-        guard let target = moveTarget else { return sorted }
+        let canMoveToRoot = currentFolder != nil
+        guard let target = moveTarget else { return MoveDestinations(canMoveToRoot: canMoveToRoot, folders: sorted) }
         switch target {
         case .file(let item):
-            return sorted.filter { $0.localID != item.folderLocalID }
+            let folders = sorted.filter { $0.localID != item.folderLocalID }
+            return MoveDestinations(canMoveToRoot: canMoveToRoot, folders: folders)
         case .folder(let folder):
             let blocked = descendantIDs(of: folder.localID, in: tree).union([folder.localID])
-            return sorted.filter { !blocked.contains($0.localID) }
+            // 已在顶层的目录，根目录就是它现在的父目录，不必再给这个选项。
+            let folders = sorted.filter { !blocked.contains($0.localID) }
+            return MoveDestinations(canMoveToRoot: currentFolder != nil && folder.parentLocalID != nil, folders: folders)
         }
     }
 
     /// 提交移动；成功即关闭 sheet，失败保留 sheet 并在顶部说明原因。
     func commitMove(to folder: SyncEngine.FolderSnapshot) async {
+        await commitMove(folderLocalID: folder.localID)
+    }
+
+    /// 移到根目录（不归属任何文件夹）。
+    func commitMoveToRoot() async {
+        await commitMove(folderLocalID: nil)
+    }
+
+    private func commitMove(folderLocalID: UUID?) async {
         guard let target = moveTarget else { return }
         do {
             let outcome: SyncEngine.MutationOutcome
             switch target {
             case .file(let item):
-                outcome = try await engine.moveItem(fileID: item.localID, toFolderID: folder.localID)
+                outcome = try await engine.moveItem(fileID: item.localID, toFolderID: folderLocalID)
             case .folder(let source):
-                outcome = try await engine.moveFolder(folderID: source.localID, toParentID: folder.localID)
+                outcome = try await engine.moveFolder(folderID: source.localID, toParentID: folderLocalID)
             }
             moveTarget = nil
             await load(folder: currentFolder)

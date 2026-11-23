@@ -317,11 +317,34 @@ private struct MoveDestinationView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var folders: [SyncEngine.FolderSnapshot] = []
+    @State private var canMoveToRoot = false
     @State private var loading = true
 
     var body: some View {
         NavigationView { // iOS 15 基线：不用 NavigationStack（ui-spec §12）
             List {
+                if canMoveToRoot {
+                    Section {
+                        Button {
+                            Task { await vm.commitMoveToRoot() }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "tray")
+                                    .foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("根目录")
+                                    Text("移到所有文件夹之外")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                            }
+                        }
+                    } header: {
+                        Text("把「\(target.name)」移动到")
+                    }
+                }
+
                 Section {
                     ForEach(folders, id: \.localID) { folder in
                         Button {
@@ -342,12 +365,14 @@ private struct MoveDestinationView: View {
                         }
                     }
                 } header: {
-                    Text("把「\(target.name)」移动到")
+                    Text(canMoveToRoot ? "或移动到某个文件夹" : "把「\(target.name)」移动到")
                 }
 
                 if !loading && folders.isEmpty {
                     Section {
-                        Text("还没有可以移动到的其他文件夹。先在文件页新建一个文件夹。")
+                        Text(canMoveToRoot
+                             ? "没有其他文件夹可选。可以移回上级或根目录。"
+                             : "还没有可以移动到的其他文件夹。先在文件页新建一个文件夹。")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
@@ -360,7 +385,9 @@ private struct MoveDestinationView: View {
                 }
             }
             .task {
-                folders = await vm.moveDestinations()
+                let destinations = await vm.moveDestinations()
+                folders = destinations.folders
+                canMoveToRoot = destinations.canMoveToRoot
                 loading = false
             }
         }

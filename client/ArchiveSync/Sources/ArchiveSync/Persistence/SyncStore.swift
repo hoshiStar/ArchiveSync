@@ -110,6 +110,9 @@ enum SyncStore {
         LocalStorageManager.rootDirectory.appendingPathComponent(relative)
     }
 
+    /// 归档根目录本身（根级文件/目录的落点；与 relativePath("") 等价，语义更明确）。
+    static var rootLocalURL: URL { LocalStorageManager.rootDirectory }
+
     // MARK: - 游标（CDChangelogCursor 单行）
 
     /// 取游标行（不存在则创建，lastSeq 从 0 起步 = 全量拉取）。
@@ -883,7 +886,9 @@ enum SyncStore {
         f.name = name
         f.relativePath = relativePath
         f.localURL = relativePath
-        if let folderID = folderID { f.folderID = folderID }
+        // 根级文件不归属任何目录行：移动到根目录时这里写入一个不在目录表里的占位 id
+        // （与根级导入口径一致，fetchRootItems / rootFileItems 按「folderID 不属于已有目录」识别）。
+        f.folderID = folderID ?? UUID()
         f.modifiedAt = Date()
         try ctx.save()
     }
