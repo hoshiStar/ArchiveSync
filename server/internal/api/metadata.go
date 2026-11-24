@@ -29,9 +29,9 @@ import (
 
 // 元数据端点专用的错误码。与 #3 的码并列，构成完整的对外契约。
 const (
-	errCodeConflict         = "conflict"
-	errCodeBadSyncMode      = "invalid_sync_mode"
-	errCodeVersionPruned    = "version_pruned"
+	errCodeConflict           = "conflict"
+	errCodeBadSyncMode        = "invalid_sync_mode"
+	errCodeVersionPruned      = "version_pruned"
 	errCodeObjectInRecycleBin = "object_in_recycle_bin"
 )
 

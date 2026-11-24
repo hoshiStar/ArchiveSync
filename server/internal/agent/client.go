@@ -1,0 +1,376 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// APIError 是与服务端契约对应的错误。
+//
+// agent 只对两类错误做特殊处置：409 base_version_conflict（冲突策略分支）与
+// 401（令牌失效，需要重新配对）。其余一律按「本次失败、下轮重试」处理，
+// 但要把状态码与错误码打进日志，避免「同步不动了却不知道为什么」。
+type APIError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("HTTP %d %s: %s", e.Status, e.Code, e.Message)
+}
+
+// IsBaseVersionConflict 判断是否为基线冲突。
+func (e *APIError) IsBaseVersionConflict() bool {
+	return e.Status == http.StatusConflict && e.Code == "base_version_conflict"
+}
+
+// Client 是服务端契约的最小客户端。
+type Client struct {
+	baseURL string
+	token   string
+	http    *http.Client
+}
+
+// NewClient 创建客户端。超时取 30 秒：存档很少超过几百 MB，
+// 单个 8 MB 分块在慢网络下也足够；真正的长任务是 complete 之外的下载，
+// 下载走独立的 10 分钟客户端。
+func NewClient(baseURL, token string) *Client {
+	return &Client{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		token:   token,
+		http:    &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body any, extraHeaders map[string]string) (int, []byte, error) {
+	var reader io.Reader
+	if body != nil {
+		if raw, ok := body.([]byte); ok {
+			reader = bytes.NewReader(raw)
+		} else {
+			enc, err := json.Marshal(body)
+			if err != nil {
+				return 0, nil, fmt.Errorf("序列化请求失败: %w", err)
+			}
+			reader = bytes.NewReader(enc)
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
+	if err != nil {
+		return 0, nil, fmt.Errorf("构造请求失败: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	if body != nil {
+		if _, ok := body.([]byte); ok {
+			req.Header.Set("Content-Type", "application/octet-stream")
+		} else {
+			req.Header.Set("Content-Type", "application/json")
+		}
+	} else if method == http.MethodPost || method == http.MethodPut {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("请求 %s %s 失败: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return resp.StatusCode, nil, fmt.Errorf("读取响应失败: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		apiErr := &APIError{Status: resp.StatusCode}
+		var eb struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(raw, &eb) == nil {
+			apiErr.Code = eb.Error
+			apiErr.Message = eb.Message
+		}
+		if apiErr.Code == "" {
+			apiErr.Code = "unknown"
+		}
+		return resp.StatusCode, raw, apiErr
+	}
+	return resp.StatusCode, raw, nil
+}
+
+// Folder 是服务端目录元数据的子集。
+type Folder struct {
+	ID          string `json:"id"`
+	LogicalPath string `json:"logical_path"`
+	Name        string `json:"name"`
+	SyncMode    string `json:"sync_mode"`
+}
+
+// PutFolder 建/更新服务端目录（幂等）。agent 首次运行用它把目标挂到服务端。
+func (c *Client) PutFolder(ctx context.Context, id, logicalPath, name, syncMode string) (Folder, error) {
+	body := map[string]string{
+		"logical_path": logicalPath,
+		"name":         name,
+		"sync_mode":    syncMode,
+	}
+	var out struct {
+		Folder Folder `json:"folder"`
+	}
+	_, raw, err := c.do(ctx, http.MethodPut, "/api/v1/folders/"+url.PathEscape(id), body, nil)
+	if err != nil {
+		return Folder{}, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return Folder{}, fmt.Errorf("解析目录响应失败: %w", err)
+	}
+	return out.Folder, nil
+}
+
+// ObjectMeta 是服务端对象元数据。
+type ObjectMeta struct {
+	ID               string `json:"id"`
+	FolderID         string `json:"folder_id"`
+	LogicalPath      string `json:"logical_path"`
+	Name             string `json:"name"`
+	CurrentVersionID string `json:"current_version_id"`
+	Size             int64  `json:"size"`
+	ContentHash      string `json:"content_hash"`
+}
+
+// GetObject 读单个对象元数据（含 current_version_id，冲突重试用它拿新基线）。
+func (c *Client) GetObject(ctx context.Context, objectID string) (ObjectMeta, error) {
+	var out struct {
+		Object ObjectMeta `json:"object"`
+	}
+	_, raw, err := c.do(ctx, http.MethodGet, "/api/v1/objects/"+url.PathEscape(objectID), nil, nil)
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return ObjectMeta{}, fmt.Errorf("解析对象响应失败: %w", err)
+	}
+	return out.Object, nil
+}
+
+// ListObjects 按目录列对象。新机器没有本地状态时，靠它用 logical_path 反查 object_id，
+// 免得「换台电脑想回滚」却找不到对象。
+func (c *Client) ListObjects(ctx context.Context, folderID string) ([]ObjectMeta, error) {
+	path := "/api/v1/objects"
+	if folderID != "" {
+		path += "?folder=" + url.QueryEscape(folderID)
+	}
+	var out struct {
+		Objects []ObjectMeta `json:"objects"`
+	}
+	_, raw, err := c.do(ctx, http.MethodGet, path, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("解析对象列表失败: %w", err)
+	}
+	return out.Objects, nil
+}
+
+// UploadCreate 是开会话的返回。
+type UploadCreate struct {
+	UploadID   string `json:"upload_id"`
+	ObjectID   string `json:"object_id"`
+	ChunkSize  int64  `json:"chunk_size"`
+	ByteOffset int64  `json:"byte_offset"`
+	TotalSize  int64  `json:"total_size"`
+}
+
+// UploadInput 是开会话的入参；ObjectID 为空表示新建对象。
+type UploadInput struct {
+	ObjectID       string
+	FolderID       string
+	LogicalPath    string
+	Name           string
+	Size           int64
+	ContentHash    string
+	IdempotencyKey string
+	BaseVersionID  string
+}
+
+// CreateUpload 开上传会话。
+func (c *Client) CreateUpload(ctx context.Context, in UploadInput) (UploadCreate, error) {
+	body := map[string]any{
+		"folder_id":       in.FolderID,
+		"logical_path":    in.LogicalPath,
+		"name":            in.Name,
+		"size":            in.Size,
+		"content_hash":    in.ContentHash,
+		"idempotency_key": in.IdempotencyKey,
+	}
+	if in.ObjectID != "" {
+		body["object_id"] = in.ObjectID
+	}
+	if in.BaseVersionID != "" {
+		body["base_version_id"] = in.BaseVersionID
+	}
+	var out UploadCreate
+	_, raw, err := c.do(ctx, http.MethodPost, "/api/v1/uploads", body, nil)
+	if err != nil {
+		return UploadCreate{}, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return UploadCreate{}, fmt.Errorf("解析上传会话响应失败: %w", err)
+	}
+	if out.ChunkSize <= 0 {
+		out.ChunkSize = 8 << 20
+	}
+	return out, nil
+}
+
+// UploadFile 走完三步上传：开会话 → 逐块 PUT → complete，返回完成后的版本。
+//
+// 顺序不能省：分块 PUT 的 offset 必须显式给出（服务端拒绝隐式续传，见契约 2.2），
+// 所以这里按 byte_offset 自己算偏移，不做「猜测续传」。
+func (c *Client) UploadFile(ctx context.Context, file string, in UploadInput) (ObjectMeta, Version, error) {
+	session, err := c.CreateUpload(ctx, in)
+	if err != nil {
+		return ObjectMeta{}, Version{}, err
+	}
+
+	f, err := openForRead(file)
+	if err != nil {
+		return ObjectMeta{}, Version{}, err
+	}
+	defer f.Close()
+
+	offset := session.ByteOffset
+	for offset < in.Size {
+		remain := in.Size - offset
+		chunk := session.ChunkSize
+		if remain < chunk {
+			chunk = remain
+		}
+		buf := make([]byte, chunk)
+		if _, err := f.ReadAt(buf, offset); err != nil && !errors.Is(err, io.EOF) {
+			return ObjectMeta{}, Version{}, fmt.Errorf("读本地文件失败: %w", err)
+		}
+		path := fmt.Sprintf("/api/v1/uploads/%s?offset=%d", url.PathEscape(session.UploadID), offset)
+		if _, _, err := c.do(ctx, http.MethodPut, path, buf, nil); err != nil {
+			return ObjectMeta{}, Version{}, err
+		}
+		offset += int64(len(buf))
+	}
+
+	var done struct {
+		Object  ObjectMeta `json:"object"`
+		Version Version    `json:"version"`
+	}
+	_, raw, err := c.do(ctx, http.MethodPost,
+		"/api/v1/uploads/"+url.PathEscape(session.UploadID)+"/complete", map[string]any{}, nil)
+	if err != nil {
+		return ObjectMeta{}, Version{}, err
+	}
+	if err := json.Unmarshal(raw, &done); err != nil {
+		return ObjectMeta{}, Version{}, fmt.Errorf("解析提交响应失败: %w", err)
+	}
+	return done.Object, done.Version, nil
+}
+
+// Version 是历史版本的一条。
+type Version struct {
+	ID          string `json:"id"`
+	Size        int64  `json:"size"`
+	ContentHash string `json:"content_hash"`
+	DeviceID    string `json:"device_id"`
+	CreatedAt   string `json:"created_at"`
+	IsCurrent   bool   `json:"is_current"`
+}
+
+// VersionList 是 GET versions 的响应。
+type VersionList struct {
+	ObjectID         string    `json:"object_id"`
+	CurrentVersionID string    `json:"current_version_id"`
+	RetainedLimit    int       `json:"retained_limit"`
+	Versions         []Version `json:"versions"`
+}
+
+// ListVersions 列历史版本。
+func (c *Client) ListVersions(ctx context.Context, objectID string, limit int) (VersionList, error) {
+	path := "/api/v1/objects/" + url.PathEscape(objectID) + "/versions"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var out VersionList
+	_, raw, err := c.do(ctx, http.MethodGet, path, nil, nil)
+	if err != nil {
+		return VersionList{}, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return VersionList{}, fmt.Errorf("解析版本列表失败: %w", err)
+	}
+	return out, nil
+}
+
+// Rollback 把对象内容指回历史版本，返回回滚后的对象。
+func (c *Client) Rollback(ctx context.Context, objectID, versionID string) (ObjectMeta, error) {
+	var out struct {
+		Object ObjectMeta `json:"object"`
+	}
+	_, raw, err := c.do(ctx, http.MethodPost,
+		"/api/v1/objects/"+url.PathEscape(objectID)+"/rollback",
+		map[string]string{"version_id": versionID}, nil)
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return ObjectMeta{}, fmt.Errorf("解析回滚响应失败: %w", err)
+	}
+	return out.Object, nil
+}
+
+// Download 把对象当前版本内容写到 dest（先写 .part 再 rename，保证原子）。
+//
+// 下载用独立的 10 分钟超时客户端：存档可能几百 MB，30 秒超时会在慢网络上误杀。
+func (c *Client) Download(ctx context.Context, objectID, dest string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		c.baseURL+"/api/v1/objects/"+url.PathEscape(objectID)+"/content", nil)
+	if err != nil {
+		return fmt.Errorf("构造下载请求失败: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	client := &http.Client{Timeout: 10 * time.Minute}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("下载失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		apiErr := &APIError{Status: resp.StatusCode, Code: "unknown"}
+		var eb struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+			// 下载端点的字段名与其它端点不同，这里兼容两种。
+			Code2 string `json:"code"`
+		}
+		if json.Unmarshal(raw, &eb) == nil {
+			if eb.Error != "" {
+				apiErr.Code = eb.Error
+			} else if eb.Code2 != "" {
+				apiErr.Code = eb.Code2
+			}
+			apiErr.Message = eb.Message
+		}
+		return apiErr
+	}
+
+	return writeAtomically(dest, resp.Body)
+}

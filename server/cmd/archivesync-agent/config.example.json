@@ -1,0 +1,32 @@
+{
+  "server": {
+    "base_url": "https://sync.example.com",
+    "token_file": "device.token"
+  },
+  "state_dir": ".state",
+  "defaults": {
+    "poll_seconds": 1,
+    "debounce_seconds": 3,
+    "retry_seconds": 5
+  },
+  "targets": [
+    {
+      "id": "eldenring",
+      "local_path": "~/Library/Application Support/EldenRing/76561190000000000",
+      "remote_folder_id": "00000000-0000-4000-8000-000000000000",
+      "remote_logical_path": "/GameSaves/EldenRing/76561190000000000",
+      "mode": "mirror_dir",
+      "conflict_policy": "lww",
+      "pause_when_running": ["eldenring.exe"],
+      "ignore_globs": ["*.bak"]
+    },
+    {
+      "id": "stardew",
+      "local_path": "~/Library/Application Support/StardewValley/Saves/Planet_123456",
+      "remote_folder_id": "11111111-1111-4111-8111-111111111111",
+      "remote_logical_path": "/GameSaves/Stardew/Planet_123456",
+      "mode": "single_file",
+      "conflict_policy": "lww"
+    }
+  ]
+}

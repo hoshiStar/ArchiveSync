@@ -40,9 +40,9 @@ type versionListView struct {
 // retained_limit 返回当前生效的保留数：客户端据此告诉用户「比这更早的版本
 // 已经取不回来了」，避免用户点回滚时才拿到 404。
 type versionsResponse struct {
-	ObjectID         string          `json:"object_id"`
-	CurrentVersionID string          `json:"current_version_id"`
-	RetainedLimit    int             `json:"retained_limit"`
+	ObjectID         string            `json:"object_id"`
+	CurrentVersionID string            `json:"current_version_id"`
+	RetainedLimit    int               `json:"retained_limit"`
 	Versions         []versionListView `json:"versions"`
 }
 

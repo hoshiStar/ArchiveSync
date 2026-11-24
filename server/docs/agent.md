@@ -1,0 +1,147 @@
+# archivesync-agent 使用说明（P0）
+
+桌面端存档同步 agent。职责是把「游戏写的本地存档目录」按变化传到服务端，
+并提供历史版本查询与回滚。方案见仓库根 `docs/游戏存档同步改造方案.md`。
+
+## 1. 它解决什么
+
+| 场景 | 之前 | 现在 |
+|---|---|---|
+| 打完一局游戏退出 | 手动找文件、拖拽上传 | 文件落盘 3–5 秒后自动上传 |
+| 换台电脑继续玩 | 要记得哪份是最新 | 新机器跑同一配置，目录里的文件按哈希对齐 |
+| 存档被覆盖坏了 | 无法恢复 | `history` 找到旧版本，`rollback` 一条命令回到当时 |
+| 游戏正在写盘 | 可能传上半截文件 | 三道闸拦截，不会产生半成品版本 |
+
+## 2. 构建
+
+```bash
+cd server
+go build -o archivesync-agent ./cmd/archivesync-agent
+```
+
+Windows 交叉编译：`GOOS=windows GOARCH=amd64 go build -o archivesync-agent.exe ./cmd/archivesync-agent`。
+
+## 3. 配置（config.json）
+
+```json
+{
+  "server": {
+    "base_url": "https://sync.example.com",
+    "token_file": "device.token"
+  },
+  "state_dir": ".state",
+  "defaults": { "poll_seconds": 1, "debounce_seconds": 3, "retry_seconds": 5 },
+  "targets": [
+    {
+      "id": "eldenring",
+      "local_path": "~/Library/Application Support/EldenRing/7656119...",
+      "remote_folder_id": "31ef3d10-8c82-55bb-9e79-0a4726c265ac",
+      "remote_logical_path": "/GameSaves/EldenRing/slot1",
+      "mode": "mirror_dir",
+      "conflict_policy": "lww",
+      "pause_when_running": ["eldenring.exe"],
+      "ignore_globs": ["*.bak"]
+    },
+    {
+      "id": "stardew",
+      "local_path": "~/.local/share/StardewValley/Saves/Planet/Planet_123",
+      "remote_folder_id": "a2e5...",
+      "remote_logical_path": "/GameSaves/Stardew/Planet_123",
+      "mode": "single_file"
+    }
+  ]
+}
+```
+
+字段要点：
+
+- `remote_folder_id`：服务端目录 UUID，自己生成一个（`uuidgen`），首次运行 agent 会用
+  `PUT /api/v1/folders/{id}` 把它登记到 `remote_logical_path`。父目录（如 `/GameSaves`）需已存在。
+- `mode`：`single_file`（一个固定存档文件 = 一个对象）或 `mirror_dir`（目录子树镜像，
+  每个文件一个对象，logical_path 自动拼接相对路径）。
+- `conflict_policy`：`lww`（默认，冲突时取服务端最新版本作新基线重传一次，旧版本仍在历史里）
+  或 `keep_both`（冲突时不覆盖，本地记日志等人工处理）。
+- `pause_when_running`：命中进程名时暂停该目标；用系统 `ps` / `tasklist` 判断，检测失败按「不暂停」处理。
+- 令牌优先级：`server.token` → `server.token_file`（相对配置文件目录）→ 环境变量 `ARCHIVESYNC_TOKEN`。
+
+## 4. 命令
+
+```bash
+archivesync-agent run      -config config.json                       # 常驻
+archivesync-agent once     -config config.json                       # 跑一轮（计划任务/排障）
+archivesync-agent history  -config config.json -target eldenring -path slot1.sav
+archivesync-agent rollback -config config.json -target eldenring -path slot1.sav -version ver_xxx
+```
+
+`history` 输出：
+
+```
+对象 obj_acb5a2b2c949d9f1d222cfd3（当前版本 ver_6b2d236c51a124388ec7724b，保留上限 5 个）
+
+版本ID                          大小    内容哈希          创建时间                  当前
+ver_6b2d236c51a124388ec7724b  41 B  3937819eac56  2026-11-24T12:49:33Z  ← current
+```
+
+`rollback` 是三件事，缺一不可：
+
+1. `POST /objects/{id}/rollback` 把服务端指针移回旧版本（零传输）；
+2. 下载该版本内容，先写 `.archivesync-part` 再 rename 覆盖本地（原子替换）；
+3. 用 SHA-256 校验落盘内容，并把本地状态更新成该版本——**不更新状态的话，
+   下一轮 agent 会把旧内容当成「本地新变化」再传一遍，把刚回滚的版本顶回去**。
+
+## 5. 为什么不会传上半截文件（三道闸）
+
+1. **过滤**：`*.tmp / *.part / *.partial / *.crdownload / ~` 等临时后缀直接跳过，
+   外加用户 `ignore_globs`；
+2. **静默期**：最后一次观测到变化后必须安静满 `debounce_seconds`（默认 3 秒）；
+3. **双采样**：连续两轮轮询（默认 1 秒一轮）里 `(size, mtime)` 完全一致才放行。
+
+Windows 上文件被游戏独占打开时，`openForRead` 会失败，这一轮自然跳过；下一轮再试。
+轮询（而非 fsnotify）是 v1 的有意选择：不引依赖、不依赖平台通知语义（网络盘/被占用文件的
+通知经常丢），而上面的闸门语义在轮询下完全等价。换 fsnotify 只需替换候选来源。
+
+## 6. 本地状态（state.json）
+
+```json
+{
+  "targets": {
+    "eldenring": {
+      "folder_ready": true,
+      "files": {
+        "slot1.sav": {
+          "object_id": "obj_...", "version_id": "ver_...",
+          "hash": "3dc7...", "size": 24, "mtime_ms": 1795524522326
+        }
+      }
+    }
+  }
+}
+```
+
+- `(hash, size, mtime)` 都一致 → 连文件都不读，直接跳过；
+- 内容哈希一致但 mtime 变了（被 touch）→ 只刷新 mtime，不产生新版本；
+- `version_id` 是下一次上传的 `base_version_id`，服务端用它做冲突检测。
+
+换机器时把 config.json 带过去、把 `state_dir` 置空即可：agent 会按 `logical_path`
+在服务端反查已有对象，第一次上传走「无 object_id」的新建路径，内容相同则由服务端秒传去重
+（当前实现仍会走一遍上传，秒传端点 `commit_content` 属 P1）。
+
+## 7. 已验证（2026-11-24，真实服务端 127.0.0.1:8080）
+
+| 用例 | 结果 |
+|---|---|
+| 首轮上传新存档 | 24 B，服务端对象 logical_path 正确 |
+| 无变化再跑 | `SKIP`，版本数不变 |
+| 改存档 | 生成第二版，`base_version_id` 指向 v1 |
+| `history` | 两版倒序、`is_current` 正确 |
+| `rollback` 到 v1 | 本地内容恢复且 SHA-256 一致；再跑一轮不回弹 |
+| 外部设备先写了新版本 | agent 上传收到 409 → lww 重试成功，外部版本保留在历史 |
+| `keep_both` 策略 | 冲突时不覆盖服务端、不产生新版本 |
+| 常驻 `run` | 改文件后 4–5 秒内自动上传，两次改动均捕获 |
+
+## 8. 已知边界（P1 及以后）
+
+- 本地删除不同步（服务端版本保留，日志提示）；
+- 无秒传（`commit_content` 未实现），换机重跑会实际传一遍；
+- 无目录级冲突策略字段（`conflict_policy` / `version_retention` 仍由客户端配置决定）；
+- 单文件上限 4 GiB、分块 8 MB，与服务端契约一致。
