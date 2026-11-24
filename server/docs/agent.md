@@ -160,7 +160,26 @@ Windows 侧要注意两点（都踩过）：
 - 判定「有没有新版本」不能用版本**数量**：每对象保留 5 版，新上传会裁掉最旧一版，数量恒为 5。要比 `current_version_id`。
 - 验证脚本必须打印 agent 的真实输出。`once` 失败时会以 `FAILED ...` 单行说明原因（例如 `The process cannot access the file ...`），把输出 `Out-Null` 掉就只能看到「对象数 = 0」这种二手现象。
 
-## 8. 已知边界（P1 及以后）
+## 8. 公网 / 隧道场景（ngrok 实测）
+
+2026-11-24 用 `https://sloping-unselfish-comfort.ngrok-free.dev`（隧道指向 Windows 上的
+ArchiveSync）跑通：健康检查、配对、首轮上传、第二版、`history`、`rollback`（本地哈希校验 + 不回弹）、
+外部客户端制造冲突后 `lww` 重试成功、常驻 `run` 自动触发。
+
+但 ngrok 免费隧道有两个稳定性问题，agent 已针对性处理，私有部署若遇到同类现象也可参考：
+
+| 现象 | 原因 | agent 的处理 |
+|---|---|---|
+| `Error in the HTTP2 framing layer` | 隧道边缘 h2 帧异常 | Transport 设 `TLSNextProto` 空 map，强制 HTTP/1.1 |
+| `POST ... EOF` / `connection reset` | IPv6 边缘不稳 + 复用被回收的长连接 | `DialContext` 固定 `tcp4`；`DisableKeepAlives: true` |
+| 单次上传偶发失败 | 上述抖动叠加 | 上传 4 次尝试（1/3/5 秒退避）；幂等键确定性生成，重试复用同一会话与已推进的 `byte_offset` |
+| GET / rollback 偶发 EOF | 同上 | `doRetry` 对幂等请求做 2 次退避重试（业务错误不重试） |
+
+延迟数据（公网 + 免费隧道）：正常轮次 4–6 秒完成上传；隧道抖动时会因退避重试拉长到 10–15 秒。
+局域网或付费隧道应回到 4–6 秒区间。**注意：`ngrok http 80` 会转发到 IIS/http.sys，
+表现为 `404 + server: Microsoft-HTTPAPI/2.0`，务必确认 `Forwarding` 指向 `127.0.0.1:8080`。**
+
+## 9. 已知边界（P1 及以后）
 
 - 本地删除不同步（服务端版本保留，日志提示）；
 - 无秒传（`commit_content` 未实现），换机重跑会实际传一遍；

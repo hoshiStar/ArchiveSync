@@ -3,10 +3,12 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -44,12 +46,36 @@ type Client struct {
 // NewClient 创建客户端。超时取 30 秒：存档很少超过几百 MB，
 // 单个 8 MB 分块在慢网络下也足够；真正的长任务是 complete 之外的下载，
 // 下载走独立的 10 分钟客户端。
+//
+// 传输层显式关闭 HTTP/2：实测 ngrok 免费隧道的 h2 会间歇性报
+// "Error in the HTTP2 framing layer"，而 Go 的 Transport 在 ALPN 协商到 h2 后
+// 不会自动退回 1.1。强制 1.1 后同一路径稳定 200，这是公网自建/隧道场景的通用做法。
 func NewClient(baseURL, token string) *Client {
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		token:   token,
-		http:    &http.Client{Timeout: 30 * time.Second},
+		http:    newHTTPClient(30 * time.Second),
 	}
+}
+
+func newHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		// 强制 IPv4：ngrok 免费隧道的 IPv6 边缘实测会 200 有时、reset 有时；
+		// 固定 tcp4 后同一路径稳定。私有部署（Caddy/内网）也通常是 v4。
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp4", addr)
+		},
+		// 关闭长连接复用：隧道会在空闲几十秒后单方面回收连接，复用到死连接时
+		// 表现为「POST 收到 EOF」。每次新建连接的握手成本（~100ms）对存档同步可接受。
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		// 非 nil 的空 map = 明确不协商 h2（ngrok 免费隧道的 h2 帧会错）。
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+	return &http.Client{Timeout: timeout, Transport: tr}
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any, extraHeaders map[string]string) (int, []byte, error) {
@@ -110,6 +136,32 @@ func (c *Client) do(ctx context.Context, method, path string, body any, extraHea
 	return resp.StatusCode, raw, nil
 }
 
+// doRetry 只对「传输层错误」重试，业务错误（4xx/5xx 带错误码）立即返回。
+// 适用对象必须是幂等操作：GET、幂等 PUT（建目录）、幂等回滚（重复指回同一版本）。
+func (c *Client) doRetry(ctx context.Context, method, path string, body any, headers map[string]string) (int, []byte, error) {
+	var lastErr error
+	for i := 0; i < 3; i++ {
+		status, raw, err := c.do(ctx, method, path, body, headers)
+		if err == nil {
+			return status, raw, nil
+		}
+		var apiErr *APIError
+		if errors.As(err, &apiErr) {
+			return status, raw, err
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return status, raw, ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return status, raw, ctx.Err()
+		case <-time.After(time.Duration(1+2*i) * time.Second):
+		}
+	}
+	return 0, nil, lastErr
+}
+
 // Folder 是服务端目录元数据的子集。
 type Folder struct {
 	ID          string `json:"id"`
@@ -128,7 +180,7 @@ func (c *Client) PutFolder(ctx context.Context, id, logicalPath, name, syncMode 
 	var out struct {
 		Folder Folder `json:"folder"`
 	}
-	_, raw, err := c.do(ctx, http.MethodPut, "/api/v1/folders/"+url.PathEscape(id), body, nil)
+	_, raw, err := c.doRetry(ctx, http.MethodPut, "/api/v1/folders/"+url.PathEscape(id), body, nil)
 	if err != nil {
 		return Folder{}, err
 	}
@@ -154,7 +206,7 @@ func (c *Client) GetObject(ctx context.Context, objectID string) (ObjectMeta, er
 	var out struct {
 		Object ObjectMeta `json:"object"`
 	}
-	_, raw, err := c.do(ctx, http.MethodGet, "/api/v1/objects/"+url.PathEscape(objectID), nil, nil)
+	_, raw, err := c.doRetry(ctx, http.MethodGet, "/api/v1/objects/"+url.PathEscape(objectID), nil, nil)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -174,7 +226,7 @@ func (c *Client) ListObjects(ctx context.Context, folderID string) ([]ObjectMeta
 	var out struct {
 		Objects []ObjectMeta `json:"objects"`
 	}
-	_, raw, err := c.do(ctx, http.MethodGet, path, nil, nil)
+	_, raw, err := c.doRetry(ctx, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +291,41 @@ func (c *Client) CreateUpload(ctx context.Context, in UploadInput) (UploadCreate
 //
 // 顺序不能省：分块 PUT 的 offset 必须显式给出（服务端拒绝隐式续传，见契约 2.2），
 // 所以这里按 byte_offset 自己算偏移，不做「猜测续传」。
+//
+// 外面套一层网络错误重试：公网隧道（ngrok 免费版实测）会偶发把请求断成 EOF。
+// 重试之所以安全，是因为幂等键是确定性的（同一份内容 = 同一个会话）：
+// 第二次 CreateUpload 会拿回同一个会话和已经推进过的 byte_offset，
+// 不会重复传已完成的分块；complete 对已完成会话也是「原样返回当初的版本」。
 func (c *Client) UploadFile(ctx context.Context, file string, in UploadInput) (ObjectMeta, Version, error) {
+	const attempts = 4
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		obj, ver, err := c.uploadOnce(ctx, file, in)
+		if err == nil {
+			return obj, ver, nil
+		}
+		lastErr = err
+		var apiErr *APIError
+		if errors.As(err, &apiErr) {
+			// 业务错误（冲突、校验失败、401）重试没有意义，直接交给上层。
+			return ObjectMeta{}, Version{}, err
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		// 1s、3s 退避；第三次失败就不再等。
+		if i < attempts-1 {
+			select {
+			case <-ctx.Done():
+				return ObjectMeta{}, Version{}, ctx.Err()
+			case <-time.After(time.Duration(1+2*i) * time.Second):
+			}
+		}
+	}
+	return ObjectMeta{}, Version{}, fmt.Errorf("上传重试 %d 次仍失败: %w", attempts, lastErr)
+}
+
+func (c *Client) uploadOnce(ctx context.Context, file string, in UploadInput) (ObjectMeta, Version, error) {
 	session, err := c.CreateUpload(ctx, in)
 	if err != nil {
 		return ObjectMeta{}, Version{}, err
@@ -309,7 +395,7 @@ func (c *Client) ListVersions(ctx context.Context, objectID string, limit int) (
 		path += "?limit=" + strconv.Itoa(limit)
 	}
 	var out VersionList
-	_, raw, err := c.do(ctx, http.MethodGet, path, nil, nil)
+	_, raw, err := c.doRetry(ctx, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return VersionList{}, err
 	}
@@ -324,7 +410,7 @@ func (c *Client) Rollback(ctx context.Context, objectID, versionID string) (Obje
 	var out struct {
 		Object ObjectMeta `json:"object"`
 	}
-	_, raw, err := c.do(ctx, http.MethodPost,
+	_, raw, err := c.doRetry(ctx, http.MethodPost,
 		"/api/v1/objects/"+url.PathEscape(objectID)+"/rollback",
 		map[string]string{"version_id": versionID}, nil)
 	if err != nil {
@@ -346,7 +432,7 @@ func (c *Client) Download(ctx context.Context, objectID, dest string) error {
 		return fmt.Errorf("构造下载请求失败: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
-	client := &http.Client{Timeout: 10 * time.Minute}
+	client := newHTTPClient(10 * time.Minute)
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("下载失败: %w", err)

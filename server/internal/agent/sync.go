@@ -143,15 +143,33 @@ func shortHash(h string) string {
 	return h
 }
 
+// idempotencyKey 由「目标 + 相对路径 + 内容哈希 + 大小 + 基线版本」确定性生成。
+//
+// 这里刻意不用时间戳：公网隧道（ngrok 免费版）实测会偶发把 POST 断成 EOF，
+// 时间戳键会让每次重试都开一个新会话、从头再传；确定性键则让重试拿回同一个
+// 会话和已推进的 byte_offset，只补没传完的部分。基线也进键，是为了「换基线重试」
+// （lww）能形成一个新目标，而不是撞上 idempotency_conflict。
+func idempotencyKey(targetID, rel, hash string, size int64, base string) string {
+	key := fmt.Sprintf("agent-%s-%s-%s-%d", targetID, strings.ReplaceAll(rel, "/", "_"), shortHash(hash), size)
+	if base != "" {
+		key += "-" + shortHash(base)
+	}
+	return key
+}
+
 // upload 执行一次三步上传，并在基线冲突时按策略重试一次。
 func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, size int64, prev FileRecord, hasPrev bool) (string, string, error) {
+	baseVer := ""
+	if hasPrev {
+		baseVer = prev.VersionID
+	}
 	in := UploadInput{
 		FolderID:       t.RemoteFolderID,
 		LogicalPath:    RemoteLogicalPathFor(t, rel),
 		Name:           filepath.Base(path),
 		Size:           size,
 		ContentHash:    hash,
-		IdempotencyKey: fmt.Sprintf("agent-%s-%s-%d", t.ID, shortHash(hash), time.Now().UnixMilli()),
+		IdempotencyKey: idempotencyKey(t.ID, rel, hash, size, baseVer),
 	}
 	if hasPrev && prev.ObjectID != "" {
 		in.ObjectID = prev.ObjectID
@@ -192,7 +210,9 @@ func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, s
 	}
 
 	in.BaseVersionID = meta.CurrentVersionID
-	in.IdempotencyKey = fmt.Sprintf("agent-%s-%s-%d-lww", t.ID, shortHash(hash), time.Now().UnixMilli())
+	// 换基线等于换了一份新目标，键里必须带上基线：继续用旧键会命中
+	// idempotency_conflict（同一把钥匙指向了不同的提交目标）。
+	in.IdempotencyKey = idempotencyKey(t.ID, rel, hash, size, meta.CurrentVersionID)
 	obj2, ver2, err2 := s.client.UploadFile(ctx, path, in)
 	if err2 != nil {
 		return in.ObjectID, "", fmt.Errorf("lww 重试仍失败: %w", err2)
