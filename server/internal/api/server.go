@@ -222,6 +222,11 @@ func (s *Server) routes() {
 	// 对象内容下载（任务 #8）：受认证保护，流式返回字节。
 	s.mux.HandleFunc("/api/v1/objects/{id}/content", s.requireAuth(s.handleDownloadContent))
 
+	// 历史版本（游戏存档同步改造方案 P0）：列版本 + 回滚内容指针。
+	// 与下面的回收站恢复语义正交，路径不复用 /restore。
+	s.mux.HandleFunc("/api/v1/objects/{id}/versions", s.requireAuth(s.handleListObjectVersions))
+	s.mux.HandleFunc("/api/v1/objects/{id}/rollback", s.requireAuth(s.handleRollbackObject))
+
 	// 回收站恢复（任务 #11）：受认证保护。
 	s.mux.HandleFunc("/api/v1/objects/{id}/restore", s.requireAuth(s.handleRestoreObject))
 }

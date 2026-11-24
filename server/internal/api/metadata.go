@@ -29,8 +29,10 @@ import (
 
 // 元数据端点专用的错误码。与 #3 的码并列，构成完整的对外契约。
 const (
-	errCodeConflict    = "conflict"
-	errCodeBadSyncMode = "invalid_sync_mode"
+	errCodeConflict         = "conflict"
+	errCodeBadSyncMode      = "invalid_sync_mode"
+	errCodeVersionPruned    = "version_pruned"
+	errCodeObjectInRecycleBin = "object_in_recycle_bin"
 )
 
 // MetadataService 是 api 包对元数据落盘服务的最小依赖，由 *metadata.DB 满足。
@@ -51,6 +53,10 @@ type MetadataService interface {
 	TombstoneObject(ctx context.Context, userID, id string, at time.Time) (metadata.Object, error)
 	// ListChanges 返回 seq > since 的变更与当前最新 seq。
 	ListChanges(ctx context.Context, userID string, since int64, limit int) ([]metadata.Change, int64, error)
+	// ListVersions 按创建时间倒序返回某对象的历史版本（回滚候选）。
+	ListVersions(ctx context.Context, userID, objectID string, limit int) ([]metadata.ObjectVersion, error)
+	// RestoreVersion 把对象内容指回某个历史版本，并写一条 op=restore 变更。
+	RestoreVersion(ctx context.Context, userID, objectID, versionID, deviceID string, at time.Time) (metadata.Object, error)
 }
 
 // folderView 是对外的文件夹表示。
@@ -579,6 +585,14 @@ func (s *Server) writeMetadataError(w http.ResponseWriter, err error, subject st
 		writeJSON(w, http.StatusNotFound, errorBody(errCodeNotFound, subject+"不存在"))
 	case errors.Is(err, metadata.ErrObjectNotFound):
 		writeJSON(w, http.StatusNotFound, errorBody(errCodeNotFound, subject+"不存在"))
+	case errors.Is(err, metadata.ErrVersionNotFound):
+		// 版本行可能从未存在，也可能已被版本裁剪丢掉；对客户端是同一个结论，
+		// 所以统一 404 version_pruned 并把「能回滚多远」写进文案（P4 三要素）。
+		writeJSON(w, http.StatusNotFound, errorBody(errCodeVersionPruned,
+			"该版本不存在或已超出保留窗口，无法回滚；只能回滚最近 "+strconv.Itoa(metadata.DefaultVersionsToKeep)+" 个版本"))
+	case errors.Is(err, metadata.ErrObjectTombstoned):
+		writeJSON(w, http.StatusConflict, errorBody(errCodeObjectInRecycleBin,
+			"对象在回收站里，请先恢复对象再回滚内容"))
 	default:
 		writeJSON(w, http.StatusInternalServerError, errorBody(errCodeInternal, "服务端内部错误"))
 	}

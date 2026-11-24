@@ -368,13 +368,92 @@ Content-Length: 262144
 
 对应：`internal/versioning/versioning.go` 的 `Plan`、`internal/metadata/lifecycle.go` 的 `PruneVersions` / `PurgeExpiredTombstones`、`internal/api/lifecycle.go` 的 `Prune` / `PurgeExpired`。
 
+### 4.4 历史版本与回滚（游戏存档同步 P0）
+
+存档同步需要「能看见历史、能指回历史」两件事，所以补两个端点。**不改任何既有语义**：
+版本行本来就只增不改（3.1 / 2.3 的版本模型不变），这里只是把已有的历史读出来、把
+`objects.current_version_id` 指回去。
+
+#### 4.4.1 列出历史版本 `GET /api/v1/objects/{id}/versions`
+
+查询参数：`limit` 可选，默认 20，上限 200；非正整数返回 `400 invalid_request`。
+按 `created_at` 倒序（最新在前），同毫秒用版本 ID 兜底排序，保证顺序稳定。
+
+```json
+{
+  "object_id": "obj_...",
+  "current_version_id": "ver_...",
+  "retained_limit": 5,
+  "versions": [
+    { "id": "ver_...", "size": 30319, "content_hash": "sha256:...",
+      "device_id": "dev_...", "created_at": "2026-11-24T07:00:00Z", "is_current": true }
+  ]
+}
+```
+
+- `retained_limit` 告诉客户端「比这更早的版本已经取不回来」，避免用户点了回滚才拿到 `404`。
+  当前是全局 5（4.3 节的裁剪规则）；按目录放宽保留数是待产品决策项，端点形状不变。
+- 不返回 `storage_key`：磁盘布局是服务端内部实现，客户端不该依赖。
+- 越权（对象属于别的用户）按 `404 not_found` 处理，理由同 4.1。
+
+#### 4.4.2 回滚到历史版本 `POST /api/v1/objects/{id}/rollback`
+
+请求体：
+
+```json
+{ "version_id": "ver_..." }
+```
+
+响应 `200`：
+
+```json
+{
+  "object": { "id": "obj_...", "current_version_id": "ver_...", "size": 30319,
+              "content_hash": "sha256:..." },
+  "restored_from": "ver_..."
+}
+```
+
+语义与约束：
+
+1. **只移动指针**：不新增 `object_versions` 行、不动磁盘内容文件，`objects` 的
+   `current_version_id` / `size` / `content_hash` 改成目标版本的值。因此回滚零传输。
+2. **写一条 changelog** `operation=restore`、`entity_type=object`、`version_id` 指向目标版本，
+   客户端靠增量拉取感知「某对象被回滚了」。
+3. **幂等**：目标版本已经是当前版本时直接返回成功，不写第二条 changelog。
+4. **版本必须属于该对象**：跨对象借用版本 ID 按「版本不存在」处理，防止把 A 的内容指成 B 的。
+5. **墓碑对象拒绝回滚**：回滚内容不承担「顺便复活对象」的职责，那是 4.2 的事。
+
+| 情况 | 状态码 | 响应体 `error` |
+|---|---|---|
+| 回滚成功（含幂等命中） | `200` | —（响应体见上） |
+| `version_id` 为空或全空白 | `400` | `invalid_version_id` |
+| 版本不存在、属于别的对象、或已被裁剪 | `404` | `version_pruned` |
+| 对象在回收站里 | `409` | `object_in_recycle_bin` |
+| 对象不存在或属于别的用户 | `404` | `not_found` |
+
+**为什么「已裁剪」和「从未存在」用同一个码**：对客户端是同一个结论——这个版本已经取不回来，
+两种成因没有必要暴露（也避免据此推断别人的版本 ID 是否存在）。
+
+**为什么回滚是 `409 object_in_recycle_bin` 而不是复用下载的 `410 object_tombstoned`**：
+本仓库的口径是「一个错误码只对应一个状态码」。`object_tombstoned` 已被下载端点占用（`410`），
+回滚是「状态冲突、可解决」，所以用独立码 + `409`，客户端先调 4.2 恢复对象再回滚即可。
+
+回滚后内容可直接按 3.1 下载，`content_hash` 与 `size` 与目标版本一致；
+`GET /versions` 的 `is_current` 会跟着指到被回滚的版本。
+
+对应：`internal/api/versions.go` 的 `handleListObjectVersions` / `handleRollbackObject`、
+`internal/metadata/versions.go` 的 `RestoreVersion`、`internal/metadata/lifecycle.go` 的 `ListVersions`。
+
 ---
 
 ## 5. 错误码与 HTTP 状态码对照表
 
 本表由脚本扫描 `internal/api/*.go` 中全部 `errCode` 常量与 `writeJSON` 调用生成，与代码逐条对应。改代码必须同步改本表。
 
-**范围说明**：第 1–4 节描述已冻结的端点（认证、上传、下载、元数据、回收站恢复）。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
+> **扫描时间：** 2026-11-24（新增 4.4 节的两个端点后重扫）。
+
+**范围说明**：第 1–4 节描述已冻结的端点（认证、上传、下载、元数据、回收站恢复、历史版本与回滚）。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
 
 | 错误码 | HTTP 状态 | 触发场景 | 定义位置 |
 |---|---|---|---|
@@ -400,6 +479,9 @@ Content-Length: 262144
 | `base_version_conflict` | `409` | 基线版本已被其它设备的新版本覆盖（客户端手里的状态过期了） | `uploads.go:38` |
 | `invalid_base_version` | `400` | `base_version_id` 指向的版本不存在或不属于该对象 | `uploads.go:41` |
 | `already_active` | `409` | 恢复一个当前不在回收站的对象（客户端手里的状态过期了） | `lifecycle.go:27` |
+| `invalid_version_id` | `400` | 回滚请求缺少 `version_id`（空或全空白） | `versions.go`（`errCodeInvalidVersionID`） |
+| `version_pruned` | `404` | 回滚目标版本不存在、属于别的对象、或已被版本裁剪 | `metadata.go`（`errCodeVersionPruned`） |
+| `object_in_recycle_bin` | `409` | 对回收站里的对象执行回滚内容 | `metadata.go`（`errCodeObjectInRecycleBin`） |
 | `method_not_allowed` | `405` | 该端点不接受此 HTTP 方法；响应带 `Allow` 头 | `auth.go:199`（字面量，非常量） |
 | `too_many_requests` | `429` | 配对端点每 IP 60 秒滑动窗口超限（`verify` 10 次 / `request` 5 次）；响应带 `Retry-After` 头 | `ratelimit.go:40` |
 

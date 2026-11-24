@@ -140,23 +140,26 @@ func (d *DB) RestoreObject(ctx context.Context, userID, id string, at time.Time)
 	return obj, nil
 }
 
-// ListVersions 返回某对象的全部版本，按创建时间倒序（最新在前）。
+// ListVersions 返回某对象的历史版本，按创建时间倒序（最新在前）。
+//
+// limit <= 0 时用 DefaultVersionListLimit，超过 MaxVersionListLimit 时截到上限；
+// 限制在 SQL 层做，避免把整段历史读进内存再截断。
 //
 // 同毫秒创建的版本用 id 兜底排序，避免测试里连续插入拿到不稳定顺序。
-func (d *DB) ListVersions(ctx context.Context, userID, objectID string) ([]ObjectVersion, error) {
+func (d *DB) ListVersions(ctx context.Context, userID, objectID string, limit int) ([]ObjectVersion, error) {
 	if _, err := d.GetObject(ctx, userID, objectID); err != nil {
 		return nil, err
 	}
-	return d.listVersionsUnscoped(ctx, objectID)
+	return d.listVersionsUnscoped(ctx, objectID, limit)
 }
 
 // listVersionsUnscoped 只按 object_id 取版本，不做归属校验。
 // 调用方必须已经确认过该对象属于这个用户（GetObject / getObjectTx）。
-func (d *DB) listVersionsUnscoped(ctx context.Context, objectID string) ([]ObjectVersion, error) {
+func (d *DB) listVersionsUnscoped(ctx context.Context, objectID string, limit int) ([]ObjectVersion, error) {
 	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at
 	           FROM object_versions WHERE object_id = ?
-	           ORDER BY created_at DESC, id DESC`
-	rows, err := d.QueryContext(ctx, q, objectID)
+	           ORDER BY created_at DESC, id DESC LIMIT ?`
+	rows, err := d.QueryContext(ctx, q, objectID, clampVersionLimit(limit))
 	if err != nil {
 		return nil, fmt.Errorf("metadata: 查询对象版本失败: %w", err)
 	}
