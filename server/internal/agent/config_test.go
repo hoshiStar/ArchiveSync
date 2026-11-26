@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,10 +19,16 @@ func writeConfig(t *testing.T, body string) string {
 }
 
 func TestLoadConfigDefaults(t *testing.T) {
+	// Windows 的临时目录形如 C:\Users\...，直接拼进 JSON 字符串会让 \U 变成
+	// 非法转义（macOS/Linux 的 /tmp/... 碰不到这个问题）。用 json.Marshal 转义。
+	rawPath, err := json.Marshal(filepath.Join(t.TempDir(), "ER0000.sl2"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	p := writeConfig(t, `{
   "server": {"base_url": "http://127.0.0.1:8080/", "token": "tok"},
   "targets": [
-    {"id": "er", "local_path": "`+t.TempDir()+`/ER0000.sl2",
+    {"id": "er", "local_path": `+string(rawPath)+`,
      "remote_folder_id": "31ef3d10-8c82-55bb-9e79-0a4726c265ac",
      "remote_logical_path": "/GameSaves/EldenRing/ER0000.sl2", "mode": "single_file"}
   ]
@@ -70,6 +77,86 @@ func TestLoadConfigRejectsBadInput(t *testing.T) {
 				t.Fatalf("错误信息应提到 %q，实际 %v", c.want, err)
 			}
 		})
+	}
+}
+
+func TestLoadConfigAcceptsBOM(t *testing.T) {
+	// Windows 记事本与 PowerShell 5.1 的 Set-Content -Encoding UTF8 会写 BOM。
+	// 不剥离的话用户照文档写了个 JSON 却启动不了，报错还是一句看不懂的 \ufeff。
+	body := "\ufeff" + `{
+  "server": {"base_url": "http://127.0.0.1:8080/", "token": "tok"},
+  "targets": [
+    {"id": "er", "local_path": "/tmp/ER0000.sl2",
+     "remote_folder_id": "f", "remote_logical_path": "/GameSaves/EldenRing/ER0000.sl2"}
+  ]
+}`
+	cfg, err := LoadConfig(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("带 BOM 的配置应能解析，实际 %v", err)
+	}
+	if len(cfg.Targets) != 1 || cfg.Targets[0].ID != "er" {
+		t.Fatalf("目标解析错误: %+v", cfg.Targets)
+	}
+}
+
+func TestPathsResolveAgainstConfigDirNotCwd(t *testing.T) {
+	// 同一份配置被双击 exe、计划任务、服务、或手动 cd 到别处运行时，cwd 各不相同。
+	// 相对路径若按 cwd 解析，每次落到的 state.json 不同，agent 就认不出
+	// 「这个存档我同步过」，会把同一份存档当新对象重传。这里固定断言：
+	// 相对路径一律相对配置文件所在目录。
+	cfgPath := writeConfig(t, `{
+  "server": {"base_url": "http://127.0.0.1:8080/", "token": "tok"},
+  "state_dir": ".state",
+  "targets": [
+    {"id": "er", "local_path": "saves/ER0000.sl2",
+     "remote_folder_id": "f", "remote_logical_path": "/A", "mode": "single_file"}
+  ]
+}`)
+	cfgDir := filepath.Dir(cfgPath)
+
+	// 故意换一个不相关的工作目录，模拟「从别处启动」。
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWd) })
+
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLocal := filepath.Join(cfgDir, "saves", "ER0000.sl2")
+	if got := cfg.Targets[0].LocalPath; got != wantLocal {
+		t.Fatalf("local_path 应按配置目录解析\n  期望 %s\n  实际 %s", wantLocal, got)
+	}
+
+	stateDir, err := cfg.StateDirPath(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantState := filepath.Join(cfgDir, ".state")
+	if stateDir != wantState {
+		t.Fatalf("state_dir 应按配置目录解析\n  期望 %s\n  实际 %s", wantState, stateDir)
+	}
+
+	// 没写 state_dir 时也应落在配置文件同目录，且不受 cwd 影响。
+	noStatePath := writeConfig(t, `{
+  "server": {"base_url": "http://x", "token": "t"},
+  "targets": [{"id":"a","local_path":"a.sav","remote_folder_id":"f","remote_logical_path":"/A"}]
+}`)
+	cfg2, err := LoadConfig(noStatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir2, err := cfg2.StateDirPath(noStatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Dir(noStatePath); stateDir2 != want {
+		t.Fatalf("缺省 state_dir 应为配置目录\n  期望 %s\n  实际 %s", want, stateDir2)
 	}
 }
 

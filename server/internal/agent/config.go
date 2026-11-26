@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,7 +98,7 @@ func secondsOr(v int, def int) time.Duration {
 	return time.Duration(v) * time.Second
 }
 
-// ExpandPath 展开 ~ 并转成绝对路径。
+// ExpandPath 展开 ~ 并转成绝对路径（相对路径按当前工作目录解析）。
 func ExpandPath(p string) (string, error) {
 	if p == "" {
 		return "", errors.New("路径不能为空")
@@ -112,15 +113,44 @@ func ExpandPath(p string) (string, error) {
 	return filepath.Abs(p)
 }
 
+// resolveRelativeToConfig 解析配置里的路径：~ 照常展开，相对路径按
+// **配置文件所在目录**解析而不是按进程的当前工作目录。
+//
+// 为什么重要：同一份 config.json 可能被双击 exe、计划任务、Windows 服务、
+// 或者手动 cd 进某个目录后运行。按 cwd 解析的话，每次落到的 state.json 和
+// local_path 都可能不一样，agent 就认不出「这个存档我同步过」，
+// 会把同一份存档当新对象重传，历史里多出一个孤立对象。
+func resolveRelativeToConfig(configPath, p string) (string, error) {
+	if p == "" {
+		return "", errors.New("路径不能为空")
+	}
+	if strings.HasPrefix(p, "~") {
+		return ExpandPath(p)
+	}
+	absConfig, err := filepath.Abs(configPath)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(filepath.Dir(absConfig), p)
+	}
+	return filepath.Abs(p)
+}
+
 // LoadConfig 读取并校验配置。
 func LoadConfig(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("读取配置失败: %w", err)
 	}
+	// Windows 记事本、PowerShell 5.1 的 `Set-Content -Encoding UTF8`、以及不少
+	// 编辑器默认会写 UTF-8 BOM。json.Decoder 遇到 BOM 会直接报
+	// `invalid character '\ufeff' looking for beginning of value`，
+	// 用户看到的现象是「照文档写了个 JSON 却启动不了」。这里先剥掉 BOM，
+	// 与服务端 cmd/archivesync/main.go 的 loadConfig 保持一致。
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	var c Config
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	if err := dec.Decode(&c); err != nil {
+	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, fmt.Errorf("解析配置失败: %w", err)
 	}
 	if strings.TrimSpace(c.Server.BaseURL) == "" {
@@ -153,7 +183,7 @@ func LoadConfig(path string) (*Config, error) {
 		default:
 			return nil, fmt.Errorf("目标 %s 的 conflict_policy 必须是 %s 或 %s", t.ID, PolicyLWW, PolicyKeepBoth)
 		}
-		abs, err := ExpandPath(t.LocalPath)
+		abs, err := resolveRelativeToConfig(path, t.LocalPath)
 		if err != nil {
 			return nil, fmt.Errorf("目标 %s 的 local_path 不合法: %w", t.ID, err)
 		}
@@ -188,13 +218,14 @@ func (c *Config) Token(configPath string) (string, error) {
 }
 
 // StateDirPath 返回状态目录（配置里没给就用配置文件同目录）。
+// 相对路径按配置文件所在目录解析，见 resolveRelativeToConfig。
 func (c *Config) StateDirPath(configPath string) (string, error) {
 	if strings.TrimSpace(c.StateDir) != "" {
-		abs, err := ExpandPath(c.StateDir)
-		if err != nil {
-			return "", err
-		}
-		return abs, nil
+		return resolveRelativeToConfig(configPath, c.StateDir)
 	}
-	return filepath.Dir(configPath), nil
+	abs, err := filepath.Abs(configPath)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Dir(abs), nil
 }
