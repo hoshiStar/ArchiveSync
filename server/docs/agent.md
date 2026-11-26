@@ -63,6 +63,9 @@ Windows 交叉编译：`GOOS=windows GOARCH=amd64 go build -o archivesync-agent.
   或 `keep_both`（冲突时不覆盖，本地记日志等人工处理）。
 - `pause_when_running`：命中进程名时暂停该目标；用系统 `ps` / `tasklist` 判断，检测失败按「不暂停」处理。
 - 令牌优先级：`server.token` → `server.token_file`（相对配置文件目录）→ 环境变量 `ARCHIVESYNC_TOKEN`。
+- 路径解析：`state_dir` 与 `local_path` 的相对路径都按 **`config.json` 所在目录**解析，
+  不看进程当前目录。否则同一份配置从不同目录启动会落到不同的 state.json，agent 认不出
+  「这个存档我同步过」，把同一份存档当新对象重传。
 
 ## 4. 命令
 
@@ -138,6 +141,24 @@ Windows 上文件被游戏独占打开时，`openForRead` 会失败，这一轮�
 | 外部设备先写了新版本 | agent 上传收到 409 → lww 重试成功，外部版本保留在历史 |
 | `keep_both` 策略 | 冲突时不覆盖服务端、不产生新版本 |
 | 常驻 `run` | 改文件后 4–5 秒内自动上传，两次改动均捕获 |
+
+### 7.1 Windows 实机（2026-11-25，`verify-windows.ps1`，32 项断言全过）
+
+| 用例 | 结果 |
+|---|---|
+| 首传 / 无变化重跑 / 改档生成新版 | 对象、logical_path、content_hash 全对；重跑版本数不变 |
+| `history` / `rollback` / 未知版本被拒 | 回滚后本地 SHA-256 一致且再跑不回弹；`ver_not_exist` 退出码 1、本地文件不动 |
+| 文件被独占打开（`FileShare::None`） | 报 `FAILED`、0 个版本，不留半截档；释放后补传，哈希完整 |
+| `pause_when_running`（notepad 在跑） | 整轮跳过并落日志；进程退出后恢复上传 |
+| `.tmp` 后缀 | 不产生对象 |
+| 外部写入 → lww | 覆盖成功，外部版本仍在历史里 |
+| 常驻 `run` | 写入后 4.2 秒上传 |
+| 相对 `state_dir`，从 `%USERPROFILE%` 启动 | state.json 落在 config 同目录，cwd 下无残留（`TestPathsResolveAgainstConfigDirNotCwd` 同源） |
+
+Windows 侧要注意两点（都踩过）：
+
+- 判定「有没有新版本」不能用版本**数量**：每对象保留 5 版，新上传会裁掉最旧一版，数量恒为 5。要比 `current_version_id`。
+- 验证脚本必须打印 agent 的真实输出。`once` 失败时会以 `FAILED ...` 单行说明原因（例如 `The process cannot access the file ...`），把输出 `Out-Null` 掉就只能看到「对象数 = 0」这种二手现象。
 
 ## 8. 已知边界（P1 及以后）
 
