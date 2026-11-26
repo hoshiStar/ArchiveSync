@@ -43,8 +43,10 @@ type AuthService interface {
 
 // DeviceService 是 api 包对设备服务的最小依赖，由 device.Service 满足。
 type DeviceService interface {
-	List(ctx context.Context, userID string) ([]device.Device, error)
+	List(ctx context.Context, userID string, includeRevoked bool) ([]device.Device, error)
 	Revoke(ctx context.Context, userID, id string, at time.Time) error
+	// Touch 刷新设备最后活动时间；失败不影响认证结论，调用方忽略错误。
+	Touch(ctx context.Context, id string, at time.Time) error
 }
 
 // authContextKey 是放认证结果的 context key 类型。
@@ -99,6 +101,11 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
+		// 回写最后活动时间：节流窗口内不重复写库；Touch 失败不改变认证结论。
+		if s.devSvc != nil && shouldTouchDevice(dev, time.Now()) {
+			_ = s.devSvc.Touch(r.Context(), dev.ID, time.Now())
+		}
+
 		ctx := context.WithValue(r.Context(), authContextKey{}, identity{
 			Token:     tok,
 			Device:    dev,
@@ -126,6 +133,17 @@ func bearerToken(r *http.Request) (string, bool) {
 		return "", false
 	}
 	return token, true
+}
+
+// deviceTouchInterval 是活动时间回写的节流窗口：窗口内重复请求不重复写库。
+const deviceTouchInterval = time.Minute
+
+// shouldTouchDevice 判断是否需要回写活动时间：首次见到，或距上次活动已超过节流窗口。
+func shouldTouchDevice(dev device.Device, now time.Time) bool {
+	if dev.LastSeenAt.IsZero() {
+		return true
+	}
+	return now.Sub(dev.LastSeenAt) >= deviceTouchInterval
 }
 
 // errorBody 是统一的错误响应体。
@@ -311,7 +329,10 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	list, err := s.devSvc.List(r.Context(), id.Principal)
+	// 默认隐藏已撤销设备；带 ?include_revoked=true 才一并返回归档条目。
+	includeRevoked := r.URL.Query().Get("include_revoked") == "true" ||
+		r.URL.Query().Get("include_revoked") == "1"
+	list, err := s.devSvc.List(r.Context(), id.Principal, includeRevoked)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errorBody(errCodeInternal, "服务端内部错误"))
 		return

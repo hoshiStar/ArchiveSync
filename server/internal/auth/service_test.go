@@ -429,9 +429,9 @@ func TestRevokeIsIdempotentAndScoped(t *testing.T) {
 	}
 }
 
-// TestListIncludesRevokedDevice 验证设备列表把已撤销的设备也列出来，
-// 否则用户在设置页里看不到「那台旧设备已被撤销」的状态。
-func TestListIncludesRevokedDevice(t *testing.T) {
+// TestListRevokedDeviceVisibility 验证：默认设备列表隐藏已撤销设备；
+// 显式 includeRevoked=true 时仍能取回撤销条目及其标记。
+func TestListRevokedDeviceVisibility(t *testing.T) {
 	svc, db, _ := newTestService(t, time.Hour)
 	ctx := context.Background()
 	devSvc := device.NewService(db)
@@ -448,14 +448,22 @@ func TestListIncludesRevokedDevice(t *testing.T) {
 		t.Fatalf("撤销失败: %v", err)
 	}
 
-	list, err := devSvc.List(ctx, metadata.DefaultUserID)
+	active, err := devSvc.List(ctx, metadata.DefaultUserID, false)
 	if err != nil {
 		t.Fatalf("列设备失败: %v", err)
 	}
-	if len(list) != 1 {
-		t.Fatalf("设备数 = %d，期望 1（已撤销设备也要列出）", len(list))
+	if len(active) != 0 {
+		t.Fatalf("默认列表应隐藏已撤销设备，实际 %d 台", len(active))
 	}
-	if !list[0].Revoked() {
+
+	all, err := devSvc.List(ctx, metadata.DefaultUserID, true)
+	if err != nil {
+		t.Fatalf("列设备失败: %v", err)
+	}
+	if len(all) != 1 {
+		t.Fatalf("含撤销的列表设备数 = %d，期望 1", len(all))
+	}
+	if !all[0].Revoked() {
 		t.Error("列表里的设备没标记为已撤销")
 	}
 }

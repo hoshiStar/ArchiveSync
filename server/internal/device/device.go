@@ -34,8 +34,8 @@ func (d Device) Revoked() bool { return !d.RevokedAt.IsZero() }
 
 // Store 是 device 依赖的存储接口，由 metadata 包实现。
 type Store interface {
-	// List 列出某用户的全部设备（含已撤销的，由上层决定怎么展示）。
-	List(ctx context.Context, userID string) ([]Device, error)
+	// List 列出某用户的设备；includeRevoked=false 时排除已撤销条目。
+	List(ctx context.Context, userID string, includeRevoked bool) ([]Device, error)
 	// Get 按 ID 取设备，不存在返回 ErrNotFound。
 	Get(ctx context.Context, id string) (Device, error)
 	// Revoke 撤销设备：置 devices.revoked_at，并在同一事务里把该设备名下所有
@@ -54,9 +54,14 @@ type Service struct {
 // NewService 构造设备服务。
 func NewService(store Store) *Service { return &Service{store: store} }
 
-// List 列出某用户的全部设备。
-func (s *Service) List(ctx context.Context, userID string) ([]Device, error) {
-	return s.store.List(ctx, userID)
+// List 列出某用户的设备；includeRevoked=false 时排除已撤销条目。
+func (s *Service) List(ctx context.Context, userID string, includeRevoked bool) ([]Device, error) {
+	return s.store.List(ctx, userID, includeRevoked)
+}
+
+// Touch 刷新设备最后活动时间；失败只由调用方忽略，不改变认证结论。
+func (s *Service) Touch(ctx context.Context, id string, at time.Time) error {
+	return s.store.Touch(ctx, id, at)
 }
 
 // Revoke 撤销指定设备。设备不属于该用户时返回 ErrNotFound，

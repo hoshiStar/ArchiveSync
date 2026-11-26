@@ -189,6 +189,45 @@ func TestPairingFlowEndToEnd(t *testing.T) {
 	}
 }
 
+// TestDeviceListRevokedVisibility 验证默认列表隐藏已撤销设备；
+// ?include_revoked=true 才归档列出（B1）。撤销会连带吊销令牌，所以用 A 令牌撤 B 设备。
+func TestDeviceListRevokedVisibility(t *testing.T) {
+	ts := newTestServer(t)
+	tokenA, idA := ts.pairDevice(t, "iPhone 14", "iOS")
+	_, idB := ts.pairDevice(t, "旧笔记本", "windows")
+
+	if code, _, _ := ts.doJSON(t, http.MethodDelete, "/api/v1/devices/"+idB, nil, tokenA); code != http.StatusOK {
+		t.Fatalf("撤销设备 B 状态码 = %d，期望 200", code)
+	}
+
+	code, body, _ := ts.doJSON(t, http.MethodGet, "/api/v1/devices", nil, tokenA)
+	if code != http.StatusOK {
+		t.Fatalf("默认列表状态码 = %d，期望 200", code)
+	}
+	if devices, _ := body["devices"].([]any); len(devices) != 1 {
+		t.Errorf("默认列表应只保留未撤销设备，实际 %d 台", len(devices))
+	}
+
+	code, body, _ = ts.doJSON(t, http.MethodGet, "/api/v1/devices?include_revoked=true", nil, tokenA)
+	if code != http.StatusOK {
+		t.Fatalf("归档列表状态码 = %d，期望 200", code)
+	}
+	devices, _ := body["devices"].([]any)
+	if len(devices) != 2 {
+		t.Fatalf("归档列表设备数 = %d，期望 2", len(devices))
+	}
+	for _, dev := range devices {
+		first, _ := dev.(map[string]any)
+		if id, _ := first["id"].(string); id == idB {
+			if revoked, _ := first["revoked"].(bool); !revoked {
+				t.Error("归档列表里的设备 B 没标记为已撤销")
+			}
+		} else if id != idA {
+			t.Errorf("归档列表出现未知设备 id = %q", id)
+		}
+	}
+}
+
 // TestProtectedEndpointsRequireToken 验证除两个 pairing 端点外，
 // 未认证访问一律 401 —— 这是 QC 第 5 条「认证中间件真的生效」的证据。
 func TestProtectedEndpointsRequireToken(t *testing.T) {

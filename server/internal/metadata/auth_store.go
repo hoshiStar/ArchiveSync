@@ -205,11 +205,17 @@ func (d *DB) LookupSessionToken(
 	return tok, dev, nil
 }
 
-// List 列出某用户的全部设备，含已撤销的（界面上需要显示「已撤销」状态）。
-func (d *DB) List(ctx context.Context, userID string) ([]device.Device, error) {
-	const q = `SELECT id, user_id, display_name, platform, revoked_at, last_seen_at, created_at
-	           FROM devices WHERE user_id = ? ORDER BY created_at ASC`
-	rows, err := d.QueryContext(ctx, q, userID)
+// List 列出某用户的设备。includeRevoked 为 false 时只返回未撤销设备；
+// 已撤销的凭据条目默认不在设备管理列表里占位。
+func (d *DB) List(ctx context.Context, userID string, includeRevoked bool) ([]device.Device, error) {
+	q := `SELECT id, user_id, display_name, platform, revoked_at, last_seen_at, created_at
+	           FROM devices WHERE user_id = ?`
+	args := []any{userID}
+	if !includeRevoked {
+		q += ` AND revoked_at IS NULL`
+	}
+	q += ` ORDER BY created_at ASC`
+	rows, err := d.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("metadata: 列出设备失败: %w", err)
 	}
