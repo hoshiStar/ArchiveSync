@@ -102,6 +102,12 @@ func (ts *testServer) doJSON(t *testing.T, method, path string, body any, bearer
 // pairDevice 走完配对流程，返回令牌明文与设备 ID。
 func (ts *testServer) pairDevice(t *testing.T, name, platform string) (token, deviceID string) {
 	t.Helper()
+	return ts.pairDeviceWithFingerprint(t, name, platform, "")
+}
+
+// pairDeviceWithFingerprint 带上稳定指纹配对（B3），返回令牌与设备 ID。
+func (ts *testServer) pairDeviceWithFingerprint(t *testing.T, name, platform, fingerprint string) (token, deviceID string) {
+	t.Helper()
 
 	code, body, _ := ts.doJSON(t, http.MethodPost, "/api/v1/pairing/request", nil, "")
 	if code != http.StatusOK {
@@ -112,11 +118,16 @@ func (ts *testServer) pairDevice(t *testing.T, name, platform string) (token, de
 		t.Fatalf("配对码响应里没有 code 字段: %v", body)
 	}
 
-	code, body, _ = ts.doJSON(t, http.MethodPost, "/api/v1/pairing/verify", map[string]string{
+	reqBody := map[string]string{
 		"code":        plainCode,
 		"device_name": name,
 		"platform":    platform,
-	}, "")
+	}
+	if fingerprint != "" {
+		reqBody["device_fingerprint"] = fingerprint
+	}
+
+	code, body, _ = ts.doJSON(t, http.MethodPost, "/api/v1/pairing/verify", reqBody, "")
 	if code != http.StatusOK {
 		t.Fatalf("核销配对码状态码 = %d，期望 200，响应 %v", code, body)
 	}
@@ -225,6 +236,33 @@ func TestDeviceListRevokedVisibility(t *testing.T) {
 		} else if id != idA {
 			t.Errorf("归档列表出现未知设备 id = %q", id)
 		}
+	}
+}
+
+// TestFingerprintReuseOverHTTP 验证 B3：同指纹重新配对复用同一设备行，
+// 旧令牌随复用吊销，新令牌可用，活跃列表不新增条目。
+func TestFingerprintReuseOverHTTP(t *testing.T) {
+	ts := newTestServer(t)
+	const fp = "fp-http-reuse"
+
+	tokenA, idA := ts.pairDeviceWithFingerprint(t, "iPhone 14", "iOS", fp)
+	tokenB, idB := ts.pairDeviceWithFingerprint(t, "iPhone 14", "iOS", fp)
+
+	if idA != idB {
+		t.Fatalf("同指纹设备 ID = %q / %q，期望相同", idA, idB)
+	}
+
+	// 复用后旧令牌立即 401。
+	if code, _, _ := ts.doJSON(t, http.MethodGet, "/api/v1/devices", nil, tokenA); code != http.StatusUnauthorized {
+		t.Errorf("复用后旧令牌状态码 = %d，期望 401", code)
+	}
+	// 新令牌正常访问。
+	code, body, _ := ts.doJSON(t, http.MethodGet, "/api/v1/devices", nil, tokenB)
+	if code != http.StatusOK {
+		t.Fatalf("复用后新令牌状态码 = %d，期望 200，响应 %v", code, body)
+	}
+	if devices, _ := body["devices"].([]any); len(devices) != 1 {
+		t.Errorf("复用后活跃设备数 = %d，期望 1", len(devices))
 	}
 }
 

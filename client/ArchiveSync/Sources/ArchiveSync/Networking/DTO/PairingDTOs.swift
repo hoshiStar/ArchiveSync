@@ -28,11 +28,14 @@ struct PairingVerifyRequest: Codable {
     let code: String
     let deviceName: String
     let platform: String
+    /// 本地持久化的匿名稳定指纹（B3）：重装/清会话后不变，服务端据此复用设备身份行。
+    let deviceFingerprint: String
 
     enum CodingKeys: String, CodingKey {
         case code
         case deviceName = "device_name"
         case platform
+        case deviceFingerprint = "device_fingerprint"
     }
 }
 

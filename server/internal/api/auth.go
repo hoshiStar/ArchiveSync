@@ -36,7 +36,7 @@ type AuthService interface {
 	// RequestPairing 签发配对码，返回落库记录与明文（明文只出现这一次）。
 	RequestPairing(ctx context.Context) (auth.PairingCode, string, error)
 	// VerifyPairing 核销配对码并签发会话令牌，返回明文令牌。
-	VerifyPairing(ctx context.Context, rawCode, deviceName, platform string) (auth.SessionToken, device.Device, string, error)
+	VerifyPairing(ctx context.Context, rawCode, deviceName, platform, fingerprint string) (auth.SessionToken, device.Device, string, error)
 	// Authenticate 校验 Bearer 令牌明文。
 	Authenticate(ctx context.Context, plainToken string) (auth.SessionToken, device.Device, error)
 }
@@ -251,9 +251,10 @@ func (s *Server) handlePairingRequest(w http.ResponseWriter, r *http.Request) {
 
 // pairingVerifyRequest 是 POST /api/v1/pairing/verify 的请求体。
 type pairingVerifyRequest struct {
-	Code     string `json:"code"`
-	Device   string `json:"device_name"`
-	Platform string `json:"platform"`
+	Code        string `json:"code"`
+	Device      string `json:"device_name"`
+	Platform    string `json:"platform"`
+	Fingerprint string `json:"device_fingerprint"`
 }
 
 // handlePairingVerify 处理 POST /api/v1/pairing/verify。
@@ -281,13 +282,15 @@ func (s *Server) handlePairingVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tok, dev, plainToken, err := s.authSvc.VerifyPairing(r.Context(), req.Code, req.Device, req.Platform)
+	tok, dev, plainToken, err := s.authSvc.VerifyPairing(r.Context(), req.Code, req.Device, req.Platform, req.Fingerprint)
 	if err != nil {
 		switch {
 		case errors.Is(err, auth.ErrPairingCodeFormat):
 			writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidRequest, "配对码必须是 8 位数字"))
 		case errors.Is(err, auth.ErrDeviceInfoMissing):
 			writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidRequest, "设备名称与平台不能为空"))
+		case errors.Is(err, auth.ErrFingerprintInvalid):
+			writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidRequest, "设备指纹不合法或过长"))
 		case errors.Is(err, auth.ErrInvalidPairingCode):
 			writeJSON(w, http.StatusUnauthorized, errorBody(errCodeInvalidCode, "配对码无效或已被使用"))
 		case errors.Is(err, auth.ErrPairingCodeExpired):

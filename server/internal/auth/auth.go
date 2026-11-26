@@ -40,6 +40,8 @@ var (
 	ErrPairingCodeFormat = errors.New("auth: 配对码必须为 8 位数字")
 	// ErrDeviceInfoMissing 表示设备名或平台为空。
 	ErrDeviceInfoMissing = errors.New("auth: 设备名称与平台不能为空")
+	// ErrFingerprintInvalid 表示设备指纹非空但超出长度限制（或格式不被接受）。
+	ErrFingerprintInvalid = errors.New("auth: 设备指纹不合法")
 )
 
 const (
@@ -63,6 +65,11 @@ const (
 
 	// tokenBytes 是会话令牌的随机比特数来源：32 字节 = 256 bit，满足「≥256 bit」要求。
 	tokenBytes = 32
+
+	// fingerprintMaxLen 是设备指纹允许的最大长度。客户端上报的是本地 UUID 的
+	// hex / base64url 形态，正常远短于此；限制长度是防止请求体把指纹列当成
+	// 任意文本塞长串。
+	fingerprintMaxLen = 128
 )
 
 // HashSecret 返回秘密材料的 SHA-256 十六进制摘要。
@@ -148,9 +155,10 @@ type SessionToken struct {
 type Store interface {
 	// CreatePairingCode 保存配对码哈希。
 	CreatePairingCode(ctx context.Context, c PairingCode) error
-	// RedeemPairingCode 原子核销配对码：校验有效期 → 标记已消费 → 登记设备 → 写入令牌哈希。
+	// RedeemPairingCode 原子核销配对码：校验有效期 → 标记已消费 → 登记/复用设备 → 写入令牌哈希。
+	// 返回落库后的设备（指纹复用时沿用原设备 ID）。
 	// 失败时返回 ErrInvalidPairingCode 或 ErrPairingCodeExpired。
-	RedeemPairingCode(ctx context.Context, codeHash string, now time.Time, dev device.Device, tok SessionToken) error
+	RedeemPairingCode(ctx context.Context, codeHash string, now time.Time, dev device.Device, tok SessionToken) (device.Device, error)
 	// LookupSessionToken 按令牌哈希取出令牌与它所属的设备。
 	// 失败时返回 ErrTokenNotFound / ErrTokenRevoked / ErrTokenExpired。
 	LookupSessionToken(ctx context.Context, tokenHash string, now time.Time) (SessionToken, device.Device, error)
@@ -221,15 +229,22 @@ func (s *Service) RequestPairing(ctx context.Context) (PairingCode, string, erro
 }
 
 // VerifyPairing 用配对码核销并登记设备，返回会话令牌记录、设备与令牌明文。
-func (s *Service) VerifyPairing(ctx context.Context, rawCode, deviceName, platform string) (SessionToken, device.Device, string, error) {
+//
+// fingerprint 是客户端本地持久化的匿名稳定标识；为空表示不上报（旧客户端），
+// 服务端按原逻辑新建身份行。非空时命中同用户未撤销的同指纹身份则复用该行。
+func (s *Service) VerifyPairing(ctx context.Context, rawCode, deviceName, platform, fingerprint string) (SessionToken, device.Device, string, error) {
 	code, err := NormalizePairingCode(rawCode)
 	if err != nil {
 		return SessionToken{}, device.Device{}, "", err
 	}
 	deviceName = strings.TrimSpace(deviceName)
 	platform = strings.TrimSpace(platform)
+	fingerprint = strings.TrimSpace(fingerprint)
 	if deviceName == "" || platform == "" {
 		return SessionToken{}, device.Device{}, "", ErrDeviceInfoMissing
+	}
+	if len(fingerprint) > fingerprintMaxLen {
+		return SessionToken{}, device.Device{}, "", ErrFingerprintInvalid
 	}
 
 	now := s.now()
@@ -238,6 +253,7 @@ func (s *Service) VerifyPairing(ctx context.Context, rawCode, deviceName, platfo
 		UserID:      s.userID,
 		DisplayName: deviceName,
 		Platform:    platform,
+		Fingerprint: fingerprint,
 		CreatedAt:   now,
 	}
 	token, tokenHash, err := GenerateSessionToken()
@@ -252,10 +268,13 @@ func (s *Service) VerifyPairing(ctx context.Context, rawCode, deviceName, platfo
 		ExpiresAt: now.Add(s.tokenTTL),
 		CreatedAt: now,
 	}
-	if err := s.store.RedeemPairingCode(ctx, HashSecret(code), now, dev, tok); err != nil {
+	savedDev, err := s.store.RedeemPairingCode(ctx, HashSecret(code), now, dev, tok)
+	if err != nil {
 		return SessionToken{}, device.Device{}, "", err
 	}
-	return tok, dev, token, nil
+	// 复用场景下令牌挂到原设备行；新建设备行时 DeviceID 本就是 dev.ID。
+	tok.DeviceID = savedDev.ID
+	return tok, savedDev, token, nil
 }
 
 // Authenticate 校验 Bearer 令牌明文，返回令牌记录与所属设备。

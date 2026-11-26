@@ -54,6 +54,9 @@ type Config struct {
 		BaseURL   string `json:"base_url"`
 		Token     string `json:"token"`
 		TokenFile string `json:"token_file"`
+		// Fingerprint 是本机持久化的稳定设备指纹（B3）。agent 自身不发起配对，
+		// 该值由配对引导/脚本写入，供后续设备身份复用；留空则不上报。
+		Fingerprint string `json:"fingerprint"`
 	} `json:"server"`
 	Defaults struct {
 		// PollSeconds 轮询间隔；<=0 用 1 秒。

@@ -12,6 +12,8 @@ import Security
 enum KeychainStore {
     /// 会话令牌的 Keychain 服务名（与 ServerConfig.tokenKeychainKey 对应）。
     static let serviceToken = "archivesync.session_token"
+    /// 设备稳定指纹的 Keychain 服务名（B3），与会话令牌分开存放。
+    static let serviceDeviceFingerprint = "archivesync.device_fingerprint"
     static let accountDevice = "primary"
 
     /// 读令牌（nil = 未配对）。
@@ -64,6 +66,18 @@ enum KeychainStore {
         let status = SecItemDelete(baseQuery(service: service) as CFDictionary)
         removeSimulatorFallbackToken(service: service)
         return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    /// 取本机稳定设备指纹（B3）；不存在则生成随机 UUID（去连字符 hex）并持久化后返回。
+    /// 指纹是本地随机值，不读设备序列号/用户名；仅用于服务端把同一台本机的多次配对
+    /// 归并到同一身份行。断开重连不清除指纹，只有清空 App 数据才会重新生成。
+    static func deviceFingerprint() -> String {
+        if let saved = token(service: serviceDeviceFingerprint), !saved.isEmpty {
+            return saved
+        }
+        let fp = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        _ = saveToken(fp, service: serviceDeviceFingerprint)
+        return fp
     }
 
     private static func baseQuery(service: String) -> [String: Any] {

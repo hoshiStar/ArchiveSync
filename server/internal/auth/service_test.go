@@ -55,13 +55,13 @@ func TestPairingCodeIsOneShot(t *testing.T) {
 		t.Fatalf("签发配对码失败: %v", err)
 	}
 
-	if _, _, token, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS"); err != nil {
+	if _, _, token, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS", ""); err != nil {
 		t.Fatalf("第一次核销应当成功，却失败: %v", err)
 	} else if token == "" {
 		t.Fatal("第一次核销成功但没返回令牌明文")
 	}
 
-	_, _, _, err = svc.VerifyPairing(ctx, code, "第二台设备", "iOS")
+	_, _, _, err = svc.VerifyPairing(ctx, code, "第二台设备", "iOS", "")
 	if !errors.Is(err, auth.ErrInvalidPairingCode) {
 		t.Fatalf("同一个配对码第二次核销，期望 ErrInvalidPairingCode，实际 %v", err)
 	}
@@ -80,7 +80,7 @@ func TestPairingCodeExpires(t *testing.T) {
 	// 越过默认 10 分钟有效期（再多一秒，避免边界相等时判定含糊）。
 	advance(auth.DefaultPairingTTL + time.Second)
 
-	_, _, _, err = svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS")
+	_, _, _, err = svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS", "")
 	if !errors.Is(err, auth.ErrPairingCodeExpired) {
 		t.Fatalf("过期配对码核销，期望 ErrPairingCodeExpired，实际 %v", err)
 	}
@@ -95,7 +95,7 @@ func TestSessionTokenLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("签发配对码失败: %v", err)
 	}
-	_, dev, token, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iPadOS 15.8.2")
+	_, dev, token, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iPadOS 15.8.2", "")
 	if err != nil {
 		t.Fatalf("核销失败: %v", err)
 	}
@@ -128,7 +128,7 @@ func TestSessionTokenExpires(t *testing.T) {
 	if err != nil {
 		t.Fatalf("签发配对码失败: %v", err)
 	}
-	_, _, token, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS")
+	_, _, token, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS", "")
 	if err != nil {
 		t.Fatalf("核销失败: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestRevokedDeviceTokenImmediatelyInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("签发配对码失败: %v", err)
 	}
-	_, dev, token, err := svc.VerifyPairing(ctx, code, "要丢失的 iPhone", "iOS")
+	_, dev, token, err := svc.VerifyPairing(ctx, code, "要丢失的 iPhone", "iOS", "")
 	if err != nil {
 		t.Fatalf("核销失败: %v", err)
 	}
@@ -180,7 +180,7 @@ func TestSecretsNeverStoredInPlaintext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("签发配对码失败: %v", err)
 	}
-	_, _, token, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS")
+	_, _, token, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS", "")
 	if err != nil {
 		t.Fatalf("核销失败: %v", err)
 	}
@@ -386,13 +386,13 @@ func TestVerifyPairingRejectsMissingDeviceInfo(t *testing.T) {
 		{"iPad Air 2", ""},
 		{"   ", "iOS"},
 	} {
-		if _, _, _, err := svc.VerifyPairing(ctx, code, c.name, c.platform); !errors.Is(err, auth.ErrDeviceInfoMissing) {
+		if _, _, _, err := svc.VerifyPairing(ctx, code, c.name, c.platform, ""); !errors.Is(err, auth.ErrDeviceInfoMissing) {
 			t.Errorf("设备名 %q / 平台 %q 期望 ErrDeviceInfoMissing，实际 %v", c.name, c.platform, err)
 		}
 	}
 
 	// 失败的尝试不能把配对码消耗掉——否则用户少填一个字段就要重新生成码。
-	if _, _, token, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS"); err != nil {
+	if _, _, token, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS", ""); err != nil {
 		t.Fatalf("补齐设备信息后应当核销成功，却失败: %v", err)
 	} else if token == "" {
 		t.Fatal("核销成功但令牌为空")
@@ -410,7 +410,7 @@ func TestRevokeIsIdempotentAndScoped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("签发配对码失败: %v", err)
 	}
-	_, dev, _, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS")
+	_, dev, _, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS", "")
 	if err != nil {
 		t.Fatalf("核销失败: %v", err)
 	}
@@ -440,7 +440,7 @@ func TestListRevokedDeviceVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("签发配对码失败: %v", err)
 	}
-	_, dev, _, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS")
+	_, dev, _, err := svc.VerifyPairing(ctx, code, "iPad Air 2", "iOS", "")
 	if err != nil {
 		t.Fatalf("核销失败: %v", err)
 	}
@@ -465,5 +465,132 @@ func TestListRevokedDeviceVisibility(t *testing.T) {
 	}
 	if !all[0].Revoked() {
 		t.Error("列表里的设备没标记为已撤销")
+	}
+}
+
+// pairCode 辅助：签发一个配对码明文。
+func pairCode(t *testing.T, svc *auth.Service, ctx context.Context) string {
+	t.Helper()
+	_, code, err := svc.RequestPairing(ctx)
+	if err != nil {
+		t.Fatalf("签发配对码失败: %v", err)
+	}
+	return code
+}
+
+// TestFingerprintReusesActiveDevice 同指纹重新配对复用同一设备行：
+// 设备 ID 不变、旧令牌被吊销、新令牌可用、库里只有一条活跃设备。
+func TestFingerprintReusesActiveDevice(t *testing.T) {
+	svc, db, _ := newTestService(t, time.Hour)
+	ctx := context.Background()
+	devSvc := device.NewService(db)
+
+	const fp = "fp-reuse-001"
+	code1 := pairCode(t, svc, ctx)
+	_, dev1, tok1, err := svc.VerifyPairing(ctx, code1, "iPhone 14", "iOS", fp)
+	if err != nil {
+		t.Fatalf("第一次核销失败: %v", err)
+	}
+
+	code2 := pairCode(t, svc, ctx)
+	_, dev2, tok2, err := svc.VerifyPairing(ctx, code2, "iPhone 14", "iOS", fp)
+	if err != nil {
+		t.Fatalf("第二次核销失败: %v", err)
+	}
+
+	if dev1.ID != dev2.ID {
+		t.Errorf("同指纹复用设备 ID = %q / %q，期望相同", dev1.ID, dev2.ID)
+	}
+	// 复用身份等于轮换凭据：旧令牌必须立即失效。
+	if _, _, err := svc.Authenticate(ctx, tok1); !errors.Is(err, auth.ErrTokenRevoked) {
+		t.Errorf("复用后旧令牌期望 ErrTokenRevoked，实际 %v", err)
+	}
+	if _, _, err := svc.Authenticate(ctx, tok2); err != nil {
+		t.Errorf("复用后新令牌校验失败: %v", err)
+	}
+	active, err := devSvc.List(ctx, metadata.DefaultUserID, false)
+	if err != nil {
+		t.Fatalf("列设备失败: %v", err)
+	}
+	if len(active) != 1 {
+		t.Errorf("复用后活跃设备数 = %d，期望 1", len(active))
+	}
+}
+
+// TestDifferentFingerprintsCreateSeparateDevices 不同指纹各自新建设备行。
+func TestDifferentFingerprintsCreateSeparateDevices(t *testing.T) {
+	svc, db, _ := newTestService(t, time.Hour)
+	ctx := context.Background()
+	devSvc := device.NewService(db)
+
+	c1 := pairCode(t, svc, ctx)
+	_, d1, _, err := svc.VerifyPairing(ctx, c1, "iPad", "iOS", "fp-a")
+	if err != nil {
+		t.Fatalf("第一次核销失败: %v", err)
+	}
+	c2 := pairCode(t, svc, ctx)
+	_, d2, _, err := svc.VerifyPairing(ctx, c2, "iPad", "iOS", "fp-b")
+	if err != nil {
+		t.Fatalf("第二次核销失败: %v", err)
+	}
+	if d1.ID == d2.ID {
+		t.Error("不同指纹不应复用同一设备行")
+	}
+	active, err := devSvc.List(ctx, metadata.DefaultUserID, false)
+	if err != nil {
+		t.Fatalf("列设备失败: %v", err)
+	}
+	if len(active) != 2 {
+		t.Errorf("活跃设备数 = %d，期望 2", len(active))
+	}
+}
+
+// TestFingerprintDoesNotReviveRevokedDevice 指纹命中已撤销身份时不复用，新建一行；
+// 被撤销的设备不能凭旧指纹复活。
+func TestFingerprintDoesNotReviveRevokedDevice(t *testing.T) {
+	svc, db, _ := newTestService(t, time.Hour)
+	ctx := context.Background()
+	devSvc := device.NewService(db)
+
+	const fp = "fp-revived"
+	c1 := pairCode(t, svc, ctx)
+	_, d1, _, err := svc.VerifyPairing(ctx, c1, "旧手机", "iOS", fp)
+	if err != nil {
+		t.Fatalf("第一次核销失败: %v", err)
+	}
+	if err := devSvc.Revoke(ctx, metadata.DefaultUserID, d1.ID, time.Now()); err != nil {
+		t.Fatalf("撤销设备失败: %v", err)
+	}
+
+	c2 := pairCode(t, svc, ctx)
+	_, d2, _, err := svc.VerifyPairing(ctx, c2, "旧手机", "iOS", fp)
+	if err != nil {
+		t.Fatalf("第二次核销失败: %v", err)
+	}
+	if d1.ID == d2.ID {
+		t.Error("已撤销身份不能凭指纹复活")
+	}
+	all, err := devSvc.List(ctx, metadata.DefaultUserID, true)
+	if err != nil {
+		t.Fatalf("列设备失败: %v", err)
+	}
+	if len(all) != 2 {
+		t.Errorf("归档设备数 = %d，期望 2（原撤销行 + 新行）", len(all))
+	}
+}
+
+// TestFingerprintTooLongRejected 超长指纹被 400 拒绝，且不消耗配对码。
+func TestFingerprintTooLongRejected(t *testing.T) {
+	svc, _, _ := newTestService(t, time.Hour)
+	ctx := context.Background()
+	c := pairCode(t, svc, ctx)
+
+	long := strings.Repeat("x", 129)
+	if _, _, _, err := svc.VerifyPairing(ctx, c, "iPad", "iOS", long); !errors.Is(err, auth.ErrFingerprintInvalid) {
+		t.Errorf("超长指纹期望 ErrFingerprintInvalid，实际 %v", err)
+	}
+	// 失败的校验不能把配对码消耗掉：补齐后仍可正常核销。
+	if _, _, tok, err := svc.VerifyPairing(ctx, c, "iPad", "iOS", ""); err != nil || tok == "" {
+		t.Errorf("未消耗的配对码应仍可核销，err=%v tok=%q", err, tok)
 	}
 }

@@ -53,21 +53,25 @@ func (d *DB) CreatePairingCode(ctx context.Context, c auth.PairingCode) error {
 	return nil
 }
 
-// RedeemPairingCode 原子核销配对码并登记设备、写入会话令牌哈希。
+// RedeemPairingCode 原子核销配对码并登记/复用设备、写入会话令牌哈希。
 //
 // 整个过程放在一个事务里：并发提交同一个配对码时，只有第一个 UPDATE 能命中
 // revoked_at IS NULL 那一行，第二个的 RowsAffected 会是 0，直接被拒。
 // 如果拆成「先查后改」的两次独立语句，两台设备会同时拿到有效凭据。
+//
+// 指纹复用（B3）：dev.Fingerprint 非空且命中同用户未撤销的同指纹设备行时，
+// 沿用该行身份，刷新显示名/平台/活动时间，吊销该名下旧会话令牌，新令牌挂到
+// 同一设备行；未命中才插入新设备行。被撤销的身份不参与复用。
 func (d *DB) RedeemPairingCode(
 	ctx context.Context,
 	codeHash string,
 	now time.Time,
 	dev device.Device,
 	tok auth.SessionToken,
-) error {
+) (device.Device, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("metadata: 开启核销事务失败: %w", err)
+		return device.Device{}, fmt.Errorf("metadata: 开启核销事务失败: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -83,18 +87,18 @@ func (d *DB) RedeemPairingCode(
 	).Scan(&credID, &expiresAt, &revokedAt)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return auth.ErrInvalidPairingCode
+		return device.Device{}, auth.ErrInvalidPairingCode
 	case err != nil:
-		return fmt.Errorf("metadata: 查询配对码失败: %w", err)
+		return device.Device{}, fmt.Errorf("metadata: 查询配对码失败: %w", err)
 	}
 
 	// 已被核销过的码：一次性，二次使用一律无效。
 	// 这里不区分「已用过」和「不存在」，避免把码的存在性泄漏给爆破方。
 	if revokedAt.Valid {
-		return auth.ErrInvalidPairingCode
+		return device.Device{}, auth.ErrInvalidPairingCode
 	}
 	if !expiresAt.Valid || expiresAt.Int64 <= now.UnixMilli() {
-		return auth.ErrPairingCodeExpired
+		return device.Device{}, auth.ErrPairingCodeExpired
 	}
 
 	res, err := tx.ExecContext(ctx,
@@ -102,39 +106,86 @@ func (d *DB) RedeemPairingCode(
 		now.UnixMilli(), credID,
 	)
 	if err != nil {
-		return fmt.Errorf("metadata: 核销配对码失败: %w", err)
+		return device.Device{}, fmt.Errorf("metadata: 核销配对码失败: %w", err)
 	}
 	if n, err := res.RowsAffected(); err != nil {
-		return fmt.Errorf("metadata: 读取核销结果失败: %w", err)
+		return device.Device{}, fmt.Errorf("metadata: 读取核销结果失败: %w", err)
 	} else if n != 1 {
 		// 另一个请求抢先核销了同一个码。
-		return auth.ErrInvalidPairingCode
+		return device.Device{}, auth.ErrInvalidPairingCode
 	}
 
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO devices
-		   (id, user_id, display_name, platform, revoked_at, last_seen_at, created_at)
-		 VALUES (?, ?, ?, ?, NULL, ?, ?)`,
-		dev.ID, dev.UserID, dev.DisplayName, dev.Platform,
-		now.UnixMilli(), dev.CreatedAt.UnixMilli(),
-	); err != nil {
-		return fmt.Errorf("metadata: 登记设备失败: %w", err)
+	deviceID := dev.ID
+
+	// 指纹复用：命中未撤销的同指纹身份行则沿用该行，不新建设备条目。
+	if dev.Fingerprint != "" {
+		var existingID string
+		err = tx.QueryRowContext(ctx,
+			`SELECT id FROM devices
+			 WHERE user_id = ? AND fingerprint = ? AND revoked_at IS NULL`,
+			dev.UserID, dev.Fingerprint,
+		).Scan(&existingID)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// 未命中：走下面的新建设备行。
+		case err != nil:
+			return device.Device{}, fmt.Errorf("metadata: 查询指纹设备失败: %w", err)
+		default:
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE devices SET display_name = ?, platform = ?, fingerprint = ?, last_seen_at = ?
+				 WHERE id = ?`,
+				dev.DisplayName, dev.Platform, dev.Fingerprint, now.UnixMilli(), existingID,
+			); err != nil {
+				return device.Device{}, fmt.Errorf("metadata: 复用设备行失败: %w", err)
+			}
+			// 复用身份等于重新签发凭据：旧会话令牌一并吊销，不能让两份令牌同时有效。
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE credentials SET revoked_at = ?
+				 WHERE device_id = ? AND kind = 'session_token' AND revoked_at IS NULL`,
+				now.UnixMilli(), existingID,
+			); err != nil {
+				return device.Device{}, fmt.Errorf("metadata: 吊销复用设备旧令牌失败: %w", err)
+			}
+			deviceID = existingID
+		}
+	}
+
+	if deviceID == dev.ID {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO devices
+			   (id, user_id, display_name, platform, fingerprint, revoked_at, last_seen_at, created_at)
+			 VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
+			dev.ID, dev.UserID, dev.DisplayName, dev.Platform, dev.Fingerprint,
+			now.UnixMilli(), dev.CreatedAt.UnixMilli(),
+		); err != nil {
+			return device.Device{}, fmt.Errorf("metadata: 登记设备失败: %w", err)
+		}
 	}
 
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO credentials
 		   (id, user_id, device_id, kind, secret_hash, expires_at, revoked_at, created_at)
 		 VALUES (?, ?, ?, 'session_token', ?, ?, NULL, ?)`,
-		tok.ID, tok.UserID, tok.DeviceID, tok.Hash,
+		tok.ID, tok.UserID, deviceID, tok.Hash,
 		tok.ExpiresAt.UnixMilli(), tok.CreatedAt.UnixMilli(),
 	); err != nil {
-		return fmt.Errorf("metadata: 写入会话令牌失败: %w", err)
+		return device.Device{}, fmt.Errorf("metadata: 写入会话令牌失败: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("metadata: 提交核销事务失败: %w", err)
+		return device.Device{}, fmt.Errorf("metadata: 提交核销事务失败: %w", err)
 	}
-	return nil
+
+	saved := device.Device{
+		ID:          deviceID,
+		UserID:      dev.UserID,
+		DisplayName: dev.DisplayName,
+		Platform:    dev.Platform,
+		Fingerprint: dev.Fingerprint,
+		LastSeenAt:  now,
+		CreatedAt:   dev.CreatedAt,
+	}
+	return saved, nil
 }
 
 // LookupSessionToken 按令牌哈希取出令牌与所属设备，并判断是否仍然有效。
@@ -208,7 +259,7 @@ func (d *DB) LookupSessionToken(
 // List 列出某用户的设备。includeRevoked 为 false 时只返回未撤销设备；
 // 已撤销的凭据条目默认不在设备管理列表里占位。
 func (d *DB) List(ctx context.Context, userID string, includeRevoked bool) ([]device.Device, error) {
-	q := `SELECT id, user_id, display_name, platform, revoked_at, last_seen_at, created_at
+	q := `SELECT id, user_id, display_name, platform, fingerprint, revoked_at, last_seen_at, created_at
 	           FROM devices WHERE user_id = ?`
 	args := []any{userID}
 	if !includeRevoked {
@@ -229,7 +280,7 @@ func (d *DB) List(ctx context.Context, userID string, includeRevoked bool) ([]de
 			lastSeenAt sql.NullInt64
 			createdAt  int64
 		)
-		if err := rows.Scan(&dev.ID, &dev.UserID, &dev.DisplayName, &dev.Platform,
+		if err := rows.Scan(&dev.ID, &dev.UserID, &dev.DisplayName, &dev.Platform, &dev.Fingerprint,
 			&revokedAt, &lastSeenAt, &createdAt); err != nil {
 			return nil, fmt.Errorf("metadata: 扫描设备失败: %w", err)
 		}
@@ -247,7 +298,7 @@ func (d *DB) List(ctx context.Context, userID string, includeRevoked bool) ([]de
 
 // Get 按 ID 取设备，不存在返回 device.ErrNotFound。
 func (d *DB) Get(ctx context.Context, id string) (device.Device, error) {
-	const q = `SELECT id, user_id, display_name, platform, revoked_at, last_seen_at, created_at
+	const q = `SELECT id, user_id, display_name, platform, fingerprint, revoked_at, last_seen_at, created_at
 	           FROM devices WHERE id = ?`
 	var (
 		dev        device.Device
@@ -255,7 +306,7 @@ func (d *DB) Get(ctx context.Context, id string) (device.Device, error) {
 		lastSeenAt sql.NullInt64
 		createdAt  int64
 	)
-	err := d.QueryRowContext(ctx, q, id).Scan(&dev.ID, &dev.UserID, &dev.DisplayName, &dev.Platform,
+	err := d.QueryRowContext(ctx, q, id).Scan(&dev.ID, &dev.UserID, &dev.DisplayName, &dev.Platform, &dev.Fingerprint,
 		&revokedAt, &lastSeenAt, &createdAt)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

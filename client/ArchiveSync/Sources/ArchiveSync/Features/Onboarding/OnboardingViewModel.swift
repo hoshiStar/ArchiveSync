@@ -158,7 +158,8 @@ final class OnboardingViewModel: ObservableObject {
         let deviceName = UIDevice.current.name
         let body = PairingVerifyRequest(code: code,
                                         deviceName: deviceName,
-                                        platform: "iOS")
+                                        platform: "iOS",
+                                        deviceFingerprint: KeychainStore.deviceFingerprint())
         do {
             let resp = try await api.requestJSON(body,
                                                  expect: PairingVerifyResponse.self,

@@ -12,6 +12,10 @@ $Saves     = Join-Path $Work "saves"
 $Exe       = Join-Path $Work "archivesync-agent.exe"
 $Cfg       = Join-Path $Work "config.json"
 $TokenFile = Join-Path $Work "token"
+# 设备指纹放在 APPDATA 持久目录（$Work 每次跑完会清空），保证重复跑脚本时
+# 服务端复用同一台设备身份，不再堆出一串同名 windows-verify 条目（B3）。
+$FpDir     = Join-Path $env:APPDATA "ArchiveSync"
+$FpFile    = Join-Path $FpDir "device-fingerprint"
 
 $script:Pass = 0
 $script:Fail = 0
@@ -29,6 +33,17 @@ function ReadToken() {
     $t = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
     if ($t.Length -lt 20) { throw "token file too short ($($t.Length)): $TokenFile" }
     return $t
+}
+
+function Get-Fingerprint() {
+    if (Test-Path -LiteralPath $FpFile) {
+        $saved = (Get-Content -LiteralPath $FpFile -Raw).Trim()
+        if ($saved.Length -ge 16) { return $saved }
+    }
+    $fp = [guid]::NewGuid().ToString("N")
+    New-Item -ItemType Directory -Path $FpDir -Force | Out-Null
+    [IO.File]::WriteAllText($FpFile, $fp, (New-Object System.Text.UTF8Encoding($false)))
+    return $fp
 }
 
 function Api($method, $path, $bodyObj, $rawBytes) {
@@ -60,7 +75,12 @@ function Api($method, $path, $bodyObj, $rawBytes) {
 function PairDevice() {
     if (Test-Path -LiteralPath $TokenFile) { Remove-Item -LiteralPath $TokenFile -Force }
     $req = Invoke-RestMethod -Method Post -Uri ($BaseUrl + "/api/v1/pairing/request") -TimeoutSec 30
-    $body = @{ code = $req.code; device_name = "windows-verify"; platform = "windows" } | ConvertTo-Json -Compress
+    $body = @{
+        code             = $req.code
+        device_name      = "windows-verify"
+        platform         = "windows"
+        device_fingerprint = (Get-Fingerprint)
+    } | ConvertTo-Json -Compress
     $ver = Invoke-RestMethod -Method Post -Uri ($BaseUrl + "/api/v1/pairing/verify") -Body $body -ContentType "application/json" -TimeoutSec 30
     if ($null -eq $ver.token -or $ver.token.Length -lt 20) { throw "pairing returned no token" }
     [IO.File]::WriteAllText($TokenFile, $ver.token, (New-Object System.Text.UTF8Encoding($false)))

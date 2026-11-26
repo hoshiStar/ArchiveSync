@@ -23,6 +23,9 @@ type Device struct {
 	UserID      string
 	DisplayName string
 	Platform    string
+	// Fingerprint 是客户端本地持久化的匿名稳定标识（B3）；空表示该客户端
+	// 不上报指纹（旧版本 / 手工配对），配对时每次新建身份行。
+	Fingerprint string
 	// RevokedAt 非零即表示该设备的凭据已撤销，不再能换取会话令牌。
 	RevokedAt  time.Time
 	LastSeenAt time.Time
