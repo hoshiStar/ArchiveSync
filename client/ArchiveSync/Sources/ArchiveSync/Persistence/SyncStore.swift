@@ -668,6 +668,34 @@ enum SyncStore {
         try ctx.save()
     }
 
+    /// 回滚成功：云端指针指回历史版本，本地已下载旧版覆盖落定。
+    /// 与上传/下载基线一致：currentVersionID、lastSyncedHash、size 全部对齐回滚后的对象，
+    /// 避免下一轮同步把本地旧内容当成新更新重传、把刚回滚掉的版本顶回去。
+    static func commitRollbackSuccess(fileID: UUID,
+                                      objectID: String,
+                                      currentVersionId: String?,
+                                      contentHash: String,
+                                      size: Int64,
+                                      in ctx: NSManagedObjectContext) throws {
+        let s = try ensureSyncState(forFileID: fileID, in: ctx)
+        s.remoteObjectID = objectID
+        if let v = currentVersionId { s.currentVersionID = v }
+        s.lastSyncedHash = ContentHasher.normalized(contentHash)
+        s.syncStatus = SyncStatus.inSync.rawValue
+        s.lastSyncedAt = Date()
+        s.lastError = nil
+        if let f = try fileItem(id: s.fileID, in: ctx) {
+            f.isPresentLocally = true
+            f.deletedAt = nil
+            f.size = size // 落盘内容已换成旧版，大小以服务端实际为准
+        }
+        if let t = try activeTask(forFileID: fileID, in: ctx) {
+            t.status = SyncTaskStatus.done.rawValue
+            t.updatedAt = Date()
+        }
+        try ctx.save()
+    }
+
     static func markDownloadFailed(fileID: UUID, message: String, in ctx: NSManagedObjectContext) throws {
         try markTaskFailed(fileID: fileID, message: message, in: ctx)
     }

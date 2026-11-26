@@ -176,7 +176,7 @@ final class ConflictDetailViewModel: ObservableObject {
         self.copy = copy ?? SyncEngine.ItemSnapshot(
             localID: UUID(), name: "", folderLocalID: UUID(), size: 0,
             modifiedAt: nil, relativePath: "", isPresentLocally: false,
-            remoteObjectID: nil, status: SyncStatus.conflict.rawValue,
+            remoteObjectID: nil, currentVersionID: nil, status: SyncStatus.conflict.rawValue,
             deletedAt: nil, lastError: nil, byteOffset: 0)
     }
 

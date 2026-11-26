@@ -144,6 +144,63 @@ struct RestoreResponse: Codable {
     let object: ObjectView
 }
 
+/// GET /api/v1/objects/{id}/versions 单条历史版本（versions.go versionListView）。
+/// 不返回 storage_key（服务端磁盘布局细节，客户端不依赖）；is_current 由服务端标出当前版。
+struct VersionListItem: Codable, Identifiable {
+    let id: String
+    let size: Int64
+    let contentHash: String
+    let deviceId: String?
+    let createdAt: String
+    let isCurrent: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case size
+        case contentHash = "content_hash"
+        case deviceId = "device_id"
+        case createdAt = "created_at"
+        case isCurrent = "is_current"
+    }
+}
+
+/// GET /api/v1/objects/{id}/versions 响应（versions.go versionsResponse）。
+/// retainedLimit = 当前生效保留数：客户端据此提示更早版本已取不回。
+struct VersionsResponse: Codable {
+    let objectID: String
+    let currentVersionID: String?
+    let retainedLimit: Int
+    let versions: [VersionListItem]
+
+    enum CodingKeys: String, CodingKey {
+        case objectID = "object_id"
+        case currentVersionID = "current_version_id"
+        case retainedLimit = "retained_limit"
+        case versions
+    }
+}
+
+/// POST /api/v1/objects/{id}/rollback 请求体（versions.go rollbackRequest）。
+struct RollbackRequest: Codable {
+    let versionID: String
+
+    enum CodingKeys: String, CodingKey {
+        case versionID = "version_id"
+    }
+}
+
+/// POST /api/v1/objects/{id}/rollback 响应（versions.go rollbackResponse）。
+/// restoredFrom 回显实际生效版本 ID，幂等场景下便于确认结论一致。
+struct RollbackResponse: Codable {
+    let object: ObjectView
+    let restoredFrom: String
+
+    enum CodingKeys: String, CodingKey {
+        case object
+        case restoredFrom = "restored_from"
+    }
+}
+
 /// 版本视图（metadata.go:124-132）。
 struct VersionView: Codable {
     let id: String

@@ -617,6 +617,8 @@ final class SyncEngine {
         let isPresentLocally: Bool
         /// 远端对象 id（nil = 纯本地文件，未上传过）。
         let remoteObjectID: String?
+        /// 当前服务端版本 id（nil = 未持有远端基线；版本历史里标「当前」用）。
+        let currentVersionID: String?
         /// 九态（SyncStatus.rawValue；无 state 行时按本地存在性给 localOnly）。
         let status: String
         let deletedAt: Date?
@@ -756,12 +758,14 @@ final class SyncEngine {
         // 状态读取与状态写入分离：这里只读 ManagedSyncState（引擎写），UI 不落库。
         var status = SyncStatus.localOnly.rawValue
         var remote: String?
+        var currentVersion: String?
         var lastError: String?
         var offset: Int64 = 0
         if let ctx = f.managedObjectContext,
            let s = try? SyncStore.syncState(forFileID: f.id, in: ctx) {
             status = s.syncStatus ?? SyncStatus.localOnly.rawValue
             remote = s.remoteObjectID
+            currentVersion = s.currentVersionID
             lastError = s.lastError
         }
         if let ctx = f.managedObjectContext,
@@ -776,6 +780,7 @@ final class SyncEngine {
                             relativePath: f.relativePath ?? "",
                             isPresentLocally: f.isPresentLocally,
                             remoteObjectID: remote,
+                            currentVersionID: currentVersion,
                             status: status,
                             deletedAt: f.deletedAt,
                             lastError: lastError,
@@ -900,7 +905,123 @@ final class SyncEngine {
         }
     }
 
-    // MARK: - 重命名 / 移动（B1 行操作；本地优先，服务器对齐尽力而为）
+    // MARK: - 版本历史与回滚
+
+    /// 版本历史一行（UI 只读快照；字段对齐服务端 VersionListItem）。
+    struct VersionRow: Identifiable {
+        let id: String
+        let size: Int64
+        let contentHash: String
+        let deviceID: String?
+        let createdAt: String
+        let isCurrent: Bool
+    }
+
+    /// 一次版本列表查询结果。
+    struct VersionHistory: Identifiable {
+        let objectID: String
+        let currentVersionID: String?
+        let retainedLimit: Int
+        let versions: [VersionRow]
+        var id: String { objectID }
+    }
+
+    /// 版本列表查询结果（Result 的 Failure 被约束为 Error，这里直接用枚举带中文文案）。
+    enum VersionsOutcome {
+        case loaded(VersionHistory)
+        case failed(String)
+    }
+
+    /// 拉取远端版本列表。失败以中文文案摘要返回，供详情页展示与重试。
+    func fetchVersions(fileID: UUID) async -> VersionsOutcome {
+        guard api.config != nil, api.tokenProvider?() != nil else {
+            return .failed("未登录或同步未开启")
+        }
+        let ctx = store.newBackgroundContext()
+        let objectID: String? = (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.syncState(forFileID: fileID, in: ctx)?.remoteObjectID
+        }) ?? nil
+        guard let objectID else {
+            return .failed("文件尚未上传到服务器，没有版本历史")
+        }
+        do {
+            let resp = try await api.requestJSON(expect: VersionsResponse.self,
+                                                 path: APIEndpoints.objectVersions(objectID),
+                                                 method: "GET",
+                                                 token: true)
+            let rows = resp.versions.map { v in
+                VersionRow(id: v.id,
+                           size: v.size,
+                           contentHash: v.contentHash,
+                           deviceID: v.deviceId,
+                           createdAt: v.createdAt,
+                           isCurrent: v.isCurrent)
+            }
+            return .loaded(VersionHistory(objectID: resp.objectID,
+                                           currentVersionID: resp.currentVersionID,
+                                           retainedLimit: resp.retainedLimit,
+                                           versions: rows))
+        } catch {
+            return .failed(describe(error: error, statusCode: nil))
+        }
+    }
+
+    /// 回滚结果：ok / 目标版本已被裁剪找不到（404）/ 其他失败。
+    enum RollbackOutcome {
+        case ok
+        case versionMissing(String)
+        case failed(String)
+    }
+
+    /// 回滚到指定历史版本。
+    /// 顺序对齐 agent CLI：先改云端指针 → 立刻下载该版本覆盖本地 → 哈希/大小校验 → 回填基线；
+    /// 否则下一轮同步会把本地旧内容当成新更新重传，把刚回滚掉的版本顶回去。
+    func rollbackVersion(fileID: UUID, versionID: String) async -> RollbackOutcome {
+        guard api.config != nil, api.tokenProvider?() != nil else {
+            return .failed("未登录或同步未开启")
+        }
+        let ctx = store.newBackgroundContext()
+        let location = (try? await SyncStore.perform(ctx) { ctx in
+            (try SyncStore.fileLocation(fileID: fileID, in: ctx),
+             try SyncStore.syncState(forFileID: fileID, in: ctx)?.remoteObjectID)
+        }) ?? (nil, nil)
+        guard let info = location.0, let objectID = location.1 else {
+            return .failed("找不到本地文件记录")
+        }
+        do {
+            let resp = try await api.requestJSON(RollbackRequest(versionID: versionID),
+                                                 expect: RollbackResponse.self,
+                                                 path: APIEndpoints.objectRollback(objectID),
+                                                 method: "POST",
+                                                 token: true)
+            let destination = SyncStore.resolveLocalURL(info.relativePath)
+            let result = try await TransferCoordinator.download(objectID: resp.object.id,
+                                                                to: destination,
+                                                                api: api,
+                                                                onProgress: { _ in })
+            let wantHash = ContentHasher.normalized(resp.object.contentHash)
+            guard ContentHasher.normalized(result.hash) == wantHash else {
+                return .failed("回滚后下载内容校验不一致，本地未换成旧版本")
+            }
+            guard result.size == resp.object.size else {
+                return .failed("回滚后下载大小与服务端不一致，本地未换成旧版本")
+            }
+            try await SyncStore.perform(ctx) { ctx in
+                try SyncStore.commitRollbackSuccess(fileID: fileID,
+                                                    objectID: resp.object.id,
+                                                    currentVersionId: resp.object.currentVersionId,
+                                                    contentHash: resp.object.contentHash,
+                                                    size: resp.object.size,
+                                                    in: ctx)
+            }
+            await syncIfNeeded()
+            return .ok
+        } catch APIClientError.http(let err, 404) {
+            return .versionMissing(err.message)
+        } catch {
+            return .failed(describe(error: error, statusCode: nil))
+        }
+    }
 
     /// 重命名/移动的结果：本地一定已生效；warning 只描述服务器侧尚未对齐的情况。
     struct MutationOutcome {

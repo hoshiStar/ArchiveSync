@@ -25,6 +25,13 @@ struct FileDetailView: View {
     @State private var showPreview = false
     @State private var previewURL: URL?
 
+    // 版本历史 + 回滚（GET /objects/{id}/versions、POST /objects/{id}/rollback）。
+    @State private var versions: SyncEngine.VersionHistory?
+    @State private var versionsLoading = false
+    @State private var versionsError: String?
+    @State private var rollingBackVersionID: String?
+    @State private var confirmRollback: SyncEngine.VersionRow?
+
     var body: some View {
         Group {
             if let item = item {
@@ -45,6 +52,27 @@ struct FileDetailView: View {
         item = await engine.fetchItem(fileID: itemID)
         if let item = item {
             folderName = await engine.folderName(forItem: item)
+        }
+        if item?.remoteObjectID != nil {
+            await loadVersions()
+        } else {
+            versions = nil
+            versionsError = nil
+            versionsLoading = false
+        }
+    }
+
+    private func loadVersions() async {
+        versionsLoading = true
+        versionsError = nil
+        let result = await SyncEngine.shared.fetchVersions(fileID: itemID)
+        versionsLoading = false
+        switch result {
+        case .loaded(let history):
+            versions = history
+        case .failed(let message):
+            versions = nil
+            versionsError = message
         }
     }
 
@@ -115,11 +143,45 @@ struct FileDetailView: View {
                 }
             }
 
-            // 版本历史：G-1 占位（§5.5/§13：不显示虚假数据）。
-            Section("版本历史") {
-                Text("版本列表需要服务器提供版本查询能力，当前服务器版本尚未提供。")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
+            // 版本历史（仅已上传到服务器的对象有远端基线；未上传文件不发版本请求）。
+            if item.remoteObjectID != nil {
+                Section {
+                    if versionsLoading {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("加载版本历史…")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
+                    } else if let versionsError {
+                        Text(versionsError)
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                        Button("重试") {
+                            Task { await loadVersions() }
+                        }
+                    } else if let history = versions {
+                        if history.versions.isEmpty {
+                            Text("暂无历史版本")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        } else {
+                            ForEach(history.versions) { row in
+                                versionRow(row, history: history)
+                            }
+                        }
+                    } else {
+                        Text("暂无历史版本")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+                } header: {
+                    Text("版本历史")
+                } footer: {
+                    if let history = versions, history.versions.count >= history.retainedLimit {
+                        Text("服务端仅保留最近 \(history.retainedLimit) 个版本，更早的修改已取不回。")
+                    }
+                }
             }
 
             // 预览（本地存在才可用；QuickLook 流式——§12）。
@@ -140,6 +202,16 @@ struct FileDetailView: View {
         .sheet(isPresented: $showPreview) {
             QuickLookSheet(url: previewURL)
         }
+        .alert(item: $confirmRollback) { row in
+            Alert(
+                title: Text("回滚到此版本？"),
+                message: Text("云端存档与本地文件都会换成该版本内容；之后的修改将被覆盖，回滚不会新增版本记录。"),
+                primaryButton: .destructive(Text("回滚")) {
+                    Task { await rollback(row) }
+                },
+                secondaryButton: .cancel()
+            )
+        }
     }
 
     private func restore() async {
@@ -147,6 +219,73 @@ struct FileDetailView: View {
         let ok = await SyncEngine.shared.restoreObject(fileID: item.localID)
         restoreNotice = ok ? "已恢复。后续同步会自动处理。" : "该对象已不存在，列表已刷新。"
         await reload()
+    }
+
+    @ViewBuilder
+    private func versionRow(_ row: SyncEngine.VersionRow, history: SyncEngine.VersionHistory) -> some View {
+        let isCurrent = row.isCurrent || row.id == history.currentVersionID
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(shortID(row.id))
+                        .font(.system(.subheadline, design: .monospaced))
+                    if isCurrent {
+                        Text("当前")
+                            .font(.caption2.bold())
+                            .foregroundColor(.green)
+                    }
+                }
+                Text("\(ByteFormatter.fileSize(row.size)) · \(versionTime(row.createdAt))")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                if let device = row.deviceID, !device.isEmpty {
+                    Text("设备 \(shortID(device))")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+            Spacer()
+            if isCurrent {
+                Text("当前版本")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            } else {
+                Button {
+                    confirmRollback = row
+                } label: {
+                    if rollingBackVersionID == row.id {
+                        ProgressView()
+                    } else {
+                        Text("回滚")
+                    }
+                }
+                .disabled(rollingBackVersionID != nil)
+            }
+        }
+    }
+
+    private func rollback(_ row: SyncEngine.VersionRow) async {
+        guard let item = item else { return }
+        rollingBackVersionID = row.id
+        let outcome = await SyncEngine.shared.rollbackVersion(fileID: item.localID, versionID: row.id)
+        rollingBackVersionID = nil
+        switch outcome {
+        case .ok:
+            restoreNotice = "已回滚到该版本，本地与云端已对齐。"
+            await reload()
+        case .versionMissing(let message), .failed(let message):
+            restoreNotice = message
+        }
+    }
+
+    private func shortID(_ id: String) -> String {
+        String(id.prefix(12))
+    }
+
+    private func versionTime(_ raw: String) -> String {
+        let formatter = ISO8601DateFormatter()
+        guard let date = formatter.date(from: raw) else { return raw }
+        return DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
     }
 
     private func row(_ title: String, _ value: String) -> some View {

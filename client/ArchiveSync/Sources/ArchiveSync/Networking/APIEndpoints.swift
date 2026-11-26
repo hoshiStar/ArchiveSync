@@ -32,6 +32,12 @@ enum APIEndpoints {
     /// 清墓碑恢复（200 恢复后对象 / 404 / 409 already_active）。
     static func objectRestore(_ id: String) -> String { "/api/v1/objects/\(id)/restore" }
 
+    /// GET /api/v1/objects/{id}/versions — 历史版本列表。
+    static func objectVersions(_ id: String) -> String { "/api/v1/objects/\(id)/versions" }
+
+    /// POST /api/v1/objects/{id}/rollback — 把内容指回历史版本。
+    static func objectRollback(_ id: String) -> String { "/api/v1/objects/\(id)/rollback" }
+
     // MARK: 变更日志（契约 §4；since 游标增量；limit 默认 100、上限 500）
     static let changelog = "/api/v1/changelog"
 
