@@ -8,6 +8,10 @@
 # 服务端运行数据目录（SQLite 库文件与其 WAL/SHM 旁路文件都落在这里）
 server/data/
 
+# agent 运行状态（state.json 记录「哪个本地文件 = 哪个 object/version」，
+# 是本机专属映射，换机器就失效，不入版本库）
+.state/
+
 # 任何位置出现的 SQLite 数据库与旁路文件（含测试临时库、手工验证留下的库）
 *.db
 *.db-shm
