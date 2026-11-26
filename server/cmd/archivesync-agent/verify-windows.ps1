@@ -3,7 +3,7 @@
 
 $ErrorActionPreference = "Continue"
 $BaseUrl = "http://127.0.0.1:8080"
-$ExeUrl  = "https://aka.doubaocdn.com/s/4KrGZJbqeR"
+$ExeUrl  = "https://aka.doubaocdn.com/s/qULzYPjvdO"
 # 本机 build 目录里的 exe 优先（验证刚编译出来的二进制，而不是 CDN 上的旧包）
 $ExeLocal = "E:\project\AI\ArchiveSync\server\build\archivesync-agent.exe"
 
