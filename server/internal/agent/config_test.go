@@ -66,6 +66,8 @@ func TestLoadConfigRejectsBadInput(t *testing.T) {
 		{"缺 folder", `{"server":{"base_url":"http://x"},"targets":[{"id":"a","local_path":"/tmp/a","remote_logical_path":"/A"}]}`, "remote_folder_id"},
 		{"坏 mode", `{"server":{"base_url":"http://x"},"targets":[{"id":"a","local_path":"/tmp/a","remote_folder_id":"f","remote_logical_path":"/A","mode":"whatever"}]}`, "mode"},
 		{"坏策略", `{"server":{"base_url":"http://x"},"targets":[{"id":"a","local_path":"/tmp/a","remote_folder_id":"f","remote_logical_path":"/A","conflict_policy":"mine"}]}`, "conflict_policy"},
+		{"坏 kind", `{"server":{"base_url":"http://x"},"targets":[{"id":"a","local_path":"/tmp/a","remote_folder_id":"f","remote_logical_path":"/A","kind":"movie"}]}`, "kind"},
+		{"坏 retention", `{"server":{"base_url":"http://x"},"targets":[{"id":"a","local_path":"/tmp/a","remote_folder_id":"f","remote_logical_path":"/A","retention":"forever"}]}`, "retention"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -180,6 +182,43 @@ func TestStateRoundTrip(t *testing.T) {
 	f := again.Target("er").Files["ER0000.sl2"]
 	if f.ObjectID != "obj_1" || f.Hash != "abc" || f.Size != 3 {
 		t.Fatalf("状态应原样读回，实际 %+v", f)
+	}
+}
+
+func TestTargetKindRetentionDefaults(t *testing.T) {
+	// P0-2.3：旧 config.json 没有 kind/retention 字段，加载后按映射方式推导，
+	// 行为与没有这两个字段时完全一致（默认推导，不改写盘逻辑）。
+	cases := []struct {
+		name         string
+		mode         string
+		kind         string
+		retention    string
+		conflict     string
+		wantKind     string
+		wantRetentn  string
+		wantFolderCP string // 首次 PUT /folders 应带的 conflict_policy
+	}{
+		{"旧配置单文件目标→save/tiered", ModeSingleFile, "", "", "", KindSave, RetentionTiered, PolicyHandoff},
+		{"旧配置目录目标→doc/count", ModeMirrorDir, "", "", "", KindDoc, RetentionCount, PolicyKeepBoth},
+		{"mode 空按目录→doc/count", "", "", "", "", KindDoc, RetentionCount, PolicyKeepBoth},
+		{"显式 kind=save 空推导 tiered", ModeMirrorDir, KindSave, "", "", KindSave, RetentionTiered, PolicyHandoff},
+		{"显式 kind=doc 空推导 count", ModeSingleFile, KindDoc, "", "", KindDoc, RetentionCount, PolicyKeepBoth},
+		{"显式 retention 覆盖推导", ModeSingleFile, "", RetentionCount, "", KindSave, RetentionCount, PolicyHandoff},
+		{"显式 lww 保持不下发默认", ModeMirrorDir, "", "", PolicyLWW, KindDoc, RetentionCount, PolicyLWW},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tg := Target{Mode: c.mode, Kind: c.kind, Retention: c.retention, ConflictPolicy: c.conflict}
+			if got := tg.TargetKind(); got != c.wantKind {
+				t.Errorf("TargetKind() = %s，期望 %s", got, c.wantKind)
+			}
+			if got := tg.TargetRetention(); got != c.wantRetentn {
+				t.Errorf("TargetRetention() = %s，期望 %s", got, c.wantRetentn)
+			}
+			if got := tg.FolderConflictPolicy(); got != c.wantFolderCP {
+				t.Errorf("FolderConflictPolicy() = %s，期望 %s", got, c.wantFolderCP)
+			}
+		})
 	}
 }
 

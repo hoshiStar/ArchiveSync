@@ -38,6 +38,8 @@ Windows 交叉编译：`GOOS=windows GOARCH=amd64 go build -o archivesync-agent.
       "remote_folder_id": "31ef3d10-8c82-55bb-9e79-0a4726c265ac",
       "remote_logical_path": "/GameSaves/EldenRing/slot1",
       "mode": "mirror_dir",
+      "kind": "doc",
+      "retention": "count",
       "conflict_policy": "lww",
       "pause_when_running": ["eldenring.exe"],
       "ignore_globs": ["*.bak"]
@@ -47,7 +49,9 @@ Windows 交叉编译：`GOOS=windows GOARCH=amd64 go build -o archivesync-agent.
       "local_path": "~/.local/share/StardewValley/Saves/Planet/Planet_123",
       "remote_folder_id": "a2e5...",
       "remote_logical_path": "/GameSaves/Stardew/Planet_123",
-      "mode": "single_file"
+      "mode": "single_file",
+      "kind": "save",
+      "retention": "tiered"
     }
   ]
 }
@@ -59,8 +63,21 @@ Windows 交叉编译：`GOOS=windows GOARCH=amd64 go build -o archivesync-agent.
   `PUT /api/v1/folders/{id}` 把它登记到 `remote_logical_path`。父目录（如 `/GameSaves`）需已存在。
 - `mode`：`single_file`（一个固定存档文件 = 一个对象）或 `mirror_dir`（目录子树镜像，
   每个文件一个对象，logical_path 自动拼接相对路径）。
-- `conflict_policy`：`lww`（默认，冲突时取服务端最新版本作新基线重传一次，旧版本仍在历史里）
-  或 `keep_both`（冲突时不覆盖，本地记日志等人工处理）。
+- `kind`（P0-2.3）：目标类型，`save`（游戏存档）或 `doc`（普通文档）。可省略，
+  省略时按映射方式推导：`single_file`→`save`，`mirror_dir`→`doc`。向导对游戏模板
+  统一显式写 `save`。
+- `retention`（P0-2.3）：保留策略，`tiered`（分层保留：recent 环 + 10 分钟/小时/日
+  检查点 + 单对象 2 GiB 上限，存档默认）或 `count`（固定最近 5 版，文档默认）。可省略，
+  省略时按 `kind` 推导。首次运行 agent 会把推导值随 `PUT /api/v1/folders/{id}` 写到
+  服务端 folder 行的 `version_retention` 字段。
+- `conflict_policy`：`lww`（默认，冲突时取服务端最新版本作新基线重传一次，旧版本仍在历史里）、
+  `keep_both`（冲突时不覆盖，本地记日志等人工处理）或 `handoff`（跨设备接力，分支行为
+  在 P0-4.1 落地，此前按 lww 兑底）。首次运行 agent 也会把生效值下发到 folder 行的
+  `conflict_policy` 字段：显式配置优先；配置里省略时存档下发 `handoff`、文档下发
+  `keep_both`（与服务端契约默认一致；本地冲突行为仍按 lww 兑底，旧配置行为不变）。
+- 上传提交响应带 `retention_capped=true` 时（历史触达单对象 2 GiB 上限，契约见
+  `api-contract.md`）：agent 不重试、不报错，只记一条日志「历史已到 2 GB 上限，
+  已固定版本仍保留」，本轮照常结束。
 - `pause_when_running`：命中进程名时暂停该目标；用系统 `ps` / `tasklist` 判断，检测失败按「不暂停」处理。
 - 令牌优先级：`server.token` → `server.token_file`（相对配置文件目录）→ 环境变量 `ARCHIVESYNC_TOKEN`。
 - 路径解析：`state_dir` 与 `local_path` 的相对路径都按 **`config.json` 所在目录**解析，
@@ -110,6 +127,8 @@ Windows 上文件被游戏独占打开时，`openForRead` 会失败，这一轮�
   "targets": {
     "eldenring": {
       "folder_ready": true,
+      "applied_retention": "tiered",
+      "applied_conflict_policy": "handoff",
       "files": {
         "slot1.sav": {
           "object_id": "obj_...", "version_id": "ver_...",
@@ -123,7 +142,11 @@ Windows 上文件被游戏独占打开时，`openForRead` 会失败，这一轮�
 
 - `(hash, size, mtime)` 都一致 → 连文件都不读，直接跳过；
 - 内容哈希一致但 mtime 变了（被 touch）→ 只刷新 mtime，不产生新版本；
-- `version_id` 是下一次上传的 `base_version_id`，服务端用它做冲突检测。
+- `version_id` 是下一次上传的 `base_version_id`，服务端用它做冲突检测；
+- `applied_retention` / `applied_conflict_policy`（P0-2.3）记录上次下发给服务端
+  folder 行的策略：与当前配置的推导值一致就不打 PUT；不一致（改 `kind` 或改配置）
+  下一轮只更新 folder 行，不重传文件。旧 state.json 没有这两个字段视为未下发，
+  下一轮补一次 PUT。
 
 换机器时把 config.json 带过去、把 `state_dir` 置空即可：agent 会按 `logical_path`
 在服务端反查已有对象，第一次上传走「无 object_id」的新建路径，内容相同则由服务端秒传去重
@@ -183,5 +206,6 @@ ArchiveSync）跑通：健康检查、配对、首轮上传、第二版、`histo
 
 - 本地删除不同步（服务端版本保留，日志提示）；
 - 无秒传（`commit_content` 未实现），换机重跑会实际传一遍；
-- 无目录级冲突策略字段（`conflict_policy` / `version_retention` 仍由客户端配置决定）；
+- 保留/冲突策略已随首次 PUT /folders 下发（P0-2.3），但策略变化只更新 folder 行、
+  不重传文件；`handoff` 的停住等用户选择行为在 P0-4.1 落地；
 - 单文件上限 4 GiB、分块 8 MB，与服务端契约一致。

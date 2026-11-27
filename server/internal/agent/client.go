@@ -168,14 +168,31 @@ type Folder struct {
 	LogicalPath string `json:"logical_path"`
 	Name        string `json:"name"`
 	SyncMode    string `json:"sync_mode"`
+	// P0-2.2 起 folder 行带保留/冲突策略，PUT 响应回显；旧服务端为空。
+	VersionRetention string `json:"version_retention,omitempty"`
+	ConflictPolicy   string `json:"conflict_policy,omitempty"`
 }
 
-// PutFolder 建/更新服务端目录（幂等）。agent 首次运行用它把目标挂到服务端。
+// PutFolder 建/更新服务端目录（幂等）。保留旧签名给向导的 FolderCreator 接口用；
+// agent 同步循环走 PutFolderPolicy，把保留/冲突策略一起下发。
 func (c *Client) PutFolder(ctx context.Context, id, logicalPath, name, syncMode string) (Folder, error) {
+	return c.PutFolderPolicy(ctx, id, logicalPath, name, syncMode, "", "")
+}
+
+// PutFolderPolicy 建/更新服务端目录，并把 version_retention / conflict_policy
+// 写到 folder 行（P0-2.3）。服务端语义：省略的字段保持原值（新建取默认值），
+// 所以空字符串字段不下发。
+func (c *Client) PutFolderPolicy(ctx context.Context, id, logicalPath, name, syncMode, versionRetention, conflictPolicy string) (Folder, error) {
 	body := map[string]string{
 		"logical_path": logicalPath,
 		"name":         name,
 		"sync_mode":    syncMode,
+	}
+	if versionRetention != "" {
+		body["version_retention"] = versionRetention
+	}
+	if conflictPolicy != "" {
+		body["conflict_policy"] = conflictPolicy
 	}
 	var out struct {
 		Folder Folder `json:"folder"`
@@ -288,6 +305,9 @@ func (c *Client) CreateUpload(ctx context.Context, in UploadInput) (UploadCreate
 }
 
 // UploadFile 走完三步上传：开会话 → 逐块 PUT → complete，返回完成后的版本。
+// 第三个返回值 RetentionCapped 表示提交后的按目录策略裁剪触达单对象字节上限
+// （契约 retention_capped，P0-2.2）：此时版本已正常创建，调用方不重试、不报错，
+// 只提示「历史已到上限，已固定的版本仍保留」。
 //
 // 顺序不能省：分块 PUT 的 offset 必须显式给出（服务端拒绝隐式续传，见契约 2.2），
 // 所以这里按 byte_offset 自己算偏移，不做「猜测续传」。
@@ -296,19 +316,19 @@ func (c *Client) CreateUpload(ctx context.Context, in UploadInput) (UploadCreate
 // 重试之所以安全，是因为幂等键是确定性的（同一份内容 = 同一个会话）：
 // 第二次 CreateUpload 会拿回同一个会话和已经推进过的 byte_offset，
 // 不会重复传已完成的分块；complete 对已完成会话也是「原样返回当初的版本」。
-func (c *Client) UploadFile(ctx context.Context, file string, in UploadInput) (ObjectMeta, Version, error) {
+func (c *Client) UploadFile(ctx context.Context, file string, in UploadInput) (ObjectMeta, Version, bool, error) {
 	const attempts = 4
 	var lastErr error
 	for i := 0; i < attempts; i++ {
-		obj, ver, err := c.uploadOnce(ctx, file, in)
+		obj, ver, capped, err := c.uploadOnce(ctx, file, in)
 		if err == nil {
-			return obj, ver, nil
+			return obj, ver, capped, nil
 		}
 		lastErr = err
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
 			// 业务错误（冲突、校验失败、401）重试没有意义，直接交给上层。
-			return ObjectMeta{}, Version{}, err
+			return ObjectMeta{}, Version{}, false, err
 		}
 		if ctx.Err() != nil {
 			break
@@ -317,23 +337,23 @@ func (c *Client) UploadFile(ctx context.Context, file string, in UploadInput) (O
 		if i < attempts-1 {
 			select {
 			case <-ctx.Done():
-				return ObjectMeta{}, Version{}, ctx.Err()
+				return ObjectMeta{}, Version{}, false, ctx.Err()
 			case <-time.After(time.Duration(1+2*i) * time.Second):
 			}
 		}
 	}
-	return ObjectMeta{}, Version{}, fmt.Errorf("上传重试 %d 次仍失败: %w", attempts, lastErr)
+	return ObjectMeta{}, Version{}, false, fmt.Errorf("上传重试 %d 次仍失败: %w", attempts, lastErr)
 }
 
-func (c *Client) uploadOnce(ctx context.Context, file string, in UploadInput) (ObjectMeta, Version, error) {
+func (c *Client) uploadOnce(ctx context.Context, file string, in UploadInput) (ObjectMeta, Version, bool, error) {
 	session, err := c.CreateUpload(ctx, in)
 	if err != nil {
-		return ObjectMeta{}, Version{}, err
+		return ObjectMeta{}, Version{}, false, err
 	}
 
 	f, err := openForRead(file)
 	if err != nil {
-		return ObjectMeta{}, Version{}, err
+		return ObjectMeta{}, Version{}, false, err
 	}
 	defer f.Close()
 
@@ -346,11 +366,11 @@ func (c *Client) uploadOnce(ctx context.Context, file string, in UploadInput) (O
 		}
 		buf := make([]byte, chunk)
 		if _, err := f.ReadAt(buf, offset); err != nil && !errors.Is(err, io.EOF) {
-			return ObjectMeta{}, Version{}, fmt.Errorf("读本地文件失败: %w", err)
+			return ObjectMeta{}, Version{}, false, fmt.Errorf("读本地文件失败: %w", err)
 		}
 		path := fmt.Sprintf("/api/v1/uploads/%s?offset=%d", url.PathEscape(session.UploadID), offset)
 		if _, _, err := c.do(ctx, http.MethodPut, path, buf, nil); err != nil {
-			return ObjectMeta{}, Version{}, err
+			return ObjectMeta{}, Version{}, false, err
 		}
 		offset += int64(len(buf))
 	}
@@ -358,16 +378,18 @@ func (c *Client) uploadOnce(ctx context.Context, file string, in UploadInput) (O
 	var done struct {
 		Object  ObjectMeta `json:"object"`
 		Version Version    `json:"version"`
+		// retention_capped：提交后按目录策略裁剪触达单对象字节上限（P0-2.2）。
+		RetentionCapped bool `json:"retention_capped"`
 	}
 	_, raw, err := c.do(ctx, http.MethodPost,
 		"/api/v1/uploads/"+url.PathEscape(session.UploadID)+"/complete", map[string]any{}, nil)
 	if err != nil {
-		return ObjectMeta{}, Version{}, err
+		return ObjectMeta{}, Version{}, false, err
 	}
 	if err := json.Unmarshal(raw, &done); err != nil {
-		return ObjectMeta{}, Version{}, fmt.Errorf("解析提交响应失败: %w", err)
+		return ObjectMeta{}, Version{}, false, fmt.Errorf("解析提交响应失败: %w", err)
 	}
-	return done.Object, done.Version, nil
+	return done.Object, done.Version, done.RetentionCapped, nil
 }
 
 // Version 是历史版本的一条。
