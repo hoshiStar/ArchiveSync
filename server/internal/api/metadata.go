@@ -31,6 +31,8 @@ import (
 const (
 	errCodeConflict           = "conflict"
 	errCodeBadSyncMode        = "invalid_sync_mode"
+	errCodeInvalidRetention   = "invalid_version_retention"
+	errCodeInvalidConflict    = "invalid_conflict_policy"
 	errCodeVersionPruned      = "version_pruned"
 	errCodeObjectInRecycleBin = "object_in_recycle_bin"
 )
@@ -57,6 +59,11 @@ type MetadataService interface {
 	ListVersions(ctx context.Context, userID, objectID string, limit int) ([]metadata.ObjectVersion, error)
 	// RestoreVersion 把对象内容指回某个历史版本，并写一条 op=restore 变更。
 	RestoreVersion(ctx context.Context, userID, objectID, versionID, deviceID string, at time.Time) (metadata.Object, error)
+	// GetFolder 按 ID 读文件夹（版本列表的 retention 概要从对象反查目录策略）。
+	GetFolder(ctx context.Context, userID, id string) (metadata.Folder, error)
+	// PinVersion 手动固定 / 取消固定一个版本，并记录设备与时间。
+	PinVersion(ctx context.Context, userID, versionID string, pinned bool,
+		expiresAt *time.Time, deviceID string, at time.Time) (metadata.ObjectVersion, error)
 }
 
 // folderView 是对外的文件夹表示。
@@ -64,27 +71,31 @@ type MetadataService interface {
 // sync_mode 原样透出三态（inherit/sync/localOnly）；客户端自己按父链推导
 // 有效值，服务端不替它算——设计文档第 116/123 行把 syncEnabled 留在客户端。
 type folderView struct {
-	ID          string `json:"id"`
-	ParentID    string `json:"parent_id,omitempty"`
-	LogicalPath string `json:"logical_path"`
-	Name        string `json:"name"`
-	SyncMode    string `json:"sync_mode"`
-	Deleted     bool   `json:"deleted"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	ID               string `json:"id"`
+	ParentID         string `json:"parent_id,omitempty"`
+	LogicalPath      string `json:"logical_path"`
+	Name             string `json:"name"`
+	SyncMode         string `json:"sync_mode"`
+	VersionRetention string `json:"version_retention"`
+	ConflictPolicy   string `json:"conflict_policy"`
+	Deleted          bool   `json:"deleted"`
+	CreatedAt        string `json:"created_at"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 // newFolderView 把内部结构转成对外 JSON。
 func newFolderView(f metadata.Folder) folderView {
 	return folderView{
-		ID:          f.ID,
-		ParentID:    f.ParentID,
-		LogicalPath: f.LogicalPath,
-		Name:        f.Name,
-		SyncMode:    f.SyncMode,
-		Deleted:     f.Deleted(),
-		CreatedAt:   formatTime(f.CreatedAt),
-		UpdatedAt:   formatTime(f.UpdatedAt),
+		ID:               f.ID,
+		ParentID:         f.ParentID,
+		LogicalPath:      f.LogicalPath,
+		Name:             f.Name,
+		SyncMode:         f.SyncMode,
+		VersionRetention: f.VersionRetention,
+		ConflictPolicy:   f.ConflictPolicy,
+		Deleted:          f.Deleted(),
+		CreatedAt:        formatTime(f.CreatedAt),
+		UpdatedAt:        formatTime(f.UpdatedAt),
 	}
 }
 
@@ -186,6 +197,10 @@ type folderPutRequest struct {
 	Name        string `json:"name"`
 	ParentID    string `json:"parent_id"`
 	SyncMode    string `json:"sync_mode"`
+	// P0-2.2：保留/冲突策略，可省略。省略即保持原值（新建取默认值），
+	// 旧客户端不带这两个字段时行为与此前完全一致。
+	VersionRetention string `json:"version_retention"`
+	ConflictPolicy   string `json:"conflict_policy"`
 }
 
 // folderPutResponse 是 PUT /api/v1/folders/{id} 的响应体。
@@ -222,13 +237,27 @@ func (s *Server) handlePutFolder(w http.ResponseWriter, r *http.Request) {
 			"sync_mode 必须是 inherit、sync 或 localOnly 之一"))
 		return
 	}
+	// 白名单校验在 handler 层就拒掉：非法枚举 400 且不落库，与 sync_mode 同理——
+	// 静默回落会让用户以为自己设了分层保留，实际还在按 5 版裁剪。
+	if req.VersionRetention != "" && !metadata.ValidVersionRetention(req.VersionRetention) {
+		writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidRetention,
+			"version_retention 必须是 count 或 tiered 之一"))
+		return
+	}
+	if req.ConflictPolicy != "" && !metadata.ValidConflictPolicy(req.ConflictPolicy) {
+		writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidConflict,
+			"conflict_policy 必须是 keep_both、lww 或 handoff 之一"))
+		return
+	}
 
 	f, created, err := svc.UpsertFolder(r.Context(), id.Principal, metadata.FolderInput{
-		ID:          folderID,
-		LogicalPath: req.LogicalPath,
-		Name:        req.Name,
-		ParentID:    req.ParentID,
-		SyncMode:    req.SyncMode,
+		ID:               folderID,
+		LogicalPath:      req.LogicalPath,
+		Name:             req.Name,
+		ParentID:         req.ParentID,
+		SyncMode:         req.SyncMode,
+		VersionRetention: req.VersionRetention,
+		ConflictPolicy:   req.ConflictPolicy,
 	})
 	if err != nil {
 		s.writeMetadataError(w, err, "文件夹")
@@ -575,6 +604,12 @@ func (s *Server) writeMetadataError(w http.ResponseWriter, err error, subject st
 	case errors.Is(err, metadata.ErrInvalidSyncMode):
 		writeJSON(w, http.StatusBadRequest, errorBody(errCodeBadSyncMode,
 			"sync_mode 必须是 inherit、sync 或 localOnly 之一"))
+	case errors.Is(err, metadata.ErrInvalidVersionRetention):
+		writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidRetention,
+			"version_retention 必须是 count 或 tiered 之一"))
+	case errors.Is(err, metadata.ErrInvalidConflictPolicy):
+		writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidConflict,
+			"conflict_policy 必须是 keep_both、lww 或 handoff 之一"))
 	case errors.Is(err, metadata.ErrInvalidInput):
 		writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidRequest,
 			"请求字段不完整或取值越界"))

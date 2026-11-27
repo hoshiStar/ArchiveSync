@@ -17,10 +17,14 @@ import (
 	"time"
 
 	"archivesync/server/internal/metadata"
+	"archivesync/server/internal/versioning"
 )
 
 // errCodeInvalidVersionID 用于回滚请求里缺少或格式不合法的版本 ID。
 const errCodeInvalidVersionID = "invalid_version_id"
+
+// errCodeInvalidPinRequest 用于 pin 请求体缺 pinned 或 expires_at 非法。
+const errCodeInvalidPinRequest = "invalid_pin_request"
 
 // versionListView 是对外的单条历史版本。
 //
@@ -33,6 +37,52 @@ type versionListView struct {
 	DeviceID    string `json:"device_id,omitempty"`
 	CreatedAt   string `json:"created_at"`
 	IsCurrent   bool   `json:"is_current"`
+	// P0-2.2：固定标记与检查点类型。客户端按术语表映射成
+	// 「已固定 / 检查点」等中文，不把枚举字面量直接展示。
+	Pinned         bool   `json:"pinned"`
+	PinExpiresAt   string `json:"pin_expires_at,omitempty"`
+	CheckpointKind string `json:"checkpoint_kind"`
+}
+
+// retentionView 是对象所属目录的保留策略概要。
+//
+// 目录行只存模式，参数是 versioning.DefaultPolicy 的冻结默认值：
+// count 回 max_versions；tiered 回分层参数与单对象字节上限。omitempty
+// 让两种模式各自只出现属于自己的字段。
+type retentionView struct {
+	Mode           string `json:"mode"`
+	ConflictPolicy string `json:"conflict_policy"`
+	MaxVersions    int    `json:"max_versions,omitempty"`
+	Recent         int    `json:"recent,omitempty"`
+	TenMinute      int    `json:"ten_minute,omitempty"`
+	Hourly         int    `json:"hourly,omitempty"`
+	Daily          int    `json:"daily,omitempty"`
+	MaxBytes       int64  `json:"max_bytes,omitempty"`
+}
+
+// newRetentionView 从目录行构建策略概要；目录为空（对象不在任何目录下）
+// 按默认值 count / keep_both 回显。
+func newRetentionView(folder metadata.Folder) retentionView {
+	mode := folder.VersionRetention
+	if mode == "" {
+		mode = versioning.ModeCount
+	}
+	conflict := folder.ConflictPolicy
+	if conflict == "" {
+		conflict = metadata.ConflictPolicyKeepBoth
+	}
+	policy := versioning.DefaultPolicy(mode)
+	v := retentionView{Mode: mode, ConflictPolicy: conflict}
+	if mode == versioning.ModeCount {
+		v.MaxVersions = policy.MaxVersions
+		return v
+	}
+	v.Recent = policy.Recent
+	v.TenMinute = policy.TenMinute
+	v.Hourly = policy.Hourly
+	v.Daily = policy.Daily
+	v.MaxBytes = policy.MaxBytes
+	return v
 }
 
 // versionsResponse 是 GET /api/v1/objects/{id}/versions 的响应体。
@@ -43,6 +93,7 @@ type versionsResponse struct {
 	ObjectID         string            `json:"object_id"`
 	CurrentVersionID string            `json:"current_version_id"`
 	RetainedLimit    int               `json:"retained_limit"`
+	Retention        retentionView     `json:"retention"`
 	Versions         []versionListView `json:"versions"`
 }
 
@@ -84,21 +135,40 @@ func (s *Server) handleListObjectVersions(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// retention 概要从对象所属目录读；对象不在任何目录（或目录已被删）时
+	// 按默认值回显，旧数据照常可用。
+	retention := newRetentionView(metadata.Folder{})
+	if obj.FolderID != "" {
+		if folder, err := svc.GetFolder(r.Context(), id.Principal, obj.FolderID); err == nil {
+			retention = newRetentionView(folder)
+		}
+	}
+
 	out := versionsResponse{
 		ObjectID:         obj.ID,
 		CurrentVersionID: obj.CurrentVersionID,
 		RetainedLimit:    metadata.DefaultVersionsToKeep,
+		Retention:        retention,
 		Versions:         make([]versionListView, 0, len(versions)),
 	}
 	for _, v := range versions {
-		out.Versions = append(out.Versions, versionListView{
-			ID:          v.ID,
-			Size:        v.Size,
-			ContentHash: v.ContentHash,
-			DeviceID:    v.DeviceID,
-			CreatedAt:   formatTime(v.CreatedAt),
-			IsCurrent:   v.ID == obj.CurrentVersionID,
-		})
+		view := versionListView{
+			ID:             v.ID,
+			Size:           v.Size,
+			ContentHash:    v.ContentHash,
+			DeviceID:       v.DeviceID,
+			CreatedAt:      formatTime(v.CreatedAt),
+			IsCurrent:      v.ID == obj.CurrentVersionID,
+			Pinned:         v.Pinned,
+			CheckpointKind: v.CheckpointKind,
+		}
+		if !v.PinExpiresAt.IsZero() {
+			view.PinExpiresAt = formatTime(v.PinExpiresAt)
+		}
+		if view.CheckpointKind == "" {
+			view.CheckpointKind = versioning.CheckpointRecent
+		}
+		out.Versions = append(out.Versions, view)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -158,4 +228,81 @@ func (s *Server) handleRollbackObject(w http.ResponseWriter, r *http.Request) {
 		Object:       newObjectView(obj),
 		RestoredFrom: versionID,
 	})
+}
+
+// pinRequest 是 POST /api/v1/versions/{version_id}/pin 的请求体。
+//
+// pinned 用指针是为了区分「没传」与「false」：省略 pinned 的请求体是拼错，
+// 静默当成 false 会让用户以为固定成功了。
+type pinRequest struct {
+	Pinned    *bool  `json:"pinned"`
+	ExpiresAt string `json:"expires_at"`
+}
+
+// pinResponse 是 pin 端点的响应体。
+type pinResponse struct {
+	Version versionListView `json:"version"`
+}
+
+// handlePinVersion 处理 POST /api/v1/versions/{version_id}/pin（受保护）。
+//
+// device_id 取自令牌：固定 / 取消固定也是一次变更，必须可追溯到
+// 「哪台设备在什么时候固定了哪一版」。
+func (s *Server) handlePinVersion(w http.ResponseWriter, r *http.Request) {
+	if !allowMethod(w, r, http.MethodPost) {
+		return
+	}
+	id, svc, ok := s.metadataContext(w, r)
+	if !ok {
+		return
+	}
+
+	versionID := strings.TrimSpace(r.PathValue("version_id"))
+	if versionID == "" {
+		writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidRequest, "路径缺少版本 ID"))
+		return
+	}
+
+	var req pinRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidPinRequest,
+			"请求体必须是 JSON，含 pinned（必填布尔）与可选 expires_at"))
+		return
+	}
+	if req.Pinned == nil {
+		writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidPinRequest,
+			"pinned 必填：true 固定，false 取消固定"))
+		return
+	}
+
+	var expires *time.Time
+	if raw := strings.TrimSpace(req.ExpiresAt); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidPinRequest,
+				"expires_at 必须是 RFC 3339 格式，例如 2026-12-27T00:00:00Z"))
+			return
+		}
+		expires = &t
+	}
+
+	ver, err := svc.PinVersion(r.Context(), id.Principal, versionID, *req.Pinned, expires, id.Device.ID, time.Now())
+	if err != nil {
+		s.writeMetadataError(w, err, "版本")
+		return
+	}
+
+	view := versionListView{
+		ID:             ver.ID,
+		Size:           ver.Size,
+		ContentHash:    ver.ContentHash,
+		DeviceID:       ver.DeviceID,
+		CreatedAt:      formatTime(ver.CreatedAt),
+		Pinned:         ver.Pinned,
+		CheckpointKind: ver.CheckpointKind,
+	}
+	if !ver.PinExpiresAt.IsZero() {
+		view.PinExpiresAt = formatTime(ver.PinExpiresAt)
+	}
+	writeJSON(w, http.StatusOK, pinResponse{Version: view})
 }

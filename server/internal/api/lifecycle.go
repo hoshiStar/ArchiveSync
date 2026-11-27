@@ -36,6 +36,10 @@ type PruneOutcome struct {
 	Remaining     int
 	Pruned        int
 	FailedDeletes int
+	// RetentionCapped 表示本轮按目录策略裁剪时触发了单对象字节上限
+	// （tiered 模式、保留集合总字节超 MaxBytes）。上传提交响应把它透传给
+	// 客户端（retention_capped=true）：不重试、不报错，提示已固定版本仍保留。
+	RetentionCapped bool
 }
 
 // PurgeOutcome 是一次回收站清理对外的结果。
@@ -119,15 +123,18 @@ func (l *Lifecycle) Restore(ctx context.Context, userID, objectID string) (metad
 // 客户端下载直接 500 content_missing，比留个孤儿文件严重得多。
 // 因此删盘失败只累计计数并记日志，不回滚也不报错。
 func (l *Lifecycle) Prune(ctx context.Context, userID, objectID string) (PruneOutcome, error) {
-	res, err := l.db.PruneVersions(ctx, userID, objectID, l.versionsKeep)
+	// 按对象所属目录的保留策略裁剪：count（含无目录的旧数据）与旧 5 版行为
+	// 完全一致；tiered 走分层保留，pin 与 current 不裁，并回传是否触字节上限。
+	res, capped, err := l.db.PruneVersionsForPolicy(ctx, userID, objectID, l.now())
 	if err != nil {
 		return PruneOutcome{}, err
 	}
 
 	out := PruneOutcome{
-		ObjectID:  objectID,
-		Remaining: len(res.Kept),
-		Pruned:    len(res.Pruned),
+		ObjectID:        objectID,
+		Remaining:       len(res.Kept),
+		Pruned:          len(res.Pruned),
+		RetentionCapped: capped,
 	}
 	for _, key := range res.PrunedStorageKeys() {
 		if err := l.store.Delete(ctx, key); err != nil {

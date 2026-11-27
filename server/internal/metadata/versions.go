@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"archivesync/server/internal/versioning"
 )
 
 // 版本列表的分页默认值与上限。
@@ -122,15 +124,19 @@ func (d *DB) RestoreVersion(
 
 // versionOfObjectTx 在事务内读某对象的指定版本；不属于该对象按「版本不存在」处理。
 func versionOfObjectTx(ctx context.Context, tx *sql.Tx, objectID, versionID string) (ObjectVersion, error) {
-	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at
+	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at,
+	                  pinned, pin_expires_at, checkpoint_kind
 	           FROM object_versions WHERE id = ? AND object_id = ?`
 	var (
-		v         ObjectVersion
-		deviceID  sql.NullString
-		createdAt int64
+		v          ObjectVersion
+		deviceID   sql.NullString
+		createdAt  int64
+		pinned     int64
+		pinExpires sql.NullInt64
 	)
 	err := tx.QueryRowContext(ctx, q, versionID, objectID).Scan(
-		&v.ID, &v.ObjectID, &v.StorageKey, &v.ContentHash, &v.Size, &deviceID, &createdAt)
+		&v.ID, &v.ObjectID, &v.StorageKey, &v.ContentHash, &v.Size, &deviceID, &createdAt,
+		&pinned, &pinExpires, &v.CheckpointKind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ObjectVersion{}, ErrVersionNotFound
 	}
@@ -139,5 +145,127 @@ func versionOfObjectTx(ctx context.Context, tx *sql.Tx, objectID, versionID stri
 	}
 	v.DeviceID = deviceID.String
 	v.CreatedAt = time.UnixMilli(createdAt)
+	v.Pinned = pinned != 0
+	v.PinExpiresAt = timeFromNull(pinExpires)
 	return v, nil
+}
+
+// GetFolder 按 ID 读文件夹；不属于该用户时按不存在处理（防 ID 探测）。
+//
+// 版本列表的 retention 概要与按策略裁剪都要从对象反查目录行，这里给一个
+// 事务外的只读入口；写路径仍走 UpsertFolder。
+func (d *DB) GetFolder(ctx context.Context, userID, id string) (Folder, error) {
+	const q = `SELECT id, user_id, parent_id, logical_path, name, sync_mode,
+	                  version_retention, conflict_policy, deleted_at, created_at, updated_at
+	           FROM folders WHERE id = ? AND user_id = ?`
+	f, err := scanFolder(d.QueryRowContext(ctx, q, id, userID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Folder{}, ErrFolderNotFound
+	}
+	if err != nil {
+		return Folder{}, fmt.Errorf("metadata: 读取文件夹失败: %w", err)
+	}
+	return f, nil
+}
+
+// PinVersion 手动固定（或取消固定）一个版本，并记录设备与时间。
+//
+// 语义（设计文档 v1.4 第 14 节第 6 条、P0 任务卡 P0-2.2）：
+//   - pinned=true：pinned 置 1，checkpoint_kind 置 manual（pre_restore 除外，
+//     恢复前保护身份不吞）；pin_expires_at 为 nil 表示永久；
+//   - pinned=false：pinned 清零、到期时间清空，manual 回退 recent，
+//     pre_restore 等其他 kind 不动；
+//   - 每次 pin / 取消都写一条 changelog（entity_type=version、operation=update），
+//     device_id 取调用方传入的令牌设备，时间为调用方时刻——「谁在什么时候固定」
+//     由此可查。
+//
+// 版本不存在或不属于该用户 → ErrVersionNotFound（越权与缺失同一结论，不泄露）。
+// 固定动作本身不碰当前版本指针，也不产生磁盘操作。
+func (d *DB) PinVersion(
+	ctx context.Context, userID, versionID string, pinned bool,
+	expiresAt *time.Time, deviceID string, at time.Time,
+) (ObjectVersion, error) {
+	if strings.TrimSpace(versionID) == "" {
+		return ObjectVersion{}, fmt.Errorf("%w: 版本 ID 不能为空", ErrInvalidInput)
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return ObjectVersion{}, fmt.Errorf("metadata: 开启固定事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 归属校验：join objects 限定 user_id，跨用户的版本 ID 按「版本不存在」处理。
+	const q = `SELECT v.id, v.object_id, v.storage_key, v.content_hash, v.size,
+	                  v.device_id, v.created_at, v.pinned, v.pin_expires_at, v.checkpoint_kind
+	           FROM object_versions v JOIN objects o ON o.id = v.object_id
+	           WHERE v.id = ? AND o.user_id = ?`
+	var (
+		v          ObjectVersion
+		creator    sql.NullString
+		createdAt  int64
+		pinnedFlag int64
+		pinExpires sql.NullInt64
+	)
+	err = tx.QueryRowContext(ctx, q, versionID, userID).Scan(
+		&v.ID, &v.ObjectID, &v.StorageKey, &v.ContentHash, &v.Size, &creator, &createdAt,
+		&pinnedFlag, &pinExpires, &v.CheckpointKind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ObjectVersion{}, ErrVersionNotFound
+	}
+	if err != nil {
+		return ObjectVersion{}, fmt.Errorf("metadata: 读取对象版本失败: %w", err)
+	}
+	v.DeviceID = creator.String
+	v.CreatedAt = time.UnixMilli(createdAt)
+	v.Pinned = pinnedFlag != 0
+	v.PinExpiresAt = timeFromNull(pinExpires)
+
+	next := v
+	var expires any
+	if pinned {
+		next.Pinned = true
+		if next.CheckpointKind != versioning.CheckpointPreRestore {
+			next.CheckpointKind = versioning.CheckpointManual
+		}
+		if expiresAt != nil {
+			next.PinExpiresAt = *expiresAt
+			expires = expiresAt.UnixMilli()
+		} else {
+			next.PinExpiresAt = time.Time{}
+			expires = nil
+		}
+	} else {
+		next.Pinned = false
+		next.PinExpiresAt = time.Time{}
+		expires = nil
+		if next.CheckpointKind == versioning.CheckpointManual {
+			next.CheckpointKind = versioning.CheckpointRecent
+		}
+	}
+
+	const upd = `UPDATE object_versions
+	             SET pinned = ?, pin_expires_at = ?, checkpoint_kind = ?
+	             WHERE id = ?`
+	var pinnedValue int64
+	if next.Pinned {
+		pinnedValue = 1
+	}
+	if _, err := tx.ExecContext(ctx, upd,
+		pinnedValue, expires, next.CheckpointKind, versionID); err != nil {
+		return ObjectVersion{}, fmt.Errorf("metadata: 更新固定状态失败: %w", err)
+	}
+
+	// 「谁在什么时候固定」记进 changelog：device_id 与 created_at 都来自本次调用。
+	if err := insertChange(ctx, tx, userID, EntityVersion, versionID, OpUpdate, versionID, deviceID, at); err != nil {
+		return ObjectVersion{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return ObjectVersion{}, fmt.Errorf("metadata: 提交固定失败: %w", err)
+	}
+	return next, nil
 }

@@ -204,9 +204,12 @@ Content-Length: 262144
 {
   "object": { "id": "obj_...", "logical_path": "/Documents/report.bin", "size": 300000, "content_hash": "b2aa...", "tombstoned": false, ... },
   "version": { "id": "ver_...", "object_id": "obj_...", "storage_key": "objects/obj_.../ver_...", "content_hash": "b2aa...", "size": 300000, "created_at": "..." },
-  "created": true
+  "created": true,
+  "retention_capped": false
 }
 ```
+
+- **`retention_capped`（P0-2.2）**：本次提交后的按目录策略裁剪中，保留集合总字节触达单对象上限（默认 2 GiB）时为 `true`。此时服务端已按「日检查点 → 小时检查点 → 10 分钟检查点 → recent」从最旧开始裁、`pin` 与当前版本不裁；客户端收到 `true` 时**不重试、不报错**，可提示「历史已到上限，已固定的版本仍保留」。旧客户端忽略该字段不受影响。
 
 - **哈希不符时既不落库也不落盘**：正式 `objects/` 区不会出现这个文件，`objects` / `object_versions` / `changelog` 三张表也不会多一行。临时 `.part` 文件**保留**，客户端修正后重传出错的分块再 complete 即可。
 - **重复 complete 是幂等的**：第二次调用返回 `created: false` 与第一次相同的版本 ID，不会追加第二个版本行。这是网络重试的必需行为。
@@ -296,7 +299,7 @@ Content-Length: 262144
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /api/v1/folders` | 列出文件夹 |
-| `PUT /api/v1/folders/{id}` | 创建/更新文件夹；`sync_mode` 三态 `inherit` / `sync` / `localOnly`，非法值 `400 invalid_sync_mode` |
+| `PUT /api/v1/folders/{id}` | 创建/更新文件夹；`sync_mode` 三态 `inherit` / `sync` / `localOnly`，非法值 `400 invalid_sync_mode`；`version_retention` 二态 `count` / `tiered`，非法值 `400 invalid_version_retention`；`conflict_policy` 三态 `keep_both` / `lww` / `handoff`，非法值 `400 invalid_conflict_policy` |
 | `GET /api/v1/objects?folder=<id>` | 列出对象；默认排除墓碑，`?include_tombstoned=true` 包含 |
 | `GET /api/v1/objects/{id}` | 查单个对象的元数据；响应含 `current_version_id`（客户端下一次上传要带的基线版本就是它） |
 | `PUT /api/v1/objects/{id}` | 创建/更新对象（直接写元数据，不走分块上传时用） |
@@ -334,6 +337,18 @@ Content-Length: 262144
 **为什么这个端点只补字段、不改既有语义**：它返回的对象字段与 `GET /api/v1/objects` 列表里的是同一套（`objectView`），`current_version_id` 本来就在列表里，只是单对象查询此前没有端点。加这个端点只是把同一份数据换个取法，不引入新的字段语义。
 
 对应：`internal/api/metadata.go`、`internal/api/auth.go`。
+
+**保留策略与冲突策略字段（P0-2.2）**：`GET /api/v1/folders` 与 `PUT /api/v1/folders/{id}`
+的文件夹表示新增两个字段（schema 见 `migrations/0006_version_retention.sql`）：
+
+| 字段 | 取值 | 默认 | 语义 |
+|---|---|---|---|
+| `version_retention` | `count` / `tiered` | `count` | `count` 按个数保留（文档类，最近 5 版）；`tiered` 按分层保留（存档类，recent 环 + 10 分钟/小时/日检查点 + `pin`，单对象 2 GiB 上限，参数见设计文档第 14 节第 6 条） |
+| `conflict_policy` | `keep_both` / `lww` / `handoff` | `keep_both` | 冲突处置策略：文档类默认两份都留；存档类同设备 `lww` 静默重试、跨设备 `handoff` 等用户选择 |
+
+- 两个字段都**可省略**：请求体省略即保持原值，新建时省略取默认值——旧客户端（不带新字段）调用不报错，行为与此前一致。
+- 枚举非法时返回 `400` 且**不落库**，与 `sync_mode` 非法的处理一致：静默回落会让用户以为自己设了分层保留，实际还在按 5 版裁剪。
+- 分层保留的参数（recent=20、10 分钟桶=6、小时桶=24、日桶=30、单对象 2 GiB）是冻结默认值，目录行只存模式，不存参数；`GET /api/v1/objects/{id}/versions` 的 `retention` 概要按模式回显生效参数。
 
 ### 4.2 回收站恢复 `POST /api/v1/objects/{id}/restore`（里程碑 5）
 
@@ -384,15 +399,32 @@ Content-Length: 262144
   "object_id": "obj_...",
   "current_version_id": "ver_...",
   "retained_limit": 5,
+  "retention": {
+    "mode": "tiered",
+    "conflict_policy": "handoff",
+    "recent": 20,
+    "ten_minute": 6,
+    "hourly": 24,
+    "daily": 30,
+    "max_bytes": 2147483648
+  },
   "versions": [
     { "id": "ver_...", "size": 30319, "content_hash": "sha256:...",
-      "device_id": "dev_...", "created_at": "2026-11-24T07:00:00Z", "is_current": true }
+      "device_id": "dev_...", "created_at": "2026-11-24T07:00:00Z", "is_current": true,
+      "pinned": false, "checkpoint_kind": "recent" }
   ]
 }
 ```
 
 - `retained_limit` 告诉客户端「比这更早的版本已经取不回来」，避免用户点了回滚才拿到 `404`。
-  当前是全局 5（4.3 节的裁剪规则）；按目录放宽保留数是待产品决策项，端点形状不变。
+  `count` 模式下是 5（4.3 节的裁剪规则）；`tiered` 模式下同样是 5，但仅作下界提示——分层保留的实际可恢复窗口由 `retention` 概要描述。
+- `retention` 是对象所属目录的保留策略概要（P0-2.2）：`mode` 为 `count` 时只回
+  `max_versions`（5）与 `conflict_policy`；`tiered` 时回分层参数与单对象字节上限。
+  对象不属于任何目录时按默认值 `count` / `keep_both` 回显。
+- 每个版本新增 `pinned`（是否被固定，固定版本不参与分层裁剪）与
+  `checkpoint_kind`（`recent` / `ten_minute` / `hourly` / `daily` / `manual` / `pre_restore`；
+  写入时默认 `recent`，裁剪计划回填它被哪条规则选中，手动 pin 为 `manual`，恢复前快照为 `pre_restore`）。
+  客户端不应把枚举字面量直接展示给用户，按术语表映射为「最近 / 检查点 / 已固定 / 恢复前」。
 - 不返回 `storage_key`：磁盘布局是服务端内部实现，客户端不该依赖。
 - 越权（对象属于别的用户）按 `404 not_found` 处理，理由同 4.1。
 
@@ -445,6 +477,45 @@ Content-Length: 262144
 对应：`internal/api/versions.go` 的 `handleListObjectVersions` / `handleRollbackObject`、
 `internal/metadata/versions.go` 的 `RestoreVersion`、`internal/metadata/lifecycle.go` 的 `ListVersions`。
 
+#### 4.4.3 固定 / 取消固定版本 `POST /api/v1/versions/{version_id}/pin`（P0-2.2）
+
+手动把某个版本固定（不参与分层裁剪），或取消固定。请求体：
+
+```json
+{ "pinned": true, "expires_at": "2026-12-27T00:00:00Z" }
+```
+
+- `pinned` 必填布尔：`true` 固定，`false` 取消固定。
+- `expires_at` 可选，RFC 3339：到期后 pin 自动失去保护、退回普通检查点参与分层判定；
+  省略表示永久固定。传非 RFC 3339 字符串 → `400 invalid_pin_request`。
+- 固定时版本的 `checkpoint_kind` 置为 `manual`（`pre_restore` 版本除外，保留其恢复前身份）；
+  取消固定时若是 `manual` 则回退为 `recent`，其余 kind 不动。
+- **记录设备与时间**：pin / 取消 pin 各写一条 `changelog`（`entity_type=version`、
+  `operation=update`），`device_id` 取自令牌、时间为服务端当前时刻。
+
+响应 `200`：
+
+```json
+{
+  "version": { "id": "ver_...", "object_id": "obj_...", "size": 30319,
+               "pinned": true, "pin_expires_at": "2026-12-27T00:00:00Z",
+               "checkpoint_kind": "manual", "created_at": "..." }
+}
+```
+
+- `pin_expires_at` 永久固定时省略。
+- 固定版本的保护只在 `tiered` 目录生效（分层裁剪永不裁 pin）；`count` 目录的裁剪规则不变（P0-2.1 冻结兼容），pin 在 `count` 下只是标记。
+
+| 情况 | 状态码 | 响应体 `error` |
+|---|---|---|
+| 固定 / 取消固定成功 | `200` | —（响应体见上） |
+| 请求体缺 `pinned`、`expires_at` 非法、或请求体不是 JSON | `400` | `invalid_pin_request` |
+| 版本不存在、属于别的用户、或已被裁剪 | `404` | `version_pruned` |
+| 未带令牌或令牌失效 | `401` | `unauthorized` |
+| 非 POST 方法 | `405` | `method_not_allowed` |
+
+**为什么版本不存在和已被裁剪用同一个码**：与 4.4.2 回滚同一理由——对客户端是同一个结论「这个版本已经取不回来」，不暴露成因。
+
 ---
 
 ## 5. 错误码与 HTTP 状态码对照表
@@ -480,8 +551,11 @@ Content-Length: 262144
 | `invalid_base_version` | `400` | `base_version_id` 指向的版本不存在或不属于该对象 | `uploads.go:41` |
 | `already_active` | `409` | 恢复一个当前不在回收站的对象（客户端手里的状态过期了） | `lifecycle.go:27` |
 | `invalid_version_id` | `400` | 回滚请求缺少 `version_id`（空或全空白） | `versions.go`（`errCodeInvalidVersionID`） |
-| `version_pruned` | `404` | 回滚目标版本不存在、属于别的对象、或已被版本裁剪 | `metadata.go`（`errCodeVersionPruned`） |
+| `version_pruned` | `404` | 回滚或固定目标版本不存在、属于别的对象、或已被版本裁剪 | `metadata.go`（`errCodeVersionPruned`） |
 | `object_in_recycle_bin` | `409` | 对回收站里的对象执行回滚内容 | `metadata.go`（`errCodeObjectInRecycleBin`） |
+| `invalid_version_retention` | `400` | `version_retention` 不是 `count` / `tiered` | `metadata.go`（`errCodeInvalidVersionRetention`） |
+| `invalid_conflict_policy` | `400` | `conflict_policy` 不是 `keep_both` / `lww` / `handoff` | `metadata.go`（`errCodeInvalidConflictPolicy`） |
+| `invalid_pin_request` | `400` | pin 请求缺 `pinned`、或 `expires_at` 不是 RFC 3339 | `versions.go`（`errCodeInvalidPinRequest`） |
 | `method_not_allowed` | `405` | 该端点不接受此 HTTP 方法；响应带 `Allow` 头 | `auth.go:199`（字面量，非常量） |
 | `too_many_requests` | `429` | 配对端点每 IP 60 秒滑动窗口超限（`verify` 10 次 / `request` 5 次）；响应带 `Retry-After` 头 | `ratelimit.go:40` |
 

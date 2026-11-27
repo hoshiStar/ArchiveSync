@@ -708,15 +708,19 @@ func getUploadSessionByIdemKeyTx(ctx context.Context, tx *sql.Tx, userID, key st
 
 // getVersionTx 在事务内按版本 ID 读版本行。
 func getVersionTx(ctx context.Context, tx *sql.Tx, id string) (ObjectVersion, error) {
-	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at
+	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at,
+	                  pinned, pin_expires_at, checkpoint_kind
 	           FROM object_versions WHERE id = ?`
 	var (
-		v         ObjectVersion
-		deviceID  sql.NullString
-		createdAt int64
+		v          ObjectVersion
+		deviceID   sql.NullString
+		createdAt  int64
+		pinned     int64
+		pinExpires sql.NullInt64
 	)
 	err := tx.QueryRowContext(ctx, q, id).Scan(&v.ID, &v.ObjectID, &v.StorageKey,
-		&v.ContentHash, &v.Size, &deviceID, &createdAt)
+		&v.ContentHash, &v.Size, &deviceID, &createdAt,
+		&pinned, &pinExpires, &v.CheckpointKind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ObjectVersion{}, ErrObjectNotFound
 	}
@@ -725,6 +729,8 @@ func getVersionTx(ctx context.Context, tx *sql.Tx, id string) (ObjectVersion, er
 	}
 	v.DeviceID = deviceID.String
 	v.CreatedAt = time.UnixMilli(createdAt)
+	v.Pinned = pinned != 0
+	v.PinExpiresAt = timeFromNull(pinExpires)
 	return v, nil
 }
 
