@@ -182,9 +182,13 @@ type rollbackRequest struct {
 //
 // restored_from 回显实际生效的版本 ID，便于客户端在「已经是当前版本」这种
 // 幂等场景下确认自己拿到的是同一个结论。
+// previous_version_id（P0-3.1）是恢复前的 current_version_id：撤销 = 客户端
+// 再调一次本端点、version_id 传它；恢复前的版本已被服务端固定为 pre_restore，
+// 7 天内不会被裁剪。旧客户端忽略该字段仍可工作。
 type rollbackResponse struct {
-	Object       objectView `json:"object"`
-	RestoredFrom string     `json:"restored_from"`
+	Object            objectView `json:"object"`
+	RestoredFrom      string     `json:"restored_from"`
+	PreviousVersionID string     `json:"previous_version_id"`
 }
 
 // handleRollbackObject 处理 POST /api/v1/objects/{id}/rollback（受保护）。
@@ -218,15 +222,16 @@ func (s *Server) handleRollbackObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	obj, err := svc.RestoreVersion(r.Context(), id.Principal, objectID, versionID, id.Device.ID, time.Now())
+	obj, prevID, err := svc.RestoreVersion(r.Context(), id.Principal, objectID, versionID, id.Device.ID, time.Now())
 	if err != nil {
 		s.writeMetadataError(w, err, "对象")
 		return
 	}
 
 	writeJSON(w, http.StatusOK, rollbackResponse{
-		Object:       newObjectView(obj),
-		RestoredFrom: versionID,
+		Object:            newObjectView(obj),
+		RestoredFrom:      versionID,
+		PreviousVersionID: prevID,
 	})
 }
 

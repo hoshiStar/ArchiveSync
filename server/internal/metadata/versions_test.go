@@ -87,9 +87,13 @@ func TestRestoreVersionMovesPointerOnly(t *testing.T) {
 		t.Fatalf("当前版本 = %s，期望最新 %s", before.CurrentVersionID, versions[2])
 	}
 
-	restored, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore", versions[0], "", time.Now())
+	restored, prevID, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore", versions[0], "", time.Now())
 	if err != nil {
 		t.Fatalf("回滚失败: %v", err)
+	}
+	// P0-3.1：返回恢复前的当前版本，客户端靠它做撤销。
+	if prevID != versions[2] {
+		t.Errorf("previous_version_id = %s，期望恢复前的 current %s", prevID, versions[2])
 	}
 	if restored.CurrentVersionID != versions[0] {
 		t.Fatalf("回滚后当前版本 = %s，期望 %s", restored.CurrentVersionID, versions[0])
@@ -127,7 +131,7 @@ func TestRestoreVersionMovesPointerOnly(t *testing.T) {
 
 	// 幂等：再回滚到同一版本不写第二条 changelog。
 	seqBefore := changes[len(changes)-1].Seq
-	if _, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore", versions[0], "", time.Now()); err != nil {
+	if _, _, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore", versions[0], "", time.Now()); err != nil {
 		t.Fatalf("重复回滚失败: %v", err)
 	}
 	changes2, _, err := db.ListChanges(ctx, DefaultUserID, seqBefore, 500)
@@ -149,17 +153,17 @@ func TestRestoreVersionRejectsPrunedAndTombstoned(t *testing.T) {
 		t.Fatalf("裁剪失败: %v", err)
 	}
 
-	if _, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore_reject", versions[0], "", time.Now()); !errors.Is(err, ErrVersionNotFound) {
+	if _, _, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore_reject", versions[0], "", time.Now()); !errors.Is(err, ErrVersionNotFound) {
 		t.Fatalf("回滚已裁剪版本错误 = %v，期望 ErrVersionNotFound", err)
 	}
 
-	if _, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore_reject", "", "", time.Now()); !errors.Is(err, ErrInvalidInput) {
+	if _, _, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore_reject", "", "", time.Now()); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("空版本 ID 错误 = %v，期望 ErrInvalidInput", err)
 	}
 
 	// 别的对象的版本不能被借来用。
 	other := seedObject(t, db, "obj_restore_other", 1)
-	if _, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore_reject", other[0], "", time.Now()); !errors.Is(err, ErrVersionNotFound) {
+	if _, _, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore_reject", other[0], "", time.Now()); !errors.Is(err, ErrVersionNotFound) {
 		t.Fatalf("跨对象版本错误 = %v，期望 ErrVersionNotFound", err)
 	}
 
@@ -167,7 +171,7 @@ func TestRestoreVersionRejectsPrunedAndTombstoned(t *testing.T) {
 	if _, err := db.TombstoneObject(ctx, DefaultUserID, "obj_restore_reject", time.Now()); err != nil {
 		t.Fatalf("置墓碑失败: %v", err)
 	}
-	if _, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore_reject", versions[6], "", time.Now()); !errors.Is(err, ErrObjectTombstoned) {
+	if _, _, err := db.RestoreVersion(ctx, DefaultUserID, "obj_restore_reject", versions[6], "", time.Now()); !errors.Is(err, ErrObjectTombstoned) {
 		t.Fatalf("墓碑对象回滚错误 = %v，期望 ErrObjectTombstoned", err)
 	}
 }

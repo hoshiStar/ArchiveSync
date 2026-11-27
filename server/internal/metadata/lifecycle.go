@@ -322,6 +322,30 @@ func (d *DB) policyForObject(ctx context.Context, userID, objectID string) (vers
 	return versioning.DefaultPolicy(mode), nil
 }
 
+// keepProtectedPins 把未过期的固定版本（手动 pin 或恢复前检查点）从裁剪名单
+// 拢回保留名单（P0-3.1：count 目录的裁剪也不裁未过期 pin），并把已过期的
+// pre_restore 降级成普通检查点（checkpoint_kind=recent，借既有的 kind 回填落库）。
+// 传入列表保持原相对顺序；拢回的版本追加在保留名单尾部，裁剪删行不依赖顺序。
+func keepProtectedPins(retained, pruned []versioning.Version, now time.Time) ([]versioning.Version, []versioning.Version) {
+	out := make([]versioning.Version, 0, len(retained)+len(pruned))
+	out = append(out, retained...)
+	stillPruned := make([]versioning.Version, 0, len(pruned))
+	for _, v := range pruned {
+		if v.Pinned && (v.PinExpiresAt.IsZero() || v.PinExpiresAt.After(now)) {
+			out = append(out, v)
+			continue
+		}
+		stillPruned = append(stillPruned, v)
+	}
+	for i := range out {
+		if out[i].CheckpointKind == versioning.CheckpointPreRestore &&
+			!out[i].PinExpiresAt.IsZero() && !out[i].PinExpiresAt.After(now) {
+			out[i].CheckpointKind = versioning.CheckpointRecent
+		}
+	}
+	return out, stillPruned
+}
+
 // pruneVersionsWithPolicy 是 PruneVersionsForPolicy 的实现体，策略由调用方给定
 // （内部测试用它注入小字节上限验证 retention_capped）。
 //
@@ -375,6 +399,10 @@ func (d *DB) pruneVersionsWithPolicy(
 	)
 	if policy.Mode == versioning.ModeCount {
 		retained, pruned = versioning.Plan(plan, obj.CurrentVersionID, policy.MaxVersions)
+		// P0-3.1：count 目录也不裁未过期的固定版本（含恢复前检查点）——
+		// 对应路线图验收「『恢复前』版本 7 天内不可被裁剪（即使已超版本数）」。
+		// 到期后失去保护，按普通旧版本参与裁剪；被保留时降级成普通检查点。
+		retained, pruned = keepProtectedPins(retained, pruned, now)
 	} else {
 		retained, pruned, capped = versioning.PlanTiered(plan, obj.CurrentVersionID, now, policy)
 	}
@@ -387,7 +415,7 @@ func (d *DB) pruneVersionsWithPolicy(
 	result := PruneResult{ObjectID: objectID}
 	for _, v := range retained {
 		kept := byID[v.ID]
-		// 分层计划回填的保留原因落库（count 模式不改 kind）。
+		// 分层计划回填的保留原因落库（count 模式仅在 pre_restore 过期降级时改 kind，见 keepProtectedPins）。
 		if v.CheckpointKind != kept.CheckpointKind {
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE object_versions SET checkpoint_kind = ? WHERE id = ?`,
