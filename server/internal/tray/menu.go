@@ -17,6 +17,9 @@ const (
 	MenuResume
 	// MenuOpenHistory 查看历史（本地 Web 页入口；页面本体在 P0-1.3 实现）。
 	MenuOpenHistory
+	// MenuViewHandoff 查看接力（P0-4.2）：云端有更新的存档等待选择时的手动
+	// 处置入口。忽略后 24 小时不再自动弹出，但这里始终可打开。
+	MenuViewHandoff
 	// MenuOpenLog 打开日志文件。
 	MenuOpenLog
 	// MenuQuit 退出托盘。
@@ -40,6 +43,7 @@ func MenuItems() []MenuItem {
 		{Action: MenuPauseUntilGameExit, Title: "暂停到游戏退出", Tooltip: "游戏退出后自动恢复备份"},
 		{Action: MenuResume, Title: "恢复备份", Tooltip: "解除暂停并立即补传"},
 		{Action: MenuOpenHistory, Title: "查看历史", Tooltip: "历史版本浏览由首次向导提供（P0-1.3）"},
+		{Action: MenuViewHandoff, Title: "查看接力", Tooltip: "云端有更新的存档等待选择时，从这里打开处置卡片"},
 		{Action: MenuOpenLog, Title: "打开日志", Tooltip: "查看 agent 与托盘日志"},
 		{Action: MenuQuit, Title: "退出", Tooltip: "退出 ArchiveSync 托盘"},
 	}

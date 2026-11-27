@@ -26,6 +26,11 @@ func MapStatus(st agent.Status, manualPaused bool, manualReason string) (State, 
 	if st.CurrentTarget != "" {
 		return StateSyncing, st.CurrentTarget
 	}
+	if st.HandoffPending {
+		// 接力待处置（P0-4.2）：术语表里归入「有问题」（冲突、接力、失败需要
+		// 用户处理）。优先于普通错误——接力是用户能一键处置的事，先展示它。
+		return StateError, "接力待处置：云端有另一台设备的更新存档，等待选择"
+	}
 	if st.LastError != "" {
 		return StateError, st.LastError
 	}

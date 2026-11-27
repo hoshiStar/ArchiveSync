@@ -30,10 +30,19 @@ type Controller struct {
 	// GameRunning 报告 pause_when_running 命中的游戏进程是否在运行；
 	// 「暂停到游戏退出」需要它。nil 视为未运行。
 	GameRunning func() bool
+	// OnHandoffPrompt 在接力待处置刚出现且游戏未在运行时触发一次
+	//（P0-4.2 第 3 条：游戏运行中不弹模态，只在托盘提示；退出后恢复可点）。
+	// GUI 在这里打开接力卡片；nil 忽略。
+	OnHandoffPrompt func()
 	// LogFile 是 agent 日志路径（托盘菜单「打开日志」用）。
 	LogFile string
 
 	hook func(State, string)
+
+	// handoff 记录最近一次回调的接力待处置状态与是否已触发过自动弹出；
+	// 同步循环与 GUI 都可能读，单独加锁。
+	handoffMu   sync.Mutex
+	handoffSeen bool
 }
 
 // Options 是 NewController 的参数包（字段含义见 Controller 注释）。
@@ -74,6 +83,14 @@ func NewController(o Options) *Controller {
 // Machine 暴露状态机（同包测试与 GUI 展示用）。
 func (c *Controller) Machine() *Machine { return c.m }
 
+// HandoffPending 报告最近一次 agent 回调是否带有待处置接力
+// （GUI 据此选带橙色点的图标；P0-4.2 第 1 条）。
+func (c *Controller) HandoffPending() bool {
+	c.handoffMu.Lock()
+	defer c.handoffMu.Unlock()
+	return c.handoffSeen
+}
+
 // SetStateHook 注册状态变化回调（GUI 在这里换图标）。
 func (c *Controller) SetStateHook(fn func(State, string)) { c.hook = fn }
 
@@ -83,7 +100,14 @@ func (c *Controller) PauseCheck() (bool, string) {
 }
 
 // OnAgentStatus 处理 agent 轮次回调：翻译成四态、写 status.json。
+// 接力待处置的出现/消失在这里检测：图标橙点即时刷新；出现且游戏未运行
+// 时触发一次自动弹出钩子（OnHandoffPrompt）。
 func (c *Controller) OnAgentStatus(st agent.Status) {
+	c.handoffMu.Lock()
+	prevHandoff := c.handoffSeen
+	c.handoffSeen = st.HandoffPending
+	c.handoffMu.Unlock()
+
 	if !st.LastSuccessAt.IsZero() {
 		c.lastMu.Lock()
 		c.lastSuccess = st.LastSuccessAt
@@ -91,7 +115,16 @@ func (c *Controller) OnAgentStatus(st agent.Status) {
 	}
 	manualPaused, manualReason := c.pause.Active(c.now())
 	state, detail := MapStatus(st, manualPaused, manualReason)
-	c.apply(state, detail)
+	notified := c.apply(state, detail)
+
+	// 接力状态变了但托盘四态没变（如同步中期间出现接力）：重发一次
+	// hook，让橙色点立刻出现/消失，不等下一次状态翻转。
+	if st.HandoffPending != prevHandoff && !notified {
+		c.notify(state, detail)
+	}
+	if st.HandoffPending && !prevHandoff && !c.gameRunningNow() {
+		c.onHandoffPrompt()
+	}
 
 	snap := Snapshot{
 		State:         state,
@@ -187,11 +220,14 @@ func (c *Controller) pauseUntilGameExit() error {
 }
 
 // apply 在状态机上翻转，并在状态变化时通知 hook。
-func (c *Controller) apply(s State, detail string) {
+// 返回本次是否通知了 hook（接力过渡的重发判断用）。
+func (c *Controller) apply(s State, detail string) bool {
 	prev, _ := c.m.Current()
 	if c.m.Set(s, detail) && prev != s {
 		c.notify(s, detail)
+		return true
 	}
+	return false
 }
 
 // notify 调用状态变化 hook（无注册则忽略）。
@@ -204,6 +240,19 @@ func (c *Controller) notify(s State, detail string) {
 func (c *Controller) wake() {
 	if c.WakeNow != nil {
 		c.WakeNow()
+	}
+}
+
+// gameRunningNow 报告 pause_when_running 命中的游戏是否在运行
+// （GameRunning 未注入时视为未运行）。
+func (c *Controller) gameRunningNow() bool {
+	return c.GameRunning != nil && c.GameRunning()
+}
+
+// onHandoffPrompt 触发接力自动弹出钩子（游戏运行中的门控已在调用前完成）。
+func (c *Controller) onHandoffPrompt() {
+	if c.OnHandoffPrompt != nil {
+		c.OnHandoffPrompt()
 	}
 }
 

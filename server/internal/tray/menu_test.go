@@ -18,6 +18,7 @@ func TestMenuItems_OrderAndTitles(t *testing.T) {
 		{MenuPauseUntilGameExit, "暂停到游戏退出"},
 		{MenuResume, "恢复备份"},
 		{MenuOpenHistory, "查看历史"},
+		{MenuViewHandoff, "查看接力"},
 		{MenuOpenLog, "打开日志"},
 		{MenuQuit, "退出"},
 	}
