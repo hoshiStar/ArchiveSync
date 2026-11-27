@@ -982,19 +982,38 @@ final class SyncEngine {
         }
     }
 
-    /// 回滚结果：ok / 目标版本已被裁剪找不到（404）/ 其他失败。
-    enum RollbackOutcome {
-        case ok
-        case versionMissing(String)
-        case failed(String)
+    /// 恢复 / 撤销失败的三要素文案（ui-spec §11 文案纪律：发生了什么 / 影响 / 下一步）。
+    /// 失败时本地文件始终不动（指针后移在前、下载校验在后，任一步失败都不替换本地内容）。
+    struct RestoreError {
+        let what: String
+        let impact: String
+        let next: String
     }
 
-    /// 回滚到指定历史版本。
+    /// 恢复结果：ok（携带恢复前版本，供撤销）/ 目标版本已取不回（404）/ 其他失败。
+    enum RollbackOutcome {
+        case ok(previousVersionID: String?)
+        case versionMissing(RestoreError)
+        case failed(RestoreError)
+    }
+
+    /// 撤销结果：ok / 恢复之后有新存档（需 UI 二次确认后 force 重试）/
+    /// 目标版本已取不回 / 其他失败。
+    enum UndoOutcome {
+        case ok
+        case newWrites
+        case versionMissing(RestoreError)
+        case failed(RestoreError)
+    }
+
+    /// 恢复到指定历史版本（UI 统一「恢复」；术语表：回滚仅 CLI 用）。
     /// 顺序对齐 agent CLI：先改云端指针 → 立刻下载该版本覆盖本地 → 哈希/大小校验 → 回填基线；
-    /// 否则下一轮同步会把本地旧内容当成新更新重传，把刚回滚掉的版本顶回去。
+    /// 否则下一轮同步会把本地旧内容当成新更新重传，把刚恢复掉的时间点顶回去。
     func rollbackVersion(fileID: UUID, versionID: String) async -> RollbackOutcome {
         guard api.config != nil, api.tokenProvider?() != nil else {
-            return .failed("未登录或同步未开启")
+            return .failed(RestoreError(what: "尚未连接服务器",
+                                        impact: "版本没有变化，本地文件不受影响",
+                                        next: "请先连接服务器，再重新恢复"))
         }
         let ctx = store.newBackgroundContext()
         let location = (try? await SyncStore.perform(ctx) { ctx in
@@ -1002,7 +1021,9 @@ final class SyncEngine {
              try SyncStore.syncState(forFileID: fileID, in: ctx)?.remoteObjectID)
         }) ?? (nil, nil)
         guard let info = location.0, let objectID = location.1 else {
-            return .failed("找不到本地文件记录")
+            return .failed(RestoreError(what: "找不到这份文件的本地记录",
+                                        impact: "版本没有变化，本地文件不受影响",
+                                        next: "请刷新列表后重试"))
         }
         do {
             let resp = try await api.requestJSON(RollbackRequest(versionID: versionID),
@@ -1017,10 +1038,14 @@ final class SyncEngine {
                                                                 onProgress: { _ in })
             let wantHash = ContentHasher.normalized(resp.object.contentHash)
             guard ContentHasher.normalized(result.hash) == wantHash else {
-                return .failed("回滚后下载内容校验不一致，本地未换成旧版本")
+                return .failed(RestoreError(what: "恢复后的内容校验不一致",
+                                            impact: "本地文件未替换，仍是恢复前的内容",
+                                            next: "可重新点一次「恢复」；反复出现请导出诊断日志反馈"))
             }
             guard result.size == resp.object.size else {
-                return .failed("回滚后下载大小与服务端不一致，本地未换成旧版本")
+                return .failed(RestoreError(what: "恢复后的大小与服务器不一致",
+                                            impact: "本地文件未替换，仍是恢复前的内容",
+                                            next: "可重新点一次「恢复」；反复出现请导出诊断日志反馈"))
             }
             try await SyncStore.perform(ctx) { ctx in
                 try SyncStore.commitRollbackSuccess(fileID: fileID,
@@ -1031,11 +1056,56 @@ final class SyncEngine {
                                                     in: ctx)
             }
             await syncIfNeeded()
-            return .ok
+            return .ok(previousVersionID: resp.previousVersionID)
         } catch APIClientError.http(let err, 404) {
-            return .versionMissing(err.message)
+            return .versionMissing(RestoreError(what: "该时间点已超出保留范围，服务器上已取不回",
+                                                impact: "版本没有变化，本地文件不受影响",
+                                                next: "请在版本列表里另选一个仍显示的时间点"))
         } catch {
-            return .failed(describe(error: error, statusCode: nil))
+            return .failed(RestoreError(what: describe(error: error, statusCode: nil),
+                                        impact: "版本没有变化，本地文件不受影响",
+                                        next: "请检查网络或服务器状态后重试"))
+        }
+    }
+
+    /// 撤销一次恢复：回滚到 previous_version_id（契约 §4.4.2 第 7 条，服务端对恢复前
+    /// 检查点固定 7 天，撤销总是可达；客户端窗口 30 分钟由 UI 控制入口）。
+    /// overridingNewWrites=false 时先核对当前版本：恢复之后若有新存档写入
+    /// （current_version_id 变化），返回 .newWrites，由 UI 二次确认后传 true 重试。
+    func undoRollback(fileID: UUID,
+                      previousVersionID: String,
+                      expectedCurrentVersionID: String?,
+                      overridingNewWrites: Bool) async -> UndoOutcome {
+        if !overridingNewWrites, let expected = expectedCurrentVersionID {
+            let versions = await fetchVersions(fileID: fileID)
+            if case .loaded(let history) = versions,
+               let current = history.currentVersionID, current != expected {
+                return .newWrites
+            }
+        }
+        let result = await rollbackVersion(fileID: fileID, versionID: previousVersionID)
+        switch result {
+        case .ok: return .ok
+        case .versionMissing(let e): return .versionMissing(e)
+        case .failed(let e): return .failed(e)
+        }
+    }
+
+    /// 设备 ID → 显示名（版本时间线「来自 设备名」用）；失败返回空表，UI 回退类型文案。
+    func deviceNameMap() async -> [String: String] {
+        guard api.config != nil, api.tokenProvider?() != nil else { return [:] }
+        do {
+            let resp = try await api.requestJSON(expect: DevicesResponse.self,
+                                                 path: APIEndpoints.devices,
+                                                 method: "GET",
+                                                 token: true)
+            var map: [String: String] = [:]
+            for device in resp.devices where !device.revoked {
+                map[device.id] = device.displayName
+            }
+            return map
+        } catch {
+            return [:]
         }
     }
 
