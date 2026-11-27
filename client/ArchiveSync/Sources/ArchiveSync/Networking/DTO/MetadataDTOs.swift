@@ -229,10 +229,14 @@ struct RollbackRequest: Codable {
 struct RollbackResponse: Codable {
     let object: ObjectView
     let restoredFrom: String
+    /// 恢复前的当前版本 ID（P0-3.1）：客户端持它做「撤销」——再回滚到该版本即可。
+    /// 旧服务端缺失时为 nil，客户端不提供撤销入口（banner 仍显示恢复成功）。
+    let previousVersionID: String?
 
     enum CodingKeys: String, CodingKey {
         case object
         case restoredFrom = "restored_from"
+        case previousVersionID = "previous_version_id"
     }
 }
 
