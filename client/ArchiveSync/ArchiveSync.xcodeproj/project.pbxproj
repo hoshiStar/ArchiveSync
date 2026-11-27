@@ -23,6 +23,7 @@
 		BBBBBBBB000000000000000B /* TransferCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000000B /* TransferCoordinator.swift */; };
 		BBBBBBBB000000000000000C /* ConflictDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000000C /* ConflictDetailView.swift */; };
 		BBBBBBBB000000000000000D /* FileDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000000D /* FileDetailView.swift */; };
+		BBBBBBBB0000000000000026 /* VersionLabels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000026 /* VersionLabels.swift */; };
 		BBBBBBBB000000000000000E /* FilesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000000E /* FilesView.swift */; };
 		BBBBBBBB000000000000000F /* FilesViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000000F /* FilesViewModel.swift */; };
 		BBBBBBBB0000000000000010 /* FolderSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000010 /* FolderSettingsView.swift */; };
@@ -67,6 +68,7 @@
 		AAAAAAAA000000000000000B /* TransferCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferCoordinator.swift; sourceTree = "<group>"; };
 		AAAAAAAA000000000000000C /* ConflictDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConflictDetailView.swift; sourceTree = "<group>"; };
 		AAAAAAAA000000000000000D /* FileDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileDetailView.swift; sourceTree = "<group>"; };
+		AAAAAAAA0000000000000026 /* VersionLabels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VersionLabels.swift; sourceTree = "<group>"; };
 		AAAAAAAA000000000000000E /* FilesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesView.swift; sourceTree = "<group>"; };
 		AAAAAAAA000000000000000F /* FilesViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesViewModel.swift; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000010 /* FolderSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderSettingsView.swift; sourceTree = "<group>"; };
@@ -211,6 +213,7 @@
 			children = (
 				AAAAAAAA000000000000000C /* ConflictDetailView.swift */,
 				AAAAAAAA000000000000000D /* FileDetailView.swift */,
+				AAAAAAAA0000000000000026 /* VersionLabels.swift */,
 				AAAAAAAA000000000000000E /* FilesView.swift */,
 				AAAAAAAA000000000000000F /* FilesViewModel.swift */,
 				AAAAAAAA0000000000000010 /* FolderSettingsView.swift */,
@@ -387,6 +390,7 @@
 				BBBBBBBB000000000000000B /* TransferCoordinator.swift in Sources */,
 				BBBBBBBB000000000000000C /* ConflictDetailView.swift in Sources */,
 				BBBBBBBB000000000000000D /* FileDetailView.swift in Sources */,
+				BBBBBBBB0000000000000026 /* VersionLabels.swift in Sources */,
 				BBBBBBBB000000000000000E /* FilesView.swift in Sources */,
 				BBBBBBBB000000000000000F /* FilesViewModel.swift in Sources */,
 				BBBBBBBB0000000000000010 /* FolderSettingsView.swift in Sources */,
