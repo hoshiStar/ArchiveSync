@@ -90,24 +90,55 @@ Windows 交叉编译：`GOOS=windows GOARCH=amd64 go build -o archivesync-agent.
 archivesync-agent run      -config config.json                       # 常驻
 archivesync-agent once     -config config.json                       # 跑一轮（计划任务/排障）
 archivesync-agent history  -config config.json -target eldenring -path slot1.sav
-archivesync-agent rollback -config config.json -target eldenring -path slot1.sav -version ver_xxx
+archivesync-agent rollback -config config.json -target eldenring -path slot1.sav -version ver_xxx [--force]
 ```
 
-`history` 输出：
+`history` 输出（P0-3.3 人话化：列顺序为时间（本地 + 相对）、类型、设备、大小、
+版本 ID（最后一列），`ver_` 不再第一列；整表按终端显示宽度对齐，80 列终端不折行）：
 
 ```
-对象 obj_acb5a2b2c949d9f1d222cfd3（当前版本 ver_6b2d236c51a124388ec7724b，保留上限 5 个）
+对象 obj_acb5a2b2c949d9f1d222cfd3
+当前 ver_6b2d236c51a124388ec7724b · 保留上限 5 个
 
-版本ID                          大小    内容哈希          创建时间                  当前
-ver_6b2d236c51a124388ec7724b  41 B  3937819eac56  2026-11-24T12:49:33Z  ← current
+时间                  类型      设备        大小       版本ID
+11-28 20:14·3分钟前   当前      dev_012345  41 B      ver_6b2d236c51a124388ec7724b
+11-28 19:02·1小时前   已固定    dev_012345  41 B      ver_5b2d236c51a124388ec7724b
+11-28 10:31·9小时前   检查点    dev_012345  41 B      ver_4b2d236c51a124388ec7724b
+11-27 09:00·更早      恢复前    -           40 B      ver_3b2d236c51a124388ec7724b
 ```
 
-`rollback` 是三件事，缺一不可：
+列说明：
 
+- **时间**：本地时间（`MM-dd HH:mm`）+ 相对时间（刚刚 / N分钟前 / N小时前 / N天前 / 更早）。
+- **类型**：按术语表映射，不亮内部枚举——`当前`、`最近`、`检查点`（10 分钟/小时/日桶）、
+  `已固定`（手动 pin 或固定未过期）、`恢复前`（pre_restore）；不认识的 kind 显示
+  `历史`，不崩溃。
+- **设备**：产生该版本的设备短 ID（`dev_` + 6 位）；旧数据无设备信息时显示 `-`。
+- **版本 ID**：完整 `ver_...` 在最后一列，直接复制给 `rollback -version` 用。
+
+`rollback` 是四件事，缺一不可：
+
+0. **运行中守卫（P0-3.3）**：先检查目标配置的 `pause_when_running` 进程。命中时
+   默认拒绝，输出单行原因并以非 0 退出码结束，**本地文件一个字节都不动**：
+   `FAILED 游戏进程 eldenring.exe 正在运行，已取消回滚（本地文件未改动；确认游戏已退出后重试，或加 --force 继续）`。
+   确认游戏已退出再跑；确实要带游戏回滚时加 `--force`，输出会显式提示
+   `警告：检测到游戏进程 ... 正在运行，已按 --force 继续回滚`。
 1. `POST /objects/{id}/rollback` 把服务端指针移回旧版本（零传输）；
 2. 下载该版本内容，先写 `.archivesync-part` 再 rename 覆盖本地（原子替换）；
 3. 用 SHA-256 校验落盘内容，并把本地状态更新成该版本——**不更新状态的话，
-   下一轮 agent 会把旧内容当成「本地新变化」再传一遍，把刚回滚的版本顶回去**。
+   下一轮 agent 会把旧内容当成「本地新变化」再传一遍，把刚回滚的版本顶回去**；
+4. **打印撤销命令（P0-3.3）**：服务端在回滚前已把恢复前版本自动固定 7 天
+   （P0-3.1，契约 `previous_version_id`），成功输出最后会给出可直接复制执行的
+   撤销命令：
+
+```
+撤销本次恢复（回到恢复前版本）:
+  archivesync-agent rollback -config <config.json> -target eldenring -path slot1.sav -version ver_<恢复前>
+```
+
+失败约定：`rollback` 的任何失败都输出**单行** `FAILED <原因>`（换行压成空格）、
+退出码非 0，错误细节不吞、不截断——把完整输出贴出来就能定位（同 `once` 的
+FAILED 约定，`Out-Null` 掉输出就只能看到二手现象）。
 
 ## 5. 为什么不会传上半截文件（三道闸）
 
