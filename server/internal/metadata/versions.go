@@ -8,7 +8,11 @@
 //     历史版本，并把 size / content_hash 同步成该版本的值；
 //   - 回滚写一条 changelog op=restore（0001 迁移已允许该取值），客户端靠增量
 //     拉取感知「某对象被回滚了」；
-//   - 幂等：目标版本已经是当前版本时直接返回成功，不重复写 changelog。
+//   - 幂等：目标版本已经是当前版本时直接返回成功，不重复写 changelog；
+//   - 恢复前固定（P0-3.1）：移动指针前把原 current 在同一事务内标记为
+//     pre_restore 检查点（pinned=1、pin_expires_at=now+7 天），客户端拿
+//     返回的 previous_version_id 做「撤销」；已在保护期内的固定不重复、
+//     不刷新，手动永久固定不降级。
 //
 // 与 POST /api/v1/objects/{id}/restore 的区别：那个是「把对象从回收站恢复成可见」，
 // 只清 tombstoned_at、不动内容；本文件是「把内容指回某个历史版本」，两者语义正交，
@@ -35,6 +39,10 @@ const (
 	MaxVersionListLimit     = 200
 )
 
+// PreRestorePinTTL 是恢复前检查点的保护窗口（任务卡 P0-3.1：7 天）。
+// 窗口内该版本不参与裁剪，撤销（回滚到 previous_version_id）总是可用。
+const PreRestorePinTTL = 7 * 24 * time.Hour
+
 // 本文件的哨兵错误。API 层靠 errors.Is 映射状态码，不要用字符串比对。
 var (
 	// ErrVersionNotFound 表示版本不存在，或已被版本裁剪（prune）丢弃。
@@ -57,20 +65,29 @@ func clampVersionLimit(limit int) int {
 
 // RestoreVersion 把对象的内容指回某个历史版本，并写一条 op=restore 变更。
 //
-// 三条约束：
+// 四条约束：
 //  1. 版本必须属于该对象——只按 version_id 查会让 A 对象指向 B 对象的版本；
 //  2. 不新增版本行、不动存储文件，回滚是「指针移动」，因此零传输；
-//  3. 对象在回收站时拒绝：回滚内容不该顺带把对象复活，那是 restore 端点的事。
+//  3. 对象在回收站时拒绝：回滚内容不该顺带把对象复活，那是 restore 端点的事；
+//  4. 恢复前固定（P0-3.1）：移动 current_version_id 前，先把原 current 标记为
+//     pinned=1、pin_expires_at=at+7 天、checkpoint_kind=pre_restore——整个动作
+//     与指针移动在同一个事务里，任何一步失败全部回滚，不会留下半截固定。
+//     已在保护期内的固定（手动或恢复前）不重复、不刷新到期；已过期的
+//     pre_restore 在再次恢复时获得新的保护窗。
+//
+// 第二个返回值是恢复前的 current_version_id（previous_version_id），客户端
+// 拿它做「撤销」：再调一次本方法指回该版本即可，服务端靠 pin 保证它在
+// 保护期内未被裁剪。目标版本已是当前版本（幂等）时与目标版本相同。
 //
 // 幂等：目标版本已是当前版本时不写 changelog（重复调用不制造变更噪音）。
 func (d *DB) RestoreVersion(
 	ctx context.Context, userID, objectID, versionID, deviceID string, at time.Time,
-) (Object, error) {
+) (Object, string, error) {
 	if strings.TrimSpace(objectID) == "" {
-		return Object{}, fmt.Errorf("%w: 对象 ID 不能为空", ErrInvalidInput)
+		return Object{}, "", fmt.Errorf("%w: 对象 ID 不能为空", ErrInvalidInput)
 	}
 	if strings.TrimSpace(versionID) == "" {
-		return Object{}, fmt.Errorf("%w: 版本 ID 不能为空", ErrInvalidInput)
+		return Object{}, "", fmt.Errorf("%w: 版本 ID 不能为空", ErrInvalidInput)
 	}
 	if at.IsZero() {
 		at = time.Now()
@@ -78,24 +95,46 @@ func (d *DB) RestoreVersion(
 
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		return Object{}, fmt.Errorf("metadata: 开启回滚事务失败: %w", err)
+		return Object{}, "", fmt.Errorf("metadata: 开启回滚事务失败: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	obj, err := getObjectTx(ctx, tx, userID, objectID)
 	if err != nil {
-		return Object{}, err
+		return Object{}, "", err
 	}
 	if obj.Tombstoned() {
-		return Object{}, ErrObjectTombstoned
+		return Object{}, "", ErrObjectTombstoned
 	}
 	if obj.CurrentVersionID == versionID {
-		return obj, nil // 已经是这个版本：幂等返回，不写 changelog
+		return obj, obj.CurrentVersionID, nil // 已经是这个版本：幂等返回，不写 changelog
 	}
 
 	target, err := versionOfObjectTx(ctx, tx, objectID, versionID)
 	if err != nil {
-		return Object{}, err
+		return Object{}, "", err
+	}
+
+	// 恢复前固定（P0-3.1）：先固定原 current，再移动指针；同一事务，失败全回滚。
+	prevID := obj.CurrentVersionID
+	prev, err := versionOfObjectTx(ctx, tx, objectID, prevID)
+	if err != nil {
+		return Object{}, "", fmt.Errorf("metadata: 读取恢复前版本失败: %w", err)
+	}
+	if !pinActive(prev, at) {
+		expires := at.Add(PreRestorePinTTL)
+		const pinQ = `UPDATE object_versions
+		              SET pinned = 1, pin_expires_at = ?, checkpoint_kind = ?
+		              WHERE id = ?`
+		if _, err := tx.ExecContext(ctx, pinQ,
+			expires.UnixMilli(), versioning.CheckpointPreRestore, prevID,
+		); err != nil {
+			return Object{}, "", fmt.Errorf("metadata: 写恢复前固定失败: %w", err)
+		}
+		// 与手动固定同一口径：固定动作记一条 version 变更，可追溯谁在何时固定。
+		if err := insertChange(ctx, tx, userID, EntityVersion, prevID, OpUpdate, prevID, deviceID, at); err != nil {
+			return Object{}, "", err
+		}
 	}
 
 	const q = `UPDATE objects
@@ -104,11 +143,11 @@ func (d *DB) RestoreVersion(
 	if _, err := tx.ExecContext(ctx, q,
 		target.ID, target.Size, target.ContentHash, at.UnixMilli(), objectID, userID,
 	); err != nil {
-		return Object{}, fmt.Errorf("metadata: 回滚版本失败: %w", err)
+		return Object{}, "", fmt.Errorf("metadata: 回滚版本失败: %w", err)
 	}
 
 	if err := insertChange(ctx, tx, userID, EntityObject, objectID, OpRestore, versionID, deviceID, at); err != nil {
-		return Object{}, err
+		return Object{}, "", err
 	}
 
 	obj.CurrentVersionID = target.ID
@@ -117,9 +156,18 @@ func (d *DB) RestoreVersion(
 	obj.UpdatedAt = at
 
 	if err := tx.Commit(); err != nil {
-		return Object{}, fmt.Errorf("metadata: 提交回滚失败: %w", err)
+		return Object{}, "", fmt.Errorf("metadata: 提交回滚失败: %w", err)
 	}
-	return obj, nil
+	return obj, prevID, nil
+}
+
+// pinActive 判断版本当前是否处于未过期的固定状态（手动或恢复前）：
+// pinned 且（永久，或到期时刻尚未过去）。零值 PinExpiresAt 表示永久。
+func pinActive(v ObjectVersion, now time.Time) bool {
+	if !v.Pinned {
+		return false
+	}
+	return v.PinExpiresAt.IsZero() || v.PinExpiresAt.After(now)
 }
 
 // versionOfObjectTx 在事务内读某对象的指定版本；不属于该对象按「版本不存在」处理。

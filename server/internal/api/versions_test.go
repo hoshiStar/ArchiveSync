@@ -167,3 +167,82 @@ func TestRollbackObjectHTTP(t *testing.T) {
 		t.Fatalf("墓碑对象回滚错误码 = %q，期望 object_tombstoned", got)
 	}
 }
+
+// TestRollbackResponsePreviousVersionID 验证 P0-3.1：回滚响应带 previous_version_id
+// （恢复前的 current），撤销 = 再回滚到它，内容哈希与恢复前一致；旧客户端依赖的
+// restored_from 字段保留不变。
+func TestRollbackResponsePreviousVersionID(t *testing.T) {
+	ts := newMetadataTestServer(t)
+	token, _ := ts.pairDevice(t, "SteamDeck", "macOS 15")
+
+	ids := seedObjectVersions(t, ts, token, "obj_undo", 3)
+
+	// 恢复到第一版：previous_version_id 指向恢复前的 current（第三版）。
+	code, body, raw := ts.doJSON(t, http.MethodPost, "/api/v1/objects/obj_undo/rollback",
+		map[string]any{"version_id": ids[0]}, token)
+	if code != http.StatusOK {
+		t.Fatalf("回滚状态码 = %d，期望 200（响应 %q）", code, raw)
+	}
+	if got, _ := body["restored_from"].(string); got != ids[0] {
+		t.Errorf("restored_from = %q，期望 %q（旧客户端兼容字段保留）", got, ids[0])
+	}
+	if got, _ := body["previous_version_id"].(string); got != ids[2] {
+		t.Fatalf("previous_version_id = %q，期望 %q", got, ids[2])
+	}
+
+	// 恢复前的检查点在版本列表里已被固定为 pre_restore。
+	_, vbody, _ := ts.doJSON(t, http.MethodGet, "/api/v1/objects/obj_undo/versions", nil, token)
+	for _, av := range vbody["versions"].([]any) {
+		v, _ := av.(map[string]any)
+		if id, _ := v["id"].(string); id == ids[2] {
+			if pinned, _ := v["pinned"].(bool); !pinned {
+				t.Error("恢复前版本 pinned = false，期望 true")
+			}
+			if kind, _ := v["checkpoint_kind"].(string); kind != "pre_restore" {
+				t.Errorf("恢复前版本 checkpoint_kind = %q，期望 pre_restore", kind)
+			}
+		}
+	}
+
+	// 撤销 = 再回滚到 previous_version_id：内容哈希回到恢复前水平。
+	code, body, raw = ts.doJSON(t, http.MethodPost, "/api/v1/objects/obj_undo/rollback",
+		map[string]any{"version_id": ids[2]}, token)
+	if code != http.StatusOK {
+		t.Fatalf("撤销状态码 = %d，期望 200（响应 %q）", code, raw)
+	}
+	if got, _ := body["previous_version_id"].(string); got != ids[0] {
+		t.Errorf("撤销后 previous_version_id = %q，期望 %q", got, ids[0])
+	}
+	obj, _ := body["object"].(map[string]any)
+	if got, _ := obj["content_hash"].(string); got != "sha256:seed-obj_undo-v2" {
+		t.Errorf("撤销后 content_hash = %q，期望恢复前的 %q", got, "sha256:seed-obj_undo-v2")
+	}
+	if got, _ := obj["current_version_id"].(string); got != ids[2] {
+		t.Errorf("撤销后 current_version_id = %q，期望 %q", got, ids[2])
+	}
+
+	// 幂等：目标已是当前版本时 previous_version_id 与 restored_from 相同。
+	code, body, _ = ts.doJSON(t, http.MethodPost, "/api/v1/objects/obj_undo/rollback",
+		map[string]any{"version_id": ids[2]}, token)
+	if code != http.StatusOK {
+		t.Fatalf("幂等恢复状态码 = %d，期望 200", code)
+	}
+	if got, _ := body["previous_version_id"].(string); got != ids[2] {
+		t.Errorf("幂等恢复 previous_version_id = %q，期望与 restored_from 相同 %q", got, ids[2])
+	}
+
+	// 失败路径无 pin 副作用：回滚不存在的版本后，列表里不应出现任何 pinned。
+	if code, _, _ := ts.doJSON(t, http.MethodPost, "/api/v1/objects/obj_undo/rollback",
+		map[string]any{"version_id": "ver_missing"}, token); code != http.StatusNotFound {
+		t.Fatalf("不存在版本状态码 = %d，期望 404", code)
+	}
+	_, vbody, _ = ts.doJSON(t, http.MethodGet, "/api/v1/objects/obj_undo/versions", nil, token)
+	for _, av := range vbody["versions"].([]any) {
+		v, _ := av.(map[string]any)
+		if id, _ := v["id"].(string); id == ids[1] {
+			if pinned, _ := v["pinned"].(bool); pinned {
+				t.Errorf("未参与恢复的版本 %s 不应被固定", id)
+			}
+		}
+	}
+}

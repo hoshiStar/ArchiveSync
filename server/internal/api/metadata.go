@@ -58,7 +58,9 @@ type MetadataService interface {
 	// ListVersions 按创建时间倒序返回某对象的历史版本（回滚候选）。
 	ListVersions(ctx context.Context, userID, objectID string, limit int) ([]metadata.ObjectVersion, error)
 	// RestoreVersion 把对象内容指回某个历史版本，并写一条 op=restore 变更。
-	RestoreVersion(ctx context.Context, userID, objectID, versionID, deviceID string, at time.Time) (metadata.Object, error)
+	// 第二个返回值是恢复前的 current_version_id（previous_version_id），
+	// 客户端拿它做「撤销」；目标已是当前版本（幂等）时与目标版本相同。
+	RestoreVersion(ctx context.Context, userID, objectID, versionID, deviceID string, at time.Time) (metadata.Object, string, error)
 	// GetFolder 按 ID 读文件夹（版本列表的 retention 概要从对象反查目录策略）。
 	GetFolder(ctx context.Context, userID, id string) (metadata.Folder, error)
 	// PinVersion 手动固定 / 取消固定一个版本，并记录设备与时间。
