@@ -23,8 +23,53 @@ var stateColor = map[State]color.RGBA{
 	StateError:   {R: 0xFF, G: 0x45, B: 0x3A, A: 0xFF},
 }
 
+// badgeOrange 是接力提示点的橙色（任务卡 P0-4.2：托盘图标叠橙色点）。
+var badgeOrange = color.RGBA{R: 0xFF, G: 0x8C, B: 0x1A, A: 0xFF}
+
+// 橙点位置：右下角 (24, 24)，深色描边保证在浅色任务栏上也可辨。
+const (
+	badgeCenterX = 24
+	badgeCenterY = 24
+)
+
 // IconPNG 生成某状态的菜单栏 PNG（macOS 用）。
 func IconPNG(s State) []byte {
+	return encodePNG(drawStateIcon(s))
+}
+
+// IconPNGBadged 在状态图标右下角叠加橙色接力提示点（P0-4.2 第 1 条：
+// 接力待处置时托盘图标叠橙色点）。主盘颜色不变，橙色只做叠加。
+func IconPNGBadged(s State) []byte {
+	img := drawStateIcon(s)
+	cx, cy := float64(badgeCenterX)-0.5, float64(badgeCenterY)-0.5
+	outerR, innerR := 6.0, 4.5
+	for y := 0; y < iconSize; y++ {
+		for x := 0; x < iconSize; x++ {
+			d2 := (float64(x)-cx)*(float64(x)-cx) + (float64(y)-cy)*(float64(y)-cy)
+			switch {
+			case d2 <= innerR*innerR:
+				img.Set(x, y, badgeOrange)
+			case d2 <= outerR*outerR:
+				img.Set(x, y, color.RGBA{R: 0x2A, G: 0x2A, B: 0x2A, A: 0xFF})
+			}
+		}
+	}
+	return encodePNG(img)
+}
+
+// IconICO 把 IconPNG 包进单张 32x32 的 ICO 容器（Windows 通知区用，
+// systray 在 Windows 上要求 .ico 或内嵌 PNG 的 ICO）。
+func IconICO(s State) []byte {
+	return pngToICO(IconPNG(s))
+}
+
+// IconICOBadged 把 IconPNGBadged 包进单张 ICO（Windows 通知区接力提示用）。
+func IconICOBadged(s State) []byte {
+	return pngToICO(IconPNGBadged(s))
+}
+
+// drawStateIcon 画出某状态的基础图标（主盘 + 深色圆环）。
+func drawStateIcon(s State) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, iconSize, iconSize))
 	ring := color.RGBA{R: 0x2A, G: 0x2A, B: 0x2A, A: 0xFF}
 	main, ok := stateColor[s]
@@ -44,6 +89,11 @@ func IconPNG(s State) []byte {
 			}
 		}
 	}
+	return img
+}
+
+// encodePNG 编码内存图像；失败返回空，调用方回退上一张图标。
+func encodePNG(img *image.RGBA) []byte {
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		// 内存图像编码不会失败；万一失败返回空，调用方回退上一张图标。
@@ -52,10 +102,8 @@ func IconPNG(s State) []byte {
 	return buf.Bytes()
 }
 
-// IconICO 把 IconPNG 包进单张 32x32 的 ICO 容器（Windows 通知区用，
-// systray 在 Windows 上要求 .ico 或内嵌 PNG 的 ICO）。
-func IconICO(s State) []byte {
-	pngData := IconPNG(s)
+// pngToICO 把 PNG 数据包进单张 32x32 的 ICO 容器。
+func pngToICO(pngData []byte) []byte {
 	if len(pngData) == 0 {
 		return nil
 	}

@@ -49,6 +49,9 @@ type ConflictInfo struct {
 	RemoteCreatedAt string
 	RemoteSize      int64
 	DetectedAt      time.Time
+	// LocalSyncedAt 是本机文件记录里最近一次同步成功的时间（P0-4.2 托盘卡片
+	// 的「本机是 HH:mm 的版本」数据源）；本机从未备份过该文件时为零值。
+	LocalSyncedAt time.Time
 }
 
 // ListConflicts 列出所有待处置接力，按目标 ID + 相对路径排序，输出稳定。
@@ -69,6 +72,10 @@ func (s *Syncer) ListConflicts() []ConflictInfo {
 			}
 			if t != nil {
 				info.LocalPath = localPathFor(*t, rel)
+			}
+			// 本机版本时间从文件记录取（托盘卡片用；P0-4.2）。
+			if f, ok := rec.Files[rel]; ok && f.SyncedAt != 0 {
+				info.LocalSyncedAt = time.UnixMilli(f.SyncedAt)
 			}
 			out = append(out, info)
 		}

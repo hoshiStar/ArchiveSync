@@ -91,6 +91,7 @@ func main() {
 	var syncCancel context.CancelFunc
 	var syncWake func()
 	var syncCfg *agent.Config
+	var syncerCur *agent.Syncer
 
 	syncAvailable := func() bool {
 		syncMu.Lock()
@@ -133,6 +134,7 @@ func main() {
 		syncCancel = sCancel
 		syncWake = syncer.WakeNow
 		syncCfg = cfg
+		syncerCur = syncer
 		go func() {
 			if err := syncer.Run(sctx); err != nil {
 				logger.Printf("同步循环退出: %v", err)
@@ -156,13 +158,49 @@ func main() {
 	c.WakeNow = wake
 	c.GameRunning = gameRunning
 
+	// ---- 接力提示与三种处置（P0-4.2）----
+	// 卡片列表与处置动作接当前同步循环；同步循环随配置重载重建，
+	// 用闭包在调用时取当前实例。
+	listConflicts := func() []agent.ConflictInfo {
+		syncMu.Lock()
+		s := syncerCur
+		syncMu.Unlock()
+		if s == nil {
+			return nil
+		}
+		return s.ListConflicts()
+	}
+	resolveByPath := func(ctx context.Context, targetID, rel, keep string) error {
+		syncMu.Lock()
+		s := syncerCur
+		syncMu.Unlock()
+		if s == nil {
+			return fmt.Errorf("同步循环未就绪，处置暂不可用")
+		}
+		_, err := s.ResolvePendingByPath(ctx, targetID, rel, keep)
+		return err
+	}
+	handoff := tray.NewHandoffPrompter(tray.HandoffOptions{
+		StateDir: stateDir,
+		List:     listConflicts,
+		Resolve:  resolveByPath,
+	})
+
 	startSync()
 
 	// ---- 本地 Web 设置页（127.0.0.1 随机端口 + 一次性 token）----
 	// 不依赖配置有效性：配置损坏时它就是修复入口。
 	ws := web.New(web.Options{
-		ConfigPath: *cfgPath,
-		Platform:   runtime.GOOS,
+		ConfigPath:    *cfgPath,
+		Platform:      runtime.GOOS,
+		HandoffCards:  handoff.Cards,
+		HandoffChoose: handoff.Choose,
+		HandoffIgnore: func(targetID, rel string) {
+			// 落盘失败只记日志：静默丢失最多多提醒一次，不阻断页面操作。
+			if err := handoff.Ignore(targetID, rel); err != nil {
+				logger.Printf("忽略接力写盘失败: %v", err)
+			}
+		},
 		OnConfigSaved: func(cfg *agent.Config) {
 			logger.Printf("设置页写入新配置（%d 个目标），重载同步循环", len(cfg.Targets))
 			startSync()
@@ -172,6 +210,26 @@ func main() {
 		logger.Printf("本地设置页启动失败（菜单「打开设置」将不可用）: %v", err)
 	} else {
 		defer ws.Close()
+	}
+	openHandoff := func() {
+		if err := openPath(ws.HandoffURL()); err != nil {
+			logger.Printf("打开接力处置页失败: %v", err)
+		}
+	}
+	// 接力刚出现且游戏未在运行时自动打开处置页（游戏运行中不弹模态，
+	// 只靠托盘橙色点提示；门控在 Controller.OnAgentStatus 里完成）。
+	c.OnHandoffPrompt = openHandoff
+
+	// iconFor 选状态图标：接力待处置时叠加橙色点（P0-4.2 第 1 条），
+	// 否则用纯状态色。
+	iconFor := func(s tray.State) []byte {
+		if c.HandoffPending() {
+			if runtime.GOOS == "windows" {
+				return tray.IconICOBadged(s)
+			}
+			return tray.IconPNGBadged(s)
+		}
+		return iconData(s)
 	}
 
 	// 巡检：暂停到期自动解除并补传；「暂停到游戏退出」靠游戏进程反馈解除。
@@ -243,6 +301,7 @@ func main() {
 			// 保持占位并在日志留痕，待后续卡补页面。
 			logger.Printf("查看历史：历史浏览页待后续任务卡实现")
 		})
+		onClick(menus[tray.MenuViewHandoff], openHandoff)
 		onClick(menus[tray.MenuOpenLog], func() {
 			if err := openPath(logFile); err != nil {
 				logger.Printf("打开日志失败: %v", err)
@@ -251,7 +310,7 @@ func main() {
 		onClick(menus[tray.MenuQuit], func() { systray.Quit() })
 
 		c.SetStateHook(func(s tray.State, detail string) {
-			systray.SetIcon(iconData(s))
+			systray.SetIcon(iconFor(s))
 			systray.SetTooltip(tipFor(s, detail))
 			if !syncAvailable() {
 				return
@@ -269,7 +328,7 @@ func main() {
 
 		// 初始图标/提示：NewController 已把持久化暂停算进状态机。
 		st, detail := c.Machine().Current()
-		systray.SetIcon(iconData(st))
+		systray.SetIcon(iconFor(st))
 		systray.SetTooltip(tipFor(st, detail))
 	}
 

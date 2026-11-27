@@ -598,6 +598,14 @@ func TestListConflicts(t *testing.T) {
 	st.PutTarget("er", *rec)
 	// 第二个目标没有 pending，不应出现在列表里。
 	st.PutTarget("docs", TargetRecord{Files: map[string]FileRecord{}})
+	// 本机版本时间（P0-4.2 卡片文案「本机是 19:30 的版本」的数据源）。
+	rec = st.Target("er")
+	rec.Files["ER0000.sl2"] = FileRecord{
+		ObjectID:  "obj_1",
+		VersionID: verA1,
+		SyncedAt:  NowMillis(time.Date(2026, 11, 27, 19, 30, 0, 0, time.UTC)),
+	}
+	st.PutTarget("er", *rec)
 
 	s := handoffSyncer(t, newHandoffServer(t), st, &bytes.Buffer{})
 	got := s.ListConflicts()
@@ -613,6 +621,9 @@ func TestListConflicts(t *testing.T) {
 	}
 	if c.DetectedAt.IsZero() {
 		t.Error("DetectedAt 未解析")
+	}
+	if c.LocalSyncedAt.IsZero() || c.LocalSyncedAt.UTC().Hour() != 19 || c.LocalSyncedAt.UTC().Minute() != 30 {
+		t.Errorf("LocalSyncedAt = %v, 期望 2026-11-27 19:30", c.LocalSyncedAt)
 	}
 }
 

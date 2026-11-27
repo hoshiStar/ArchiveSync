@@ -15,6 +15,7 @@ import (
 
 	"archivesync/server/internal/agent"
 	"archivesync/server/internal/discover"
+	"archivesync/server/internal/tray"
 )
 
 // sessionCookie 是入口 token 兑换后的本地会话 cookie。
@@ -34,6 +35,13 @@ type Options struct {
 	// OnConfigSaved 在向导成功写盘后回调，托盘据此重载配置与同步循环
 	//（GUI → config.json → 托盘状态机的双向同步闭环）。
 	OnConfigSaved func(cfg *agent.Config)
+	// 接力处置页（P0-4.2）：卡片列表与处置动作由托盘侧注入
+	//（接 internal/tray.HandoffPrompter），页面只做展示与回传。
+	// HandoffCards 返回当前待处置卡片；HandoffChoose 执行三选一处置；
+	// HandoffIgnore 忽略一条接力（24 小时不再自动弹出）。nil 时页面显示空。
+	HandoffCards  func() []tray.HandoffCardView
+	HandoffChoose func(ctx context.Context, targetID, rel, keep string) error
+	HandoffIgnore func(targetID, rel string)
 }
 
 // wizardSession 是一次「打开设置」的会话：入口 token 兑换后建立，
@@ -70,7 +78,11 @@ func New(opts Options) *Server {
 	}
 	s.mux = http.NewServeMux()
 	s.mux.HandleFunc("GET /{$}", s.handlePage)
+	s.mux.HandleFunc("GET /handoff", s.handleHandoffPage)
 	s.mux.HandleFunc("GET /api/state", s.handleState)
+	s.mux.HandleFunc("GET /api/handoff", s.handleHandoffList)
+	s.mux.HandleFunc("POST /api/handoff/choose", s.handleHandoffChoose)
+	s.mux.HandleFunc("POST /api/handoff/ignore", s.handleHandoffIgnore)
 	s.mux.HandleFunc("POST /api/scan", s.handleScan)
 	s.mux.HandleFunc("POST /api/connect", s.handleConnect)
 	s.mux.HandleFunc("POST /api/submit", s.handleSubmit)

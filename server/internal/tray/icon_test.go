@@ -77,6 +77,48 @@ func TestIconBytesByPlatform(t *testing.T) {
 	}
 }
 
+func TestIconPNGBadged_OrangeDotOverlay(t *testing.T) {
+	// P0-4.2：接力待处置时托盘图标叠橙色点。
+	base, err := png.Decode(bytes.NewReader(IconPNG(StateIdle)))
+	if err != nil {
+		t.Fatalf("基础图标解码失败: %v", err)
+	}
+	raw := IconPNGBadged(StateIdle)
+	if len(raw) == 0 {
+		t.Fatal("橙点图标为空")
+	}
+	if bytes.Equal(raw, IconPNG(StateIdle)) {
+		t.Fatal("橙点图标应与基础图标不同")
+	}
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("橙点图标解码失败: %v", err)
+	}
+	if img.Bounds().Dx() != iconSize || img.Bounds().Dy() != iconSize {
+		t.Fatalf("尺寸 = %dx%d, want %dx%d", img.Bounds().Dx(), img.Bounds().Dy(), iconSize, iconSize)
+	}
+	// 橙点中心是橙色，主盘中心仍是状态色（橙色只叠加，不替换主体）。
+	if got := colorAt(img, badgeCenterX, badgeCenterY); got != (colorRGB{uint32(badgeOrange.R), uint32(badgeOrange.G), uint32(badgeOrange.B)}) {
+		t.Errorf("橙点中心颜色 = %v, want %v", got, badgeOrange)
+	}
+	if got := colorAt(img, iconSize/2, iconSize/2); got != colorAt(base, iconSize/2, iconSize/2) {
+		t.Errorf("主盘中心颜色被改变: %v != %v", colorAt(img, iconSize/2, iconSize/2), colorAt(base, iconSize/2, iconSize/2))
+	}
+}
+
+func TestIconICOBadged(t *testing.T) {
+	raw := IconICOBadged(StateError)
+	if len(raw) < 22+8 {
+		t.Fatalf("ICO 太短: %d 字节", len(raw))
+	}
+	if raw[2] != 1 || raw[3] != 0 || raw[4] != 1 || raw[5] != 0 {
+		t.Fatalf("ICO 头不符: type/count = %v/%v", raw[2:4], raw[4:6])
+	}
+	if !bytes.HasPrefix(raw[22:], []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatal("ICO 内嵌数据应为 PNG")
+	}
+}
+
 type colorRGB struct{ r, g, b uint32 }
 
 func colorAt(img image.Image, x, y int) colorRGB {
