@@ -29,8 +29,13 @@ func isTempName(name string) bool {
 }
 
 // ignored 判断文件是否该跳过：临时后缀优先，其次用户配置的 ignore_globs。
+// P0-4.1：resolve --keep both 生成的 <原名>.local-backup-<时间> 是本地留证据的
+// 副本，不进同步（否则下轮会被当新文件再传一份到云端）。
 func ignored(t Target, name string) bool {
 	if isTempName(name) {
+		return true
+	}
+	if strings.Contains(name, localBackupMarker) {
 		return true
 	}
 	for _, g := range t.IgnoreGlobs {

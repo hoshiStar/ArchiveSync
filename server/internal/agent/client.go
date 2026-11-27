@@ -214,8 +214,12 @@ type ObjectMeta struct {
 	LogicalPath      string `json:"logical_path"`
 	Name             string `json:"name"`
 	CurrentVersionID string `json:"current_version_id"`
-	Size             int64  `json:"size"`
-	ContentHash      string `json:"content_hash"`
+	// CurrentVersionDeviceID 是当前版本的上传设备（P0-4.1，服务端下发）。
+	// 冲突分级拿它与本机 device_id 比对；空表示服务端未回查到（旧数据），
+	// 此时回退到原有 lww 行为。
+	CurrentVersionDeviceID string `json:"current_version_device_id"`
+	Size                   int64  `json:"size"`
+	ContentHash            string `json:"content_hash"`
 }
 
 // GetObject 读单个对象元数据（含 current_version_id，冲突重试用它拿新基线）。
@@ -450,6 +454,36 @@ func (c *Client) Rollback(ctx context.Context, objectID, versionID string) (Obje
 		return ObjectMeta{}, "", fmt.Errorf("解析回滚响应失败: %w", err)
 	}
 	return out.Object, out.PreviousVersionID, nil
+}
+
+// Change 是 changelog 的一条变更（agent 只用得到其中几列）。
+type Change struct {
+	Seq        int64  `json:"seq"`
+	EntityType string `json:"entity_type"`
+	EntityID   string `json:"entity_id"`
+	Operation  string `json:"operation"`
+	VersionID  string `json:"version_id,omitempty"`
+	DeviceID   string `json:"device_id,omitempty"`
+	CreatedAt  string `json:"created_at,omitempty"`
+}
+
+// ListChanges 增量拉取变更（P0-4.1 第 5 条：游戏退出后的补传轮次与空闲预取
+// 都要拉一次 changelog，把游标推进到服务端 latest_seq）。since 传当前游标；
+// 返回这批变更与服务端最新 seq。
+func (c *Client) ListChanges(ctx context.Context, since int64) ([]Change, int64, error) {
+	path := "/api/v1/changelog?since=" + strconv.FormatInt(since, 10)
+	var out struct {
+		Changes   []Change `json:"changes"`
+		LatestSeq int64    `json:"latest_seq"`
+	}
+	_, raw, err := c.doRetry(ctx, http.MethodGet, path, nil, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, 0, fmt.Errorf("解析变更响应失败: %w", err)
+	}
+	return out.Changes, out.LatestSeq, nil
 }
 
 // Download 把对象当前版本内容写到 dest（先写 .part 再 rename，保证原子）。

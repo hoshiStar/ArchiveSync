@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"archivesync/server/internal/agent"
@@ -41,6 +42,10 @@ func main() {
 		err = cmdHistory(os.Args[2:])
 	case "rollback":
 		err = cmdRollback(os.Args[2:])
+	case "resolve":
+		err = cmdResolve(os.Args[2:])
+	case "conflicts":
+		err = cmdConflicts(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -63,10 +68,12 @@ func usage() {
 	fmt.Print(`archivesync-agent — ArchiveSync 桌面存档同步
 
 用法:
-  archivesync-agent run      -config <config.json>            常驻监听
-  archivesync-agent once     -config <config.json>            跑一轮后退出
-  archivesync-agent history  -config <config.json> -target <id> [-path <相对路径>] [-limit 20]
-  archivesync-agent rollback -config <config.json> -target <id> [-path <相对路径>] -version <ver_id> [--force]
+  archivesync-agent run       -config <config.json>            常驻监听
+  archivesync-agent once      -config <config.json>            跑一轮后退出
+  archivesync-agent history   -config <config.json> -target <id> [-path <相对路径>] [-limit 20]
+  archivesync-agent rollback  -config <config.json> -target <id> [-path <相对路径>] -version <ver_id> [--force]
+  archivesync-agent resolve   -config <config.json> -target <id> [-path <相对路径>] -keep local|remote|both
+  archivesync-agent conflicts -config <config.json>
 
 rollback 前会检查目标的 pause_when_running 进程：游戏在跑时默认拒绝（本地文件不动），
 确认游戏已退出后重试，或加 --force 继续。成功后打印撤销命令（回到恢复前版本）。
@@ -139,6 +146,9 @@ func cmdRun(args []string, once bool) error {
 				switch {
 				case o.Err != nil:
 					fmt.Printf("FAILED  %-14s %-40s %v\n", o.TargetID, o.Rel, o.Err)
+				case o.Action == "handoff":
+					fmt.Printf("HANDOFF %-14s %-40s 云端有另一台设备的更新存档，等待处置（conflicts / resolve）\n", o.TargetID, o.Rel)
+					total++
 				case o.Action == "uploaded":
 					fmt.Printf("UPLOAD  %-14s %-40s %d B  %s -> %s\n", o.TargetID, o.Rel, o.Size, o.ObjectID, o.VersionID)
 					total++
@@ -148,6 +158,8 @@ func cmdRun(args []string, once bool) error {
 			}
 		}
 		fmt.Printf("本轮完成，上传 %d 个文件\n", total)
+		// P0-4.1：once 轮次也补一次 changelog 拉取，保持与常驻模式同口径。
+		syncer.PullChangelog(ctx)
 		return nil
 	}
 
@@ -361,4 +373,71 @@ func withMTime(r agent.FileRecord, t time.Time) agent.FileRecord {
 
 func normalizeHash(h string) string {
 	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(h)), "sha256:")
+}
+
+// cmdResolve 处置一条接力（P0-4.1）：用云端的 / 保留本机并覆盖云端 / 两份都留。
+//
+// -keep remote  下载云端新档，校验后原子替换本地文件；
+// -keep local   以云端当前版本为基线重传本机内容（被覆盖的版本留在历史里）；
+// -keep both    先把本地旧档复制为 <原名>.local-backup-<时间>，再按 local 上传。
+func cmdResolve(args []string) error {
+	fs := flag.NewFlagSet("resolve", flag.ContinueOnError)
+	config := fs.String("config", "config.json", "配置文件路径")
+	target := fs.String("target", "", "目标 id")
+	rel := fs.String("path", "", "相对路径（目录目标必填）")
+	keep := fs.String("keep", "", "处置方式: local（保留本机并覆盖云端）| remote（用云端的）| both（两份都留）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *target == "" {
+		return errors.New("需要 -target")
+	}
+	if *keep == "" {
+		return fmt.Errorf("需要 -keep local|remote|both")
+	}
+	cfg, client, state, err := setup(*config)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	logger := log.New(os.Stdout, "", log.LstdFlags)
+	s := agent.NewSyncer(cfg, client, state, logger)
+	out, err := s.ResolvePendingByPath(ctx, *target, *rel, *keep)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("已处置: %s（%s → %s）\n", out.Rel, *keep, out.VersionID)
+	return nil
+}
+
+// cmdConflicts 列出所有待处置的接力（远端时间/大小/设备），纯本地状态，不打网络。
+func cmdConflicts(args []string) error {
+	fs := flag.NewFlagSet("conflicts", flag.ContinueOnError)
+	config := fs.String("config", "config.json", "配置文件路径")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, client, state, err := setup(*config)
+	if err != nil {
+		return err
+	}
+	logger := log.New(os.Stdout, "", log.LstdFlags)
+	s := agent.NewSyncer(cfg, client, state, logger)
+
+	list := s.ListConflicts()
+	if len(list) == 0 {
+		fmt.Println("没有待处置的接力")
+		return nil
+	}
+	fmt.Printf("共 %d 条待处置接力：\n\n", len(list))
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "目标\t文件\t远端设备\t远端时间\t大小\t发现时间\t处置命令")
+	for _, c := range list {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d B\t%s\tresolve -target %s -path %s -keep local|remote|both\n",
+			c.TargetID, c.Rel, c.RemoteDevice, c.RemoteCreatedAt, c.RemoteSize,
+			c.DetectedAt.Local().Format("2006-01-02 15:04:05"), c.TargetID, c.Rel)
+	}
+	return w.Flush()
 }
