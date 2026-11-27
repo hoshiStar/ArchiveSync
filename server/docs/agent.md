@@ -87,10 +87,12 @@ Windows 交叉编译：`GOOS=windows GOARCH=amd64 go build -o archivesync-agent.
 ## 4. 命令
 
 ```bash
-archivesync-agent run      -config config.json                       # 常驻
-archivesync-agent once     -config config.json                       # 跑一轮（计划任务/排障）
-archivesync-agent history  -config config.json -target eldenring -path slot1.sav
-archivesync-agent rollback -config config.json -target eldenring -path slot1.sav -version ver_xxx
+archivesync-agent run       -config config.json                       # 常驻
+archivesync-agent once      -config config.json                       # 跑一轮（计划任务/排障）
+archivesync-agent history   -config config.json -target eldenring -path slot1.sav
+archivesync-agent rollback  -config config.json -target eldenring -path slot1.sav -version ver_xxx
+archivesync-agent conflicts -config config.json
+archivesync-agent resolve   -config config.json -target eldenring -path slot1.sav -keep local|remote|both
 ```
 
 `history` 输出：
@@ -108,6 +110,34 @@ ver_6b2d236c51a124388ec7724b  41 B  3937819eac56  2026-11-24T12:49:33Z  ← curr
 2. 下载该版本内容，先写 `.archivesync-part` 再 rename 覆盖本地（原子替换）；
 3. 用 SHA-256 校验落盘内容，并把本地状态更新成该版本——**不更新状态的话，
    下一轮 agent 会把旧内容当成「本地新变化」再传一遍，把刚回滚的版本顶回去**。
+
+### 4.1 冲突分级与接力（P0-4.1）
+
+上传收到 `409 base_version_conflict` 后，agent 不再一律用新基线重试，而是先分级
+（判定依据是服务端下发的 device_id，不靠设备显示名，见契约 §4.1）：
+
+| 情况 | 行为 |
+|---|---|
+| 服务端当前版本的 device_id = 本机（服务端在下发的版本行里告知） | 按旧逻辑以最新版本为新基线重试一次（同设备连续写盘无感） |
+| 不等于本机，且目标 `conflict_policy=handoff`（存档默认） | **不重试、不上传**：本地文件不动、云端不被覆盖，state.json 写入 `pending`（远端版本/设备/时间/大小/发现时间），等用户处置 |
+| 不等于本机，且策略是 `lww` | 维持旧行为：直接覆盖（供需要时强制旧语义） |
+| 服务端没给出 device_id（旧数据）或本机 device 未知 | 回退到旧 lww 行为，不做静默拦截 |
+
+本机 device_id 由服务端在下发的版本行里给出，agent 记在 state.json 的 `device_id`；
+首次为空时用「本机上次上传的版本在服务端记录的 device_id」兑底，之后每次上传自动校准。
+
+接力出现后（用户看到的说法是「接力：另一台设备有更新的存档，等待选择」）：
+
+- `conflicts` 列出全部待处置目标（远端设备/时间/大小/发现时间），纯本地状态，不打网络；
+- `resolve -target <id> -path <相对路径> -keep …` 三种处置：
+  - `remote` 用云端的：下载 + SHA-256 校验 + 原子替换本地文件，状态对齐到远端版本；
+  - `local` 保留本机并覆盖云端：以云端当前版本为基线重传，被覆盖的版本留在历史里可回滚；
+  - `both` 两份都留：先把本地旧档原子复制为 `<原名>.local-backup-<yyyyMMdd-HHmmss>`，
+    原名文件保持可用，再按 `local` 上传（`.local-backup-` 文件不进同步扫描）；
+- 失败不动 pending、不动本地文件，下次可重新 resolve；成功才清 pending 并落盘；
+- 同一条 pending 24 小时内只提示一次（日志），`conflicts` 手动查看不受限制；
+- 游戏退出后 10 秒内完成一轮「上传 + changelog 拉取」（退出检测 2 秒轮询 + 立即唤醒）；
+  游戏未运行时每 5 分钟预取一次 changelog，游标存在 state.json 的 `changelog_seq`。
 
 ## 5. 为什么不会传上半截文件（三道闸）
 

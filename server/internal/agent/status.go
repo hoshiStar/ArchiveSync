@@ -20,6 +20,10 @@ type Status struct {
 	LastError     string    `json:"last_error,omitempty"`
 	Paused        bool      `json:"paused"`
 	PauseReason   string    `json:"pause_reason,omitempty"`
+	// HandoffPending / PendingConflicts：有待处置接力及其数量（P0-4.1）。
+	// 托盘据此转「接力」态并显示处置入口（P0-4.2）；CLI 不受影响。
+	HandoffPending   bool `json:"handoff_pending,omitempty"`
+	PendingConflicts int  `json:"pending_conflicts,omitempty"`
 }
 
 // StatusListener 在状态变化时被调用。它由同步循环直接调用，必须轻量

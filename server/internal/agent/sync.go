@@ -17,12 +17,27 @@ import (
 type Outcome struct {
 	TargetID  string
 	Rel       string
-	Action    string // skipped / uploaded / conflict / failed
+	Action    string // skipped / uploaded / handoff / resolved / conflict / failed
 	ObjectID  string
 	VersionID string
 	Size      int64
 	Err       error
 }
+
+// ErrHandoffPending 是冲突分级判定为「另一台设备有更新档」时返回的哨兵：
+// 不是失败，本地文件未动、云端未被覆盖，等用户用 resolve 处置（P0-4.1）。
+var ErrHandoffPending = errors.New("接力：云端有另一台设备的更新存档，等待处置")
+
+// P0-4.1 的三个时间常量：
+const (
+	// handoffNotifyInterval 同一 pending 的提示去重窗口（第 6 条）。
+	handoffNotifyInterval = 24 * time.Hour
+	// changelogPrefetchInterval 游戏未运行时的 changelog 预取间隔（第 5 条）。
+	changelogPrefetchInterval = 5 * time.Minute
+	// gameExitPollInterval 游戏退出检测的轮询间隔；退出后 10 秒内完成
+	// 上传 + changelog 拉取（第 5 条），2 秒检测 + 立即唤醒留有足够余量。
+	gameExitPollInterval = 2 * time.Second
+)
 
 // Syncer 把扫描结果翻译成上传，并维护本地状态。
 type Syncer struct {
@@ -36,6 +51,18 @@ type Syncer struct {
 	// wake 是容量 1 的唤醒信号（托盘「立即备份」用）；满员时 WakeNow 直接返回，
 	// 不会堆积多个待跑轮次。
 	wake chan struct{}
+
+	// now 可注入时钟（提示去重等时间判断的测试锚点）。
+	now func() time.Time
+	// gameProcessCheck 可注入的进程检测（默认 anyProcessRunning）。
+	gameProcessCheck func(names []string) bool
+	// gameRunning 记录「上一轮因游戏运行而跳过」的目标：ID → pause 进程名。
+	// 游戏退出后 10 秒内必须补传一轮（P0-4.1 第 5 条），靠 checkGameExits 唤醒。
+	gameRunning map[string][]string
+	// exitPullDue 表示刚发生游戏退出，下一轮 tick 结束后强制拉一次 changelog。
+	exitPullDue bool
+	// lastPullAt 上次 changelog 拉取时刻（5 分钟预取的节流锚点）。
+	lastPullAt time.Time
 }
 
 // NewSyncer 创建同步器。
@@ -43,7 +70,16 @@ func NewSyncer(cfg *Config, client *Client, state *State, logger *log.Logger) *S
 	if logger == nil {
 		logger = log.New(os.Stdout, "", log.LstdFlags)
 	}
-	return &Syncer{cfg: cfg, client: client, state: state, log: logger, wake: make(chan struct{}, 1)}
+	return &Syncer{
+		cfg:              cfg,
+		client:           client,
+		state:            state,
+		log:              logger,
+		wake:             make(chan struct{}, 1),
+		now:              time.Now,
+		gameProcessCheck: anyProcessRunning,
+		gameRunning:      map[string][]string{},
+	}
 }
 
 // SetStatusListener 注册轮次状态回调（任务卡 P0-1.1：托盘由该回调驱动状态机）。
@@ -145,6 +181,11 @@ func (s *Syncer) SyncFile(ctx context.Context, t Target, rel, path string) Outco
 
 	objID, verID, err := s.upload(ctx, t, rel, path, hash, info.Size(), prev, hasPrev)
 	if err != nil {
+		if errors.Is(err, ErrHandoffPending) {
+			// 接力不是失败：本地文件未动、云端未被覆盖，等用户处置。
+			out.Action = "handoff"
+			return out
+		}
 		out.Action, out.Err = "failed", err
 		if objID != "" {
 			out.ObjectID = objID
@@ -214,6 +255,9 @@ func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, s
 	obj, ver, capped, err := s.client.UploadFile(ctx, path, in)
 	var apiErr *APIError
 	if err == nil {
+		// 服务端在下发的版本行里告诉我们本机是哪台设备（P0-4.1）：
+		// 记下来，冲突分级拿它比对，不靠显示名。
+		s.noteOwnDevice(ver.DeviceID)
 		if capped {
 			// retention_capped（契约 P0-2.2）：版本已正常创建，只是历史被裁到了
 			// 上限。不重试、不报错，只提示用户已固定版本不受影响。
@@ -249,6 +293,12 @@ func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, s
 		return meta.ID, meta.CurrentVersionID, nil
 	}
 
+	// 冲突分级（P0-4.1）：服务端当前版本由另一台设备上传且策略是 handoff 时，
+	// 不重试、不上传，写 pending 转入接力等待处置；其余情况按现逻辑 lww 重试。
+	if s.gradeConflict(ctx, t, rel, meta, prev) {
+		return in.ObjectID, "", ErrHandoffPending
+	}
+
 	in.BaseVersionID = meta.CurrentVersionID
 	// 换基线等于换了一份新目标，键里必须带上基线：继续用旧键会命中
 	// idempotency_conflict（同一把钥匙指向了不同的提交目标）。
@@ -257,6 +307,7 @@ func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, s
 	if err2 != nil {
 		return in.ObjectID, "", fmt.Errorf("lww 重试仍失败: %w", err2)
 	}
+	s.noteOwnDevice(ver2.DeviceID)
 	if capped2 {
 		s.log.Printf("[%s] %s 历史已到 2 GB 上限，已固定版本仍保留", t.ID, rel)
 	}
@@ -268,9 +319,168 @@ func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, s
 	return obj2.ID, base, nil
 }
 
+// noteOwnDevice 记录服务端下发的本机设备 ID（P0-4.1）。
+//
+// 本机是谁，客户端说了不算：版本行里的 device_id 是服务端在接收时从令牌取的，
+// 客户端只能原样记录。接力分级用它与 current_version_device_id 做相等性比对。
+func (s *Syncer) noteOwnDevice(deviceID string) {
+	if deviceID == "" || s.state.DeviceID == deviceID {
+		return
+	}
+	s.state.DeviceID = deviceID
+	if err := s.state.Save(); err != nil {
+		s.log.Printf("警告：本机设备 ID 写盘失败，重启后需重新学习: %v", err)
+	}
+}
+
+// gradeConflict 冲突分级（P0-4.1 第 2 条，设计文档 v1.4 第 14 节第 5 条）：
+//
+//	handoff 策略 + 服务端当前版本的 device_id ≠ 本机 → true（调用方不重试，
+//	写 pending 转接力）；其余情况 → false，按原 lww 逻辑重试。
+//
+// 判定只看服务端下发的 device_id：显示名可以重名、可以改，拿它比对必然误判。
+// 服务端没回查到设备（旧数据 / 字段省略，见契约 §4.1）或本机 device 未知时，
+// 无法证明「不是本机」，回退到原有 lww 行为，不做静默拦截。
+// 本机 device 未知时，用「本机上次上传的版本在服务端记录的 device_id」兑底——
+// 那个版本正是这台机器传的，服务端落的库可信。
+func (s *Syncer) gradeConflict(ctx context.Context, t Target, rel string, meta ObjectMeta, prev FileRecord) bool {
+	if t.Policy() != PolicyHandoff {
+		return false
+	}
+	if meta.CurrentVersionDeviceID == "" {
+		return false
+	}
+	list, err := s.client.ListVersions(ctx, meta.ID, 200)
+	if err != nil {
+		s.log.Printf("[%s] %s 冲突分级取版本列表失败，按 lww 兑底: %v", t.ID, rel, err)
+		return false
+	}
+	own := s.state.DeviceID
+	if own == "" && prev.VersionID != "" {
+		for _, v := range list.Versions {
+			if v.ID == prev.VersionID && v.DeviceID != "" {
+				own = v.DeviceID
+				s.noteOwnDevice(own)
+				break
+			}
+		}
+	}
+	if own == "" || meta.CurrentVersionDeviceID == own {
+		return false
+	}
+
+	// 跨设备且远端更新：停住。本地文件未动、云端未被覆盖，等用户选择。
+	createdAt := ""
+	for _, v := range list.Versions {
+		if v.ID == meta.CurrentVersionID {
+			createdAt = v.CreatedAt
+			break
+		}
+	}
+	s.state.SetPending(t.ID, rel, PendingConflict{
+		ObjectID:        meta.ID,
+		RemoteVersionID: meta.CurrentVersionID,
+		RemoteDevice:    meta.CurrentVersionDeviceID,
+		RemoteSize:      meta.Size,
+		RemoteCreatedAt: createdAt,
+		DetectedAt:      NowMillis(s.now()),
+	})
+	if err := s.state.Save(); err != nil {
+		s.log.Printf("[%s] 警告：接力 pending 写盘失败，重启后需重新发现: %v", t.ID, err)
+	}
+	s.log.Printf("[%s] %s 冲突分级：远端设备 %s ≠ 本机 %s，转入接力等待处置（本地文件未动，云端未被覆盖）", t.ID, rel, meta.CurrentVersionDeviceID, own)
+	s.notifyHandoff(t.ID, rel)
+	s.refreshHandoffStatus()
+	return true
+}
+
+// notifyHandoff 向用户提示一条接力，同一 pending 24 小时内只提示一次（第 6 条）。
+// 提示即日志一行（托盘弹窗是 P0-4.2 的事）；conflicts 命令不受去重限制，
+// 用户手动查看永远可见。
+func (s *Syncer) notifyHandoff(targetID, rel string) {
+	rec := s.state.Target(targetID)
+	p, ok := rec.Pending[rel]
+	if !ok {
+		return
+	}
+	nowMs := NowMillis(s.now())
+	if p.LastNotifiedAt != 0 && nowMs-p.LastNotifiedAt < handoffNotifyInterval.Milliseconds() {
+		return
+	}
+	p.LastNotifiedAt = nowMs
+	s.state.SetPending(targetID, rel, p)
+	if err := s.state.Save(); err != nil {
+		s.log.Printf("[%s] 警告：提示时间写盘失败: %v", targetID, err)
+	}
+	s.log.Printf("[%s] 接力：%s 云端有设备 %s 在 %s 保存的新档（%d 字节），本机等待处置；执行 resolve -target %s -path %s -keep local|remote|both，或 conflicts 查看全部",
+		targetID, rel, p.RemoteDevice, p.RemoteCreatedAt, p.RemoteSize, targetID, rel)
+}
+
+// refreshHandoffStatus 把待处置接力总数同步进状态快照，供托盘四态机
+// 转「接力待处置」（P0-4.2 的入口在 internal/tray，这里只报数）。
+func (s *Syncer) refreshHandoffStatus() {
+	n := 0
+	for _, rec := range s.state.Targets {
+		n += len(rec.Pending)
+	}
+	s.hub.update(func(st *Status) {
+		st.PendingConflicts = n
+		st.HandoffPending = n > 0
+	})
+}
+
+// PullChangelog 增量拉取一次变更并把游标推进到服务端 latest_seq（第 5 条）。
+// 游标落盘在 state.json：进程重启后从上次位置继续，不重复也不丢段。
+func (s *Syncer) PullChangelog(ctx context.Context) {
+	changes, latest, err := s.client.ListChanges(ctx, s.state.ChangelogSeq)
+	if err != nil {
+		s.log.Printf("changelog 拉取失败，下轮重试: %v", err)
+		return
+	}
+	if latest > s.state.ChangelogSeq {
+		s.state.ChangelogSeq = latest
+		if err := s.state.Save(); err != nil {
+			s.log.Printf("警告：changelog 游标写盘失败: %v", err)
+		}
+	}
+	if len(changes) > 0 {
+		s.log.Printf("changelog 已拉取 %d 条变更，游标推进到 %d", len(changes), latest)
+	}
+}
+
+// maybePullChangelog 游戏未运行时每 5 分钟预取一次 changelog（第 5 条）。
+// 游戏运行中不预取：那时磁盘 IO 与网络都该让给游戏。
+func (s *Syncer) maybePullChangelog(ctx context.Context, now time.Time, gameActive bool) {
+	if gameActive {
+		return
+	}
+	if !s.lastPullAt.IsZero() && now.Sub(s.lastPullAt) < changelogPrefetchInterval {
+		return
+	}
+	s.lastPullAt = now
+	s.PullChangelog(ctx)
+}
+
+// checkGameExits 找出「上一轮游戏还在跑、这轮退出了」的目标；发现即返回 true，
+// 调用方立即跑一轮补传（配合 gameExitPollInterval = 2s，满足「退出后 10 秒内
+// 完成一轮上传 + changelog 拉取」）。
+func (s *Syncer) checkGameExits() bool {
+	woken := false
+	for id, names := range s.gameRunning {
+		if s.gameProcessCheck(names) {
+			continue
+		}
+		delete(s.gameRunning, id)
+		s.log.Printf("[%s] 游戏已退出，立即执行补传轮次", id)
+		woken = true
+	}
+	return woken
+}
+
 // RunOnce 对一个目标跑一轮：确保目录 → 扫描 → 同步稳定文件。
 func (s *Syncer) RunOnce(ctx context.Context, t Target, sc *Scanner, now time.Time) ([]Outcome, error) {
-	if len(t.PauseWhenRunning) > 0 && anyProcessRunning(t.PauseWhenRunning) {
+	if len(t.PauseWhenRunning) > 0 && s.gameProcessCheck(t.PauseWhenRunning) {
+		s.gameRunning[t.ID] = t.PauseWhenRunning
 		s.log.Printf("[%s] 检测到游戏进程在运行，本轮跳过（pause_when_running）", t.ID)
 		return nil, nil
 	}
@@ -304,6 +514,10 @@ func (s *Syncer) Run(ctx context.Context) error {
 
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
+	// 游戏退出检测：游戏运行中按目标跳过上传；退出后靠这个 2 秒定时器在
+	// 10 秒内唤醒补传轮次（P0-4.1 第 5 条）。
+	gameTicker := time.NewTicker(gameExitPollInterval)
+	defer gameTicker.Stop()
 	// 启动先跑一轮：此时 Seen 还只有 1，不会立即上传，只建立基线快照。
 	s.tick(ctx, scanners, time.Now())
 	for {
@@ -314,7 +528,12 @@ func (s *Syncer) Run(ctx context.Context) error {
 		case now := <-ticker.C:
 			s.tick(ctx, scanners, now)
 		case <-s.wake:
-			s.tick(ctx, scanners, time.Now())
+			s.tick(ctx, scanners, s.now())
+		case <-gameTicker.C:
+			if s.checkGameExits() {
+				s.exitPullDue = true
+				s.tick(ctx, scanners, s.now())
+			}
 		}
 	}
 }
@@ -329,6 +548,7 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 		}
 	}
 	s.hub.update(func(st *Status) { st.Paused, st.PauseReason = false, "" })
+	anyUpload := false
 	for _, t := range s.cfg.Targets {
 		s.hub.update(func(st *Status) { st.CurrentTarget = t.ID })
 		sc := scanners[t.ID]
@@ -337,6 +557,9 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 			for _, o := range outs {
 				if o.Err != nil {
 					s.log.Printf("[%s] %s 失败: %v", t.ID, o.Rel, o.Err)
+				}
+				if o.Action == "uploaded" {
+					anyUpload = true
 				}
 			}
 			return err
@@ -350,6 +573,17 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 			st.LastError = ""
 			st.LastSuccessAt = now
 		})
+	}
+	s.refreshHandoffStatus()
+	// changelog 拉取时机（P0-4.1 第 5 条）：游戏退出后的补传轮强制拉一次；
+	// 有实际上传的轮次拉一次；其余在游戏未运行时每 5 分钟预取一次。
+	force := s.exitPullDue
+	s.exitPullDue = false
+	switch {
+	case force || anyUpload:
+		s.PullChangelog(ctx)
+	default:
+		s.maybePullChangelog(ctx, now, len(s.gameRunning) > 0)
 	}
 }
 

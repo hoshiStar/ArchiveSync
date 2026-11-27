@@ -36,12 +36,40 @@ type TargetRecord struct {
 	AppliedRetention      string                `json:"applied_retention,omitempty"`
 	AppliedConflictPolicy string                `json:"applied_conflict_policy,omitempty"`
 	Files                 map[string]FileRecord `json:"files"`
+	// Pending 是待处置的接力（P0-4.1）：键是目标内的相对路径（/ 分隔）。
+	// 冲突分级判定为「远端设备 ≠ 本机」时写入；用户 resolve 处置后清除。
+	Pending map[string]PendingConflict `json:"pending,omitempty"`
+}
+
+// PendingConflict 是一次跨设备冲突的待处置记录（P0-4.1，设计文档 v1.4 第 14 节第 5 条）。
+//
+// remote_device 用服务端下发的 device_id，不用设备显示名——显示名可以重名、
+// 可以被改，拿它做比对必然误判。DetectedAt / LastNotifiedAt 用毫秒，
+// 与本文件其余时间戳口径一致。
+type PendingConflict struct {
+	ObjectID        string `json:"object_id"`
+	RemoteVersionID string `json:"remote_version_id"`
+	RemoteDevice    string `json:"remote_device"`
+	RemoteSize      int64  `json:"remote_size,omitempty"`
+	// RemoteCreatedAt 是远端版本的创建时间（RFC 3339，服务端下发）。
+	RemoteCreatedAt string `json:"remote_created_at,omitempty"`
+	// DetectedAt 是本机发现该接力的时刻。
+	DetectedAt int64 `json:"detected_at_ms"`
+	// LastNotifiedAt 是最近一次向用户提示该接力的时刻；
+	// 同一 pending 24 小时内只提示一次（P0-4.1 第 6 条），0 = 从未提示。
+	LastNotifiedAt int64 `json:"last_notified_at_ms,omitempty"`
 }
 
 // State 是 state.json 的整体结构，按 target ID 分组，键是目标内的相对路径。
 type State struct {
 	Version int                     `json:"version"`
 	Targets map[string]TargetRecord `json:"targets"`
+	// DeviceID 是服务端下发的本机设备 ID（P0-4.1）：每次上传成功后从响应
+	// version.device_id 记录。接力分级拿它与服务端 current_version_device_id
+	// 比对——两边都是服务端落的库，客户端只做相等性判断。
+	DeviceID string `json:"device_id,omitempty"`
+	// ChangelogSeq 是已拉取的变更游标（P0-4.1 第 5 条）：下次从 seq > 它拉。
+	ChangelogSeq int64 `json:"changelog_seq,omitempty"`
 
 	path string
 }
@@ -105,7 +133,30 @@ func (s *State) Target(id string) *TargetRecord {
 	if rec.Files == nil {
 		rec.Files = map[string]FileRecord{}
 	}
+	if rec.Pending == nil {
+		rec.Pending = map[string]PendingConflict{}
+	}
 	return &rec
+}
+
+// SetPending 记录（覆盖）一条待处置接力，并写回目标状态。
+func (s *State) SetPending(targetID, rel string, p PendingConflict) {
+	rec := s.Target(targetID)
+	if rec.Pending == nil {
+		rec.Pending = map[string]PendingConflict{}
+	}
+	rec.Pending[rel] = p
+	s.PutTarget(targetID, *rec)
+}
+
+// ClearPending 清除一条待处置接力；不存在时是无害的空操作。
+func (s *State) ClearPending(targetID, rel string) {
+	rec := s.Target(targetID)
+	if _, ok := rec.Pending[rel]; !ok {
+		return
+	}
+	delete(rec.Pending, rel)
+	s.PutTarget(targetID, *rec)
 }
 
 // PutTarget 把修改后的目标状态写回。
