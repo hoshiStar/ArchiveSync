@@ -43,3 +43,6 @@ build/
 *.dSYM
 # 客户端打包产物（client/ 源码的 zip 快照，由源码目录重打包即可还原，不入版本库）
 client.zip
+
+# workflow worktrees
+.work/
