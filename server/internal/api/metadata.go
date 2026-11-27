@@ -66,6 +66,10 @@ type MetadataService interface {
 	// PinVersion 手动固定 / 取消固定一个版本，并记录设备与时间。
 	PinVersion(ctx context.Context, userID, versionID string, pinned bool,
 		expiresAt *time.Time, deviceID string, at time.Time) (metadata.ObjectVersion, error)
+	// GetVersion 按 ID 读一条版本行（P0-4.1）：handleGetObject 拿它回查
+	// current_version_device_id，供 agent 的接力分级判定。版本 ID 来自
+	// 已认证对象自身的 current_version_id，不构成越权通道。
+	GetVersion(ctx context.Context, versionID string) (metadata.ObjectVersion, error)
 }
 
 // folderView 是对外的文件夹表示。
@@ -105,18 +109,22 @@ func newFolderView(f metadata.Folder) folderView {
 //
 // TombstonedAt 只在对象已进回收站时出现（omitempty）；验收时要能据此断言
 // 「删除时间确实落了盘」，而不只是数一数条数。
+// CurrentVersionDeviceID 只在单对象 GET 与 PUT 响应里出现（P0-4.1，见
+// handleGetObject / handlePutObject）：列表端点不逐对象回查版本行，
+// 那是 N+1 查询且列表场景用不到。客户端拿它做接力分级判定（契约 §4.1）。
 type objectView struct {
-	ID               string `json:"id"`
-	FolderID         string `json:"folder_id,omitempty"`
-	LogicalPath      string `json:"logical_path"`
-	Name             string `json:"name"`
-	CurrentVersionID string `json:"current_version_id,omitempty"`
-	Size             int64  `json:"size"`
-	ContentHash      string `json:"content_hash"`
-	Tombstoned       bool   `json:"tombstoned"`
-	TombstonedAt     string `json:"tombstoned_at,omitempty"`
-	CreatedAt        string `json:"created_at"`
-	UpdatedAt        string `json:"updated_at"`
+	ID                     string `json:"id"`
+	FolderID               string `json:"folder_id,omitempty"`
+	LogicalPath            string `json:"logical_path"`
+	Name                   string `json:"name"`
+	CurrentVersionID       string `json:"current_version_id,omitempty"`
+	CurrentVersionDeviceID string `json:"current_version_device_id,omitempty"`
+	Size                   int64  `json:"size"`
+	ContentHash            string `json:"content_hash"`
+	Tombstoned             bool   `json:"tombstoned"`
+	TombstonedAt           string `json:"tombstoned_at,omitempty"`
+	CreatedAt              string `json:"created_at"`
+	UpdatedAt              string `json:"updated_at"`
 }
 
 // newObjectView 把内部结构转成对外 JSON。
@@ -385,7 +393,17 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, objectGetResponse{Object: newObjectView(obj)})
+	// current_version_device_id（P0-4.1）：agent 在 409 后用它判定接力，
+	// 等于本机 device → lww 重试；不等于 → 停住等用户处置。回查失败
+	// 不让整个请求失败：字段省略，客户端按契约回退到原有 lww 行为。
+	view := newObjectView(obj)
+	if obj.CurrentVersionID != "" {
+		if ver, err := svc.GetVersion(r.Context(), obj.CurrentVersionID); err == nil {
+			view.CurrentVersionDeviceID = ver.DeviceID
+		}
+	}
+
+	writeJSON(w, http.StatusOK, objectGetResponse{Object: view})
 }
 
 // handlePutObject 处理 PUT /api/v1/objects/{id}（受保护）。
@@ -430,10 +448,19 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, objectPutResponse{
-		Object:  newObjectView(obj),
+		Object:  objectViewWithDevice(newObjectView(obj), ver.DeviceID),
 		Version: newVersionView(ver),
 		Created: created,
 	})
+}
+
+// objectViewWithDevice 给对象视图补当前版本的设备 ID（P0-4.1）：
+// PUT 追加的新版本就是当前版本，设备直接取本次写入的版本行，不用再回查。
+func objectViewWithDevice(v objectView, deviceID string) objectView {
+	if v.CurrentVersionID != "" {
+		v.CurrentVersionDeviceID = deviceID
+	}
+	return v
 }
 
 // newVersionView 把内部版本结构转成对外 JSON。
