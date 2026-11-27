@@ -30,6 +30,12 @@ type Syncer struct {
 	client *Client
 	state  *State
 	log    *log.Logger
+
+	hub        statusHub
+	pauseCheck func() (bool, string)
+	// wake 是容量 1 的唤醒信号（托盘「立即备份」用）；满员时 WakeNow 直接返回，
+	// 不会堆积多个待跑轮次。
+	wake chan struct{}
 }
 
 // NewSyncer 创建同步器。
@@ -37,7 +43,25 @@ func NewSyncer(cfg *Config, client *Client, state *State, logger *log.Logger) *S
 	if logger == nil {
 		logger = log.New(os.Stdout, "", log.LstdFlags)
 	}
-	return &Syncer{cfg: cfg, client: client, state: state, log: logger}
+	return &Syncer{cfg: cfg, client: client, state: state, log: logger, wake: make(chan struct{}, 1)}
+}
+
+// SetStatusListener 注册轮次状态回调（任务卡 P0-1.1：托盘由该回调驱动状态机）。
+func (s *Syncer) SetStatusListener(fn StatusListener) { s.hub.setListener(fn) }
+
+// Status 返回当前轮次状态快照。
+func (s *Syncer) Status() Status { return s.hub.snapshot() }
+
+// SetPauseCheck 注入全局暂停判定（托盘的 pause.json 在这里生效）。
+// 返回 true 表示本轮暂停；nil 表示不暂停。只在每轮开始检查，不中断进行中的上传。
+func (s *Syncer) SetPauseCheck(fn func() (paused bool, reason string)) { s.pauseCheck = fn }
+
+// WakeNow 非阻塞地请求立刻跑一轮（托盘「立即备份」「恢复后补传」用）。
+func (s *Syncer) WakeNow() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
 }
 
 // EnsureFolder 首次运行时把目标目录登记到服务端（幂等 PUT）。
@@ -270,22 +294,43 @@ func (s *Syncer) Run(ctx context.Context) error {
 			return nil
 		case now := <-ticker.C:
 			s.tick(ctx, scanners, now)
+		case <-s.wake:
+			s.tick(ctx, scanners, time.Now())
 		}
 	}
 }
 
 func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now time.Time) {
+	if s.pauseCheck != nil {
+		if paused, reason := s.pauseCheck(); paused {
+			s.hub.update(func(st *Status) {
+				st.Paused, st.PauseReason, st.CurrentTarget = true, reason, ""
+			})
+			return
+		}
+	}
+	s.hub.update(func(st *Status) { st.Paused, st.PauseReason = false, "" })
 	for _, t := range s.cfg.Targets {
+		s.hub.update(func(st *Status) { st.CurrentTarget = t.ID })
 		sc := scanners[t.ID]
-		outs, err := s.RunOnce(ctx, t, sc, now)
-		if err != nil {
-			s.log.Printf("[%s] 本轮失败: %v", t.ID, err)
-		}
-		for _, o := range outs {
-			if o.Err != nil {
-				s.log.Printf("[%s] %s 失败: %v", t.ID, o.Rel, o.Err)
+		roundErr := func() error {
+			outs, err := s.RunOnce(ctx, t, sc, now)
+			for _, o := range outs {
+				if o.Err != nil {
+					s.log.Printf("[%s] %s 失败: %v", t.ID, o.Rel, o.Err)
+				}
 			}
-		}
+			return err
+		}()
+		s.hub.update(func(st *Status) {
+			st.CurrentTarget = ""
+			if roundErr != nil {
+				st.LastError = roundErr.Error()
+				return
+			}
+			st.LastError = ""
+			st.LastSuccessAt = now
+		})
 	}
 }
 
