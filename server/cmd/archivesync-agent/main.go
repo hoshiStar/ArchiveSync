@@ -21,7 +21,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"archivesync/server/internal/agent"
@@ -49,7 +48,13 @@ func main() {
 		err = fmt.Errorf("未知子命令 %q", os.Args[1])
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
+		// rollback 沿用 FAILED 约定（P0-3.3）：单行原因，不吞 stderr，退出码非 0。
+		// 换行压成空格，保证失败原因永远是一行，验被脚本与人工都能直接读。
+		if os.Args[1] == "rollback" {
+			fmt.Fprintf(os.Stderr, "FAILED %s\n", strings.ReplaceAll(err.Error(), "\n", " "))
+		} else {
+			fmt.Fprintf(os.Stderr, "错误: %v\n", err)
+		}
 		os.Exit(1)
 	}
 }
@@ -61,7 +66,10 @@ func usage() {
   archivesync-agent run      -config <config.json>            常驻监听
   archivesync-agent once     -config <config.json>            跑一轮后退出
   archivesync-agent history  -config <config.json> -target <id> [-path <相对路径>] [-limit 20]
-  archivesync-agent rollback -config <config.json> -target <id> [-path <相对路径>] -version <ver_id>
+  archivesync-agent rollback -config <config.json> -target <id> [-path <相对路径>] -version <ver_id> [--force]
+
+rollback 前会检查目标的 pause_when_running 进程：游戏在跑时默认拒绝（本地文件不动），
+确认游戏已退出后重试，或加 --force 继续。成功后打印撤销命令（回到恢复前版本）。
 
 令牌优先级: 配置 server.token → server.token_file → 环境变量 ARCHIVESYNC_TOKEN
 `)
@@ -211,17 +219,10 @@ func cmdHistory(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("对象 %s（当前版本 %s，保留上限 %d 个）\n\n", list.ObjectID, list.CurrentVersionID, list.RetainedLimit)
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "版本ID\t大小\t内容哈希\t创建时间\t当前")
-	for _, v := range list.Versions {
-		mark := ""
-		if v.IsCurrent {
-			mark = "← current"
-		}
-		fmt.Fprintf(w, "%s\t%d B\t%s\t%s\t%s\n", v.ID, v.Size, shortHash(v.ContentHash), v.CreatedAt, mark)
-	}
-	return w.Flush()
+	// P0-3.3 人话化：时间（本地+相对）、类型、设备、大小、版本 ID（最后一列），
+	// 整体不超 80 列；ver_ 不再第一列。渲染在 internal/agent 包内单测覆盖。
+	fmt.Print(agent.FormatHistory(list, time.Now()))
+	return nil
 }
 
 func shortHash(h string) string {
@@ -238,6 +239,7 @@ func cmdRollback(args []string) error {
 	target := fs.String("target", "", "目标 id")
 	rel := fs.String("path", "", "相对路径（目录目标必填）")
 	version := fs.String("version", "", "要回滚到的版本 id")
+	force := fs.Bool("force", false, "游戏进程在跑时仍然继续（默认拒绝）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -251,6 +253,15 @@ func cmdRollback(args []string) error {
 	t, err := findTarget(cfg, *target)
 	if err != nil {
 		return err
+	}
+	// P0-3.3：回滚前检查 pause_when_running 进程，放在一切网络/磁盘动作之前，
+	// 命中时默认拒绝（退出码非 0、本地文件不动），--force 才继续并显式提示。
+	warn, guardErr := guardRollback(agent.MatchedProcesses(t.PauseWhenRunning), *force)
+	if warn != "" {
+		fmt.Println(warn)
+	}
+	if guardErr != nil {
+		return guardErr
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -274,7 +285,7 @@ func cmdRollback(args []string) error {
 		return fmt.Errorf("对象 %s 的历史里没有版本 %s（可能已被裁剪）", objID, *version)
 	}
 
-	obj, err := client.Rollback(ctx, objID, *version)
+	obj, previous, err := client.Rollback(ctx, objID, *version)
 	if err != nil {
 		return err
 	}
@@ -314,7 +325,33 @@ func cmdRollback(args []string) error {
 		return err
 	}
 	fmt.Printf("本地已恢复: %s（SHA-256 %s 校验通过）\n", localPath, shortHash(hash))
+	// P0-3.1 契约：rollback 响应带 previous_version_id（恢复前版本，服务端已 pin
+	// 7 天）。旧服务端没有该字段时缺席提示，回滚本身不受影响。
+	if previous != "" {
+		fmt.Printf("撤销本次恢复（回到恢复前版本）:\n  %s\n", undoCommand(*config, t.ID, relKey, previous))
+	}
 	return nil
+}
+
+// guardRollback 是 rollback 的 pause_when_running 守卫（P0-3.3）：
+// 命中游戏进程且未加 --force 时拒绝，错误信息单行、点名进程并说明本地文件未改动；
+// 加了 --force 时放行，但返回一行显式警告（调用方必须原样打印）。
+func guardRollback(matched []string, force bool) (string, error) {
+	if len(matched) == 0 {
+		return "", nil
+	}
+	names := strings.Join(matched, ", ")
+	if force {
+		return fmt.Sprintf("警告：检测到游戏进程 %s 正在运行，已按 --force 继续回滚", names), nil
+	}
+	return "", fmt.Errorf("游戏进程 %s 正在运行，已取消回滚（本地文件未改动；确认游戏已退出后重试，或加 --force 继续）", names)
+}
+
+// undoCommand 拼出可直接复制执行的撤销命令：回滚到恢复前版本（previous_version_id）。
+// -config 带上真实路径，保证从任何目录粘贴都能跑。
+func undoCommand(configPath, targetID, rel, previous string) string {
+	return fmt.Sprintf("archivesync-agent rollback -config %s -target %s -path %s -version %s",
+		configPath, targetID, rel, previous)
 }
 
 func withMTime(r agent.FileRecord, t time.Time) agent.FileRecord {

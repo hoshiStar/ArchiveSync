@@ -353,11 +353,22 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 	}
 }
 
-// anyProcessRunning 用系统自带进程列表判断游戏是否在跑。
-//
-// 只用系统命令（ps / tasklist），不引第三方库；失败时返回 false（宁可同步也不要
-// 因为检测失败而永久暂停）。
-func anyProcessRunning(names []string) bool {
+// processProbe 是进程检测的注入点：托盘/测试可替换，nil 时用系统命令实现
+// （沙箱与某些容器环境里 ps / tasklist 不可用，集成测试靠注入点模拟「游戏在跑」）。
+var processProbe func(names []string) []string
+
+// SetProcessProbe 注册进程检测实现；传 nil 恢复系统命令实现。
+// 与 Syncer.SetPauseCheck 同一风格：只在进程启动早期设置一次。
+func SetProcessProbe(fn func(names []string) []string) { processProbe = fn }
+
+// MatchedProcesses 返回 names 中正在运行的进程名子集（按包含匹配，大小写不敏感）。
+// sync.go 的 pause_when_running 暂停判定与 rollback 的运行中守卫（P0-3.3）共用；
+// 返回子集而不是 bool，是为了提示里能点名是哪个进程在跑。检测失败返回 nil
+// （宁可同步/回滚，也不要因为检测失败而永久卡住）。
+func MatchedProcesses(names []string) []string {
+	if processProbe != nil {
+		return processProbe(names)
+	}
 	var out []byte
 	var err error
 	if runtime.GOOS == "windows" {
@@ -366,16 +377,24 @@ func anyProcessRunning(names []string) bool {
 		out, err = exec.Command("ps", "-A", "-o", "comm=").Output()
 	}
 	if err != nil {
-		return false
+		return nil
 	}
 	text := strings.ToLower(string(out))
+	var matched []string
 	for _, n := range names {
 		if n == "" {
 			continue
 		}
 		if strings.Contains(text, strings.ToLower(n)) {
-			return true
+			matched = append(matched, n)
 		}
 	}
-	return false
+	return matched
+}
+
+// anyProcessRunning 用系统自带进程列表判断游戏是否在跑。
+//
+// 只用系统命令（ps / tasklist），不引第三方库。
+func anyProcessRunning(names []string) bool {
+	return len(MatchedProcesses(names)) > 0
 }

@@ -400,6 +400,11 @@ type Version struct {
 	DeviceID    string `json:"device_id"`
 	CreatedAt   string `json:"created_at"`
 	IsCurrent   bool   `json:"is_current"`
+	// P0-2.2 起契约 4.4.1 带这两个字段：history 的人话「类型」列靠它们
+	// 映射成「最近 / 检查点 / 已固定 / 恢复前」。旧服务端没有时为零值，
+	// 映射层显示「历史」。
+	Pinned         bool   `json:"pinned"`
+	CheckpointKind string `json:"checkpoint_kind"`
 }
 
 // VersionList 是 GET versions 的响应。
@@ -427,21 +432,24 @@ func (c *Client) ListVersions(ctx context.Context, objectID string, limit int) (
 	return out, nil
 }
 
-// Rollback 把对象内容指回历史版本，返回回滚后的对象。
-func (c *Client) Rollback(ctx context.Context, objectID, versionID string) (ObjectMeta, error) {
+// Rollback 把对象内容指回历史版本，返回回滚后的对象与恢复前版本 ID
+// （previous_version_id，契约 4.4.2 第 5 条，P0-3.1）：CLI 靠它拼「撤销」命令。
+// 旧服务端没有该字段时返回空串，撤销提示缺席但回滚本身不受影响。
+func (c *Client) Rollback(ctx context.Context, objectID, versionID string) (ObjectMeta, string, error) {
 	var out struct {
-		Object ObjectMeta `json:"object"`
+		Object            ObjectMeta `json:"object"`
+		PreviousVersionID string     `json:"previous_version_id"`
 	}
 	_, raw, err := c.doRetry(ctx, http.MethodPost,
 		"/api/v1/objects/"+url.PathEscape(objectID)+"/rollback",
 		map[string]string{"version_id": versionID}, nil)
 	if err != nil {
-		return ObjectMeta{}, err
+		return ObjectMeta{}, "", err
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return ObjectMeta{}, fmt.Errorf("解析回滚响应失败: %w", err)
+		return ObjectMeta{}, "", fmt.Errorf("解析回滚响应失败: %w", err)
 	}
-	return out.Object, nil
+	return out.Object, out.PreviousVersionID, nil
 }
 
 // Download 把对象当前版本内容写到 dest（先写 .part 再 rename，保证原子）。
