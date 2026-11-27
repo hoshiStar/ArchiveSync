@@ -64,26 +64,37 @@ func (s *Syncer) WakeNow() {
 	}
 }
 
-// EnsureFolder 首次运行时把目标目录登记到服务端（幂等 PUT）。
+// EnsureFolder 首次运行或策略变化时把目标目录登记到服务端（幂等 PUT）。
 //
-// 用状态里的 FolderReady 做缓存：服务端重启换了库、或者用户删了目录时 PUT 会
-// 重新建；但正常路径下不必每轮打一次。
+// P0-2.3：PUT 同时下发 version_retention 与 conflict_policy（存档默认 tiered/
+// handoff，文档默认 count/keep_both，显式配置优先）。state.json 记录上次下发的
+// 策略：两者一致就不打 PUT（FolderReady 缓存语义不变）；不一致（首次运行、
+// 改 kind 或改配置）只更新 folder 行，不重传文件——文件是否重传只看内容哈希，
+// 与 folder 元数据无关。
 func (s *Syncer) EnsureFolder(ctx context.Context, t Target) error {
 	rec := s.state.Target(t.ID)
-	if rec.FolderReady {
+	retention := t.TargetRetention()
+	conflict := t.FolderConflictPolicy()
+	if rec.FolderReady && rec.AppliedRetention == retention && rec.AppliedConflictPolicy == conflict {
 		return nil
 	}
 	name := pathBase(t.RemoteLogicalPath)
-	_, err := s.client.PutFolder(ctx, t.RemoteFolderID, t.RemoteLogicalPath, name, "sync")
-	if err != nil {
+	if _, err := s.client.PutFolderPolicy(ctx, t.RemoteFolderID, t.RemoteLogicalPath, name, "sync", retention, conflict); err != nil {
 		return fmt.Errorf("登记服务端目录失败: %w", err)
 	}
+	policyChanged := rec.FolderReady
 	rec.FolderReady = true
+	rec.AppliedRetention = retention
+	rec.AppliedConflictPolicy = conflict
 	s.state.PutTarget(t.ID, *rec)
 	if err := s.state.Save(); err != nil {
 		return err
 	}
-	s.log.Printf("[%s] 服务端目录已就绪 %s (%s)", t.ID, t.RemoteLogicalPath, t.RemoteFolderID)
+	if policyChanged {
+		s.log.Printf("[%s] 保留策略变化，已更新服务端目录（保留 %s、冲突 %s），文件不重传", t.ID, retention, conflict)
+	} else {
+		s.log.Printf("[%s] 服务端目录已就绪 %s (%s，保留 %s、冲突 %s)", t.ID, t.RemoteLogicalPath, t.RemoteFolderID, retention, conflict)
+	}
 	return nil
 }
 
@@ -200,9 +211,14 @@ func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, s
 		in.BaseVersionID = prev.VersionID
 	}
 
-	obj, ver, err := s.client.UploadFile(ctx, path, in)
+	obj, ver, capped, err := s.client.UploadFile(ctx, path, in)
 	var apiErr *APIError
 	if err == nil {
+		if capped {
+			// retention_capped（契约 P0-2.2）：版本已正常创建，只是历史被裁到了
+			// 上限。不重试、不报错，只提示用户已固定版本不受影响。
+			s.log.Printf("[%s] %s 历史已到 2 GB 上限，已固定版本仍保留", t.ID, rel)
+		}
 		base := obj.CurrentVersionID
 		if base == "" {
 			base = ver.ID
@@ -237,9 +253,12 @@ func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, s
 	// 换基线等于换了一份新目标，键里必须带上基线：继续用旧键会命中
 	// idempotency_conflict（同一把钥匙指向了不同的提交目标）。
 	in.IdempotencyKey = idempotencyKey(t.ID, rel, hash, size, meta.CurrentVersionID)
-	obj2, ver2, err2 := s.client.UploadFile(ctx, path, in)
+	obj2, ver2, capped2, err2 := s.client.UploadFile(ctx, path, in)
 	if err2 != nil {
 		return in.ObjectID, "", fmt.Errorf("lww 重试仍失败: %w", err2)
+	}
+	if capped2 {
+		s.log.Printf("[%s] %s 历史已到 2 GB 上限，已固定版本仍保留", t.ID, rel)
 	}
 	s.log.Printf("[%s] %s 冲突按 lww 覆盖，旧版本保留在历史中", t.ID, rel)
 	base := obj2.CurrentVersionID

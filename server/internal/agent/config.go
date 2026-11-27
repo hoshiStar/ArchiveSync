@@ -11,8 +11,10 @@ import (
 	"time"
 )
 
-// 冲突策略取值，与服端契约里 folders 的 conflict_policy 保持同名，
-// 但 agent v1 只在本地判断（服务端字段尚未开放，策略行为完全由客户端决定）。
+// 冲突策略取值，与服端契约里 folders 的 conflict_policy 保持同名。
+// 服务端字段自 P0-2.2（迁移 0006）起开放：agent 首次 PUT /folders 会把生效值
+// 下发到 folder 行（见 Target.FolderConflictPolicy）；本地冲突行为仍由
+// sync.go 按目标配置判断（handoff 的分支在 P0-4.1 落地，此前按 lww 兑底）。
 const (
 	// PolicyLWW 最后写入生效：冲突时取服务端最新版本作新基线重传一次，
 	// 被覆盖的版本留在服务端历史里（受保留窗口约束），随时可回滚。
@@ -71,8 +73,8 @@ type Target struct {
 	//（single_file→save，mirror_dir→doc），见 TargetKind。
 	Kind string `json:"kind,omitempty"`
 	// Retention 保留策略：tiered（分层，存档默认）/ count（固定版数，文档默认），
-	// 空值按目标类型推导，见 TargetRetention。该值随向导写入，待 P0-2.2
-	// 开放服务端字段后随首次 PUT /folders 下发。
+	// 空值按目标类型推导，见 TargetRetention。首次 PUT /folders 时随
+	// version_retention 下发到服务端 folder 行（P0-2.3）。
 	Retention string `json:"retention,omitempty"`
 }
 
@@ -140,6 +142,21 @@ func (t Target) TargetRetention() string {
 		return RetentionTiered
 	}
 	return RetentionCount
+}
+
+// FolderConflictPolicy 返回首次/更新 PUT /folders 时下发给 folder 行的冲突策略：
+// 显式配置优先；空值按目标类型取契约默认（存档 handoff、文档 keep_both）。
+//
+// 注意与 Policy() 的区别：Policy() 是本地冲突行为的兑底（旧配置空值按 lww，
+// 行为不变）；folder 行下发的是契约默认，供服务端裁剪与其它端展示、接力判定用。
+func (t Target) FolderConflictPolicy() string {
+	if t.ConflictPolicy != "" {
+		return t.ConflictPolicy
+	}
+	if t.TargetKind() == KindSave {
+		return PolicyHandoff
+	}
+	return PolicyKeepBoth
 }
 
 // PollInterval / Debounce / Retry 把配置转成时长，并给出默认值。
