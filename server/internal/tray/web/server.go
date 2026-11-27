@@ -1,0 +1,416 @@
+package web
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"runtime"
+	"sync"
+	"time"
+
+	"archivesync/server/internal/agent"
+	"archivesync/server/internal/discover"
+)
+
+// sessionCookie 是入口 token 兑换后的本地会话 cookie。
+const sessionCookie = "archivesync_settings"
+
+// sessionTTL 会话有效期：向导通常几分钟走完，30 分钟足够宽裕。
+const sessionTTL = 30 * time.Minute
+
+// Options 是本地设置页的依赖注入。
+type Options struct {
+	// ConfigPath 是 config.json 路径：读取现状（GUI 读）与向导写盘（GUI 写）共用。
+	ConfigPath string
+	// Scan 返回本机候选存档目录；nil 用 discover 默认扫描（有界、只读、不联网）。
+	Scan func() ([]discover.Candidate, error)
+	// Platform 配对时的设备平台名；空取 runtime.GOOS。
+	Platform string
+	// OnConfigSaved 在向导成功写盘后回调，托盘据此重载配置与同步循环
+	//（GUI → config.json → 托盘状态机的双向同步闭环）。
+	OnConfigSaved func(cfg *agent.Config)
+}
+
+// wizardSession 是一次「打开设置」的会话：入口 token 兑换后建立，
+// 第 1 步配对成功后填充令牌（只在内存，不落盘）。
+type wizardSession struct {
+	BaseURL    string
+	Token      string
+	DeviceID   string
+	DeviceName string
+	CreatedAt  time.Time
+}
+
+// Server 是本地 Web 设置页：监听 127.0.0.1 随机端口，URL 带一次性 token，
+// 仅本机可访问（任务卡 P0-1.3 第 1 条）。
+type Server struct {
+	opts Options
+	ln   net.Listener
+	srv  *http.Server
+	mux  *http.ServeMux
+
+	mu       sync.Mutex
+	token    string // 当前一次性入口 token；兑换后清空
+	sessions map[string]*wizardSession
+}
+
+// New 创建设置页服务（尚未监听）。
+func New(opts Options) *Server {
+	if opts.Platform == "" {
+		opts.Platform = runtime.GOOS
+	}
+	s := &Server{
+		opts:     opts,
+		sessions: map[string]*wizardSession{},
+	}
+	s.mux = http.NewServeMux()
+	s.mux.HandleFunc("GET /{$}", s.handlePage)
+	s.mux.HandleFunc("GET /api/state", s.handleState)
+	s.mux.HandleFunc("POST /api/scan", s.handleScan)
+	s.mux.HandleFunc("POST /api/connect", s.handleConnect)
+	s.mux.HandleFunc("POST /api/submit", s.handleSubmit)
+	return s
+}
+
+// Start 在 127.0.0.1 随机端口开始监听并服务。只绑 loopback：
+// 其他主机在 TCP 层就不可达，与 URL token 一起构成双重限制。
+func (s *Server) Start() error {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("监听本地端口失败: %w", err)
+	}
+	s.ln = ln
+	s.srv = &http.Server{Handler: s}
+	go func() { _ = s.srv.Serve(ln) }()
+	return nil
+}
+
+// Close 停止服务。
+func (s *Server) Close() error {
+	if s.srv == nil {
+		return nil
+	}
+	return s.srv.Close()
+}
+
+// SettingsURL 生成带一次性 token 的设置页 URL；每次调用作废上一个 token。
+// 托盘菜单「打开设置」每次点击都调它。
+func (s *Server) SettingsURL() string {
+	tok := randomToken()
+	s.mu.Lock()
+	s.token = tok
+	s.mu.Unlock()
+	return fmt.Sprintf("http://127.0.0.1:%d/?token=%s", s.port(), tok)
+}
+
+func (s *Server) port() int {
+	if s.ln == nil {
+		return 0
+	}
+	return s.ln.Addr().(*net.TCPAddr).Port
+}
+
+// baseURLForTest 返回不带 token 的本地基址（测试用）。
+func (s *Server) baseURLForTest() string {
+	return fmt.Sprintf("http://127.0.0.1:%d", s.port())
+}
+
+// randomToken 生成 32 字节熵的 hex token（入口 token 与会话 cookie 共用）。
+func randomToken() string {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Errorf("读取随机数失败: %w", err))
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// ServeHTTP 是最外层守卫：先验「本机来源 + 有效会话/入口 token」，
+// 通过后才进 mux。会话放进 context 传给 handler。
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	sess := s.auth(w, r)
+	if sess == nil {
+		return
+	}
+	ctx := context.WithValue(r.Context(), sessionKey{}, sess)
+	s.mux.ServeHTTP(w, r.WithContext(ctx))
+	s.pruneSessions()
+}
+
+type sessionKey struct{}
+
+func sessionFrom(r *http.Request) *wizardSession {
+	sess, _ := r.Context().Value(sessionKey{}).(*wizardSession)
+	return sess
+}
+
+// auth 校验并返回会话；失败时已写好 403。入口 ?token= 只能用一次：
+// 兑换成功即清空并种会话 cookie，之后靠 cookie 继续访问。
+func (s *Server) auth(w http.ResponseWriter, r *http.Request) *wizardSession {
+	if !isLoopbackRequest(r) {
+		writeErr(w, http.StatusForbidden, "只允许本机访问设置页")
+		return nil
+	}
+	if tok := r.URL.Query().Get("token"); tok != "" {
+		s.mu.Lock()
+		matched := s.token != "" && tok == s.token
+		if matched {
+			s.token = ""
+		}
+		s.mu.Unlock()
+		if !matched {
+			writeErr(w, http.StatusForbidden, "设置链接已失效，请从托盘菜单重新打开设置")
+			return nil
+		}
+		sess := &wizardSession{CreatedAt: time.Now()}
+		cookie := randomToken()
+		s.mu.Lock()
+		s.sessions[cookie] = sess
+		s.mu.Unlock()
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookie,
+			Value:    cookie,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		})
+		return sess
+	}
+	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
+		s.mu.Lock()
+		sess := s.sessions[c.Value]
+		s.mu.Unlock()
+		if sess != nil {
+			return sess
+		}
+	}
+	writeErr(w, http.StatusForbidden, "请从托盘菜单的「打开设置」进入")
+	return nil
+}
+
+// isLoopbackRequest 要求连接来源是本机 loopback（与监听地址互为双保险）。
+func isLoopbackRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// pruneSessions 清理过期会话（每次请求顺带做，量小无需定时器）。
+func (s *Server) pruneSessions() {
+	cutoff := time.Now().Add(-sessionTTL)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, sess := range s.sessions {
+		if sess.CreatedAt.Before(cutoff) {
+			delete(s.sessions, k)
+		}
+	}
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "message": msg})
+}
+
+func writeOK(w http.ResponseWriter, out map[string]any) {
+	if out == nil {
+		out = map[string]any{}
+	}
+	if _, has := out["ok"]; !has {
+		out["ok"] = true
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+// handlePage 服务向导页面。
+func (s *Server) handlePage(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(pageHTML))
+}
+
+// targetView 是 /api/state 里单条目标的展示形状（config → GUI 方向）。
+type targetView struct {
+	ID                string   `json:"id"`
+	LocalPath         string   `json:"local_path"`
+	RemoteLogicalPath string   `json:"remote_logical_path"`
+	Mode              string   `json:"mode"`
+	Kind              string   `json:"kind"`
+	Retention         string   `json:"retention"`
+	ConflictPolicy    string   `json:"conflict_policy"`
+	PauseWhenRunning  []string `json:"pause_when_running,omitempty"`
+}
+
+// handleState 返回当前配置状态：正常时列出现有目标；损坏时给出错误原文，
+// 页面据此显示「配置损坏，可走下方向导修复」（设计文档 §12 修复入口）。
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	out := map[string]any{}
+	cfg, err := agent.LoadConfig(s.opts.ConfigPath)
+	if err != nil {
+		writeOK(w, map[string]any{"config_ok": false, "config_error": err.Error()})
+		return
+	}
+	views := make([]targetView, 0, len(cfg.Targets))
+	for _, t := range cfg.Targets {
+		views = append(views, targetView{
+			ID:                t.ID,
+			LocalPath:         t.LocalPath,
+			RemoteLogicalPath: t.RemoteLogicalPath,
+			Mode:              t.NormalizedMode(),
+			Kind:              t.TargetKind(),
+			Retention:         t.TargetRetention(),
+			ConflictPolicy:    t.Policy(),
+			PauseWhenRunning:  t.PauseWhenRunning,
+		})
+	}
+	out["config_ok"] = true
+	out["base_url"] = cfg.Server.BaseURL
+	out["targets"] = views
+	out["autostart"] = cfg.Tray.Autostart
+	writeOK(w, out)
+}
+
+// handleScan 跑一次本机扫描，返回候选列表（第 2 步的数据来源）。
+func (s *Server) handleScan(w http.ResponseWriter, _ *http.Request) {
+	scan := s.opts.Scan
+	if scan == nil {
+		scan = defaultScan
+	}
+	cands, err := scan()
+	if err != nil {
+		writeOK(w, map[string]any{"ok": false, "message": "扫描失败: " + err.Error()})
+		return
+	}
+	if cands == nil {
+		cands = []discover.Candidate{}
+	}
+	writeOK(w, map[string]any{"candidates": cands})
+}
+
+// defaultScan 用 discover 包的默认扫描（有界根 + 3 秒超时，只读不联网）。
+func defaultScan() ([]discover.Candidate, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	roots := discover.DefaultRoots("", home, nil, nil)
+	return discover.Scan(discover.Options{Roots: roots, Timeout: discover.DefaultScanTimeout})
+}
+
+// precheckClient 是第 1 步预检/配对用的 HTTP 客户端：10 秒超时，
+// 与 Precheck 的默认值一致；测试注入替身时不用它。
+var precheckClient = &http.Client{Timeout: precheckTimeout}
+
+// handleConnect 处理第 1 步：healthz 预检 + 配对换令牌。
+// 成功把令牌存进会话（内存）；失败给分类原因。这一步不写任何磁盘文件。
+func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
+	sess := sessionFrom(r)
+	var req struct {
+		BaseURL string `json:"base_url"`
+		Code    string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeOK(w, map[string]any{"ok": false, "message": "请求体必须是 JSON"})
+		return
+	}
+	res, err := Precheck(r.Context(), precheckClient, req.BaseURL, req.Code, deviceName(), s.opts.Platform, s.existingFingerprint())
+	if err != nil {
+		var pe *PrecheckError
+		if asPrecheck(err, &pe) {
+			writeOK(w, map[string]any{"ok": false, "reason": string(pe.Kind), "message": pe.Message})
+			return
+		}
+		writeOK(w, map[string]any{"ok": false, "reason": string(PrecheckUnreachable), "message": err.Error()})
+		return
+	}
+	sess.BaseURL = res.BaseURL
+	sess.Token = res.Token
+	sess.DeviceID = res.DeviceID
+	sess.DeviceName = res.DeviceName
+	writeOK(w, map[string]any{
+		"device": map[string]string{"id": res.DeviceID, "name": res.DeviceName},
+	})
+}
+
+// handleSubmit 处理第 3 步：校验 → 建远端目录（幂等）→ 原子写配置 → 回调托盘。
+// 会话里没有令牌（第 1 步没走完）时拒绝，保证「配对成功才写配置」。
+func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
+	sess := sessionFrom(r)
+	var req struct {
+		Candidates []discover.Candidate `json:"candidates"`
+		ManualDirs []string             `json:"manual_dirs"`
+		Retention  string               `json:"retention"`
+		PauseNames []string             `json:"pause_names"`
+		Autostart  bool                 `json:"autostart"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeOK(w, map[string]any{"ok": false, "message": "请求体必须是 JSON"})
+		return
+	}
+	if sess.Token == "" {
+		writeOK(w, map[string]any{"ok": false, "reason": "need_connect",
+			"message": "请先完成第 1 步：连接服务器并输入配对码"})
+		return
+	}
+	client := agent.NewClient(sess.BaseURL, sess.Token)
+	cfg, err := Submit(r.Context(), s.opts.ConfigPath, client, SubmitRequest{
+		BaseURL:    sess.BaseURL,
+		Token:      sess.Token,
+		Candidates: req.Candidates,
+		ManualDirs: req.ManualDirs,
+		Retention:  req.Retention,
+		PauseNames: req.PauseNames,
+		Autostart:  req.Autostart,
+	})
+	if err != nil {
+		writeOK(w, map[string]any{"ok": false, "reason": "submit_failed", "message": err.Error()})
+		return
+	}
+	if s.opts.OnConfigSaved != nil {
+		s.opts.OnConfigSaved(cfg)
+	}
+	writeOK(w, nil)
+}
+
+// existingFingerprint 读现有配置里的设备指纹（复用设备身份，基线 47a1028）；
+// 配置损坏或为空时返回空串，配对端按新设备处理。
+func (s *Server) existingFingerprint() string {
+	cfg, err := agent.LoadConfig(s.opts.ConfigPath)
+	if err != nil {
+		return ""
+	}
+	return cfg.Server.Fingerprint
+}
+
+// deviceName 取主机名当配对设备名；取不到用固定文案。
+func deviceName() string {
+	if h, err := os.Hostname(); err == nil && h != "" {
+		return h
+	}
+	return "本机"
+}
+
+// asPrecheck 是 errors.As 的局部封装（避免每个 handler 都 import errors）。
+func asPrecheck(err error, target **PrecheckError) bool {
+	for err != nil {
+		if pe, ok := err.(*PrecheckError); ok {
+			*target = pe
+			return true
+		}
+		u, ok := err.(interface{ Unwrap() error })
+		if !ok {
+			return false
+		}
+		err = u.Unwrap()
+	}
+	return false
+}

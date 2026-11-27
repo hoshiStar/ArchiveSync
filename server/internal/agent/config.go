@@ -20,6 +20,27 @@ const (
 	// PolicyKeepBoth 保留双方：冲突时不覆盖服务端，只在本地记录冲突并跳过，
 	// 由用户决定后续处置（适合文档，不适合存档）。
 	PolicyKeepBoth = "keep_both"
+	// PolicyHandoff 接力：远端由另一台设备更新且比本地新时停住等用户处置。
+	// 本地行为在 P0-4.1 落地；在此之前 sync.go 只对 keep_both 分支，
+	// handoff 目标按 lww 兜底（不会更糟，只是暂时不弹接力提示）。
+	// 向导（P0-1.3）对存档目标统一写入该值。
+	PolicyHandoff = "handoff"
+)
+
+// 目标类型（kind）与保留策略（retention）：字段命名由 P0-1.3 先定下，
+// P0-2.3（Agent 目标类型与保留配置）直接复用，不另造同义字段。
+const (
+	// KindSave 游戏存档（向导选中的目标统一是它）。
+	KindSave = "save"
+	// KindDoc 普通文档。
+	KindDoc = "doc"
+)
+
+const (
+	// RetentionTiered 分层保留：recent + 10 分钟/小时/日检查点（设计文档 §6 汇总表第 6 行）。
+	RetentionTiered = "tiered"
+	// RetentionCount 固定版数（文档默认，保持旧 5 版行为）。
+	RetentionCount = "count"
 )
 
 // Mode 是目标的映射方式。
@@ -46,6 +67,13 @@ type Target struct {
 	PauseWhenRunning []string `json:"pause_when_running"`
 	// IgnoreGlobs 按文件名的 glob 过滤，默认已忽略 *.tmp/*.part 等临时后缀。
 	IgnoreGlobs []string `json:"ignore_globs"`
+	// Kind 目标类型：save（存档）/ doc（文档）；空值按映射方式推导
+	//（single_file→save，mirror_dir→doc），见 TargetKind。
+	Kind string `json:"kind,omitempty"`
+	// Retention 保留策略：tiered（分层，存档默认）/ count（固定版数，文档默认），
+	// 空值按目标类型推导，见 TargetRetention。该值随向导写入，待 P0-2.2
+	// 开放服务端字段后随首次 PUT /folders 下发。
+	Retention string `json:"retention,omitempty"`
 }
 
 // Config 是 agent 的完整配置（config.json）。
@@ -69,6 +97,11 @@ type Config struct {
 	// StateDir 放 state.json；空值用配置文件同目录。
 	StateDir string   `json:"state_dir"`
 	Targets  []Target `json:"targets"`
+	// Tray 是托盘 GUI 侧的偏好，与 config.json 双向同步（设计文档 §12）。
+	Tray struct {
+		// Autostart 开机自启；向导第 3 步询问并写盘，默认关闭。
+		Autostart bool `json:"autostart"`
+	} `json:"tray"`
 }
 
 // Policy 返回该目标生效的冲突策略。
@@ -85,6 +118,28 @@ func (t Target) NormalizedMode() string {
 		return ModeMirrorDir
 	}
 	return t.Mode
+}
+
+// TargetKind 返回生效的目标类型；空值按映射方式推导（P0-2.3 的默认规则）。
+func (t Target) TargetKind() string {
+	if t.Kind != "" {
+		return t.Kind
+	}
+	if t.NormalizedMode() == ModeSingleFile {
+		return KindSave
+	}
+	return KindDoc
+}
+
+// TargetRetention 返回生效的保留策略；空值按目标类型推导。
+func (t Target) TargetRetention() string {
+	if t.Retention != "" {
+		return t.Retention
+	}
+	if t.TargetKind() == KindSave {
+		return RetentionTiered
+	}
+	return RetentionCount
 }
 
 // PollInterval / Debounce / Retry 把配置转成时长，并给出默认值。
@@ -182,9 +237,19 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("目标 %s 的 mode 必须是 %s 或 %s", t.ID, ModeSingleFile, ModeMirrorDir)
 		}
 		switch t.Policy() {
-		case PolicyLWW, PolicyKeepBoth:
+		case PolicyLWW, PolicyKeepBoth, PolicyHandoff:
 		default:
-			return nil, fmt.Errorf("目标 %s 的 conflict_policy 必须是 %s 或 %s", t.ID, PolicyLWW, PolicyKeepBoth)
+			return nil, fmt.Errorf("目标 %s 的 conflict_policy 必须是 %s、%s 或 %s", t.ID, PolicyLWW, PolicyKeepBoth, PolicyHandoff)
+		}
+		switch t.Kind {
+		case "", KindSave, KindDoc:
+		default:
+			return nil, fmt.Errorf("目标 %s 的 kind 必须是 %s 或 %s", t.ID, KindSave, KindDoc)
+		}
+		switch t.Retention {
+		case "", RetentionTiered, RetentionCount:
+		default:
+			return nil, fmt.Errorf("目标 %s 的 retention 必须是 %s 或 %s", t.ID, RetentionTiered, RetentionCount)
 		}
 		abs, err := resolveRelativeToConfig(path, t.LocalPath)
 		if err != nil {
@@ -231,4 +296,87 @@ func (c *Config) StateDirPath(configPath string) (string, error) {
 		return "", err
 	}
 	return filepath.Dir(abs), nil
+}
+
+// saveHooks 是 SaveConfig 的测试注入点（模拟「进程被杀」等中断）。
+type saveHooks struct {
+	// beforeRename 在 rename 前调用；返回错误即中止本次写入。
+	beforeRename func() error
+}
+
+// SaveConfig 把配置原子写盘，顺序固定：
+//
+//  1. 已有 config.json 先备份为 config.json.bak（GUI 写入前备份，设计文档 §12）；
+//  2. 写 config.json.tmp → fsync → rename 到位；
+//  3. 文件权限 0600（任务卡 P0-1.3 第 5 条）。
+//
+// 任何一步失败都不碰现有 config.json：写中断最多残留 .tmp，而 LoadConfig
+// 只读 config.json，旧配置始终可用；下一次成功写入会 rename 消费掉残留的 .tmp。
+// 备份失败直接中止——宁可不动盘，也不能在没有备份的情况下覆盖旧配置。
+func SaveConfig(path string, c *Config) error {
+	return saveConfig(path, c, saveHooks{})
+}
+
+func saveConfig(path string, c *Config, hooks saveHooks) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("配置路径不能为空")
+	}
+	raw, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化配置失败: %w", err)
+	}
+	raw = append(raw, '\n')
+
+	// 1. 备份旧配置（存在才备份）。
+	old, err := os.ReadFile(path)
+	if err == nil {
+		if err := os.WriteFile(path+".bak", old, 0o600); err != nil {
+			return fmt.Errorf("备份旧配置失败: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("读取旧配置失败: %w", err)
+	}
+
+	// 2. 写 tmp 并 fsync：进程在 rename 前被杀，config.json 原样保留。
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("写临时配置失败: %w", err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("写临时配置失败: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("刷盘临时配置失败: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("关闭临时配置失败: %w", err)
+	}
+
+	// 3. 测试钩子：模拟 rename 前被 kill。此时 .tmp 已存在，正式文件未动。
+	if hooks.beforeRename != nil {
+		if err := hooks.beforeRename(); err != nil {
+			return err
+		}
+	}
+
+	// 4. rename 原子替换（同目录内，避免跨设备 rename）。
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("替换配置失败: %w", err)
+	}
+
+	// 5. 目录 fsync 保证 rename 持久化（尽力而为；部分平台不支持目录 Sync）。
+	if dir, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	// 6. 权限兜底（OpenFile 的 perm 受 umask 影响，rename 后再补一次）。
+	_ = os.Chmod(path, 0o600)
+	return nil
 }

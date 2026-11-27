@@ -13,6 +13,8 @@
 // 职责边界：托盘只做「状态可见 + 菜单动作 + 暂停持久化 + 单实例」，
 // 同步逻辑全部委托 internal/agent 的 Syncer（同进程跑 Run 循环，
 // 由轮次回调驱动四态状态机，见 internal/tray/controller.go）。
+// 本地 Web 设置页（首次向导，P0-1.3）由 internal/tray/web 提供，
+// 监听 127.0.0.1 随机端口，菜单「打开设置」带一次性 token 打开默认浏览器。
 package main
 
 import (
@@ -26,12 +28,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/getlantern/systray"
 
 	"archivesync/server/internal/agent"
 	"archivesync/server/internal/tray"
+	"archivesync/server/internal/tray/web"
 )
 
 // tickerInterval 是游戏进程/暂停到期的巡检周期。任务卡验收「恢复后 60 秒内
@@ -42,7 +46,7 @@ func main() {
 	cfgPath := flag.String("config", "config.json", "配置文件路径")
 	flag.Parse()
 
-	cfg, stateDir, cfgErr := loadSetup(*cfgPath)
+	_, stateDir, cfgErr := loadSetup(*cfgPath)
 	if cfgErr != nil {
 		// 配置损坏/缺失时托盘仍要启动（设计文档 §12：给出修复入口）；
 		// 状态目录退回当前目录，保证 pause.json/status.json/tray.log 仍可落。
@@ -55,9 +59,9 @@ func main() {
 	logger := newLogger(logFile)
 
 	// 单实例锁（Windows 命名互斥体 / 其他平台 flock）：二次启动 1 秒内静默退出，
-	// 不产生双份上传。聚焦回调目前只刷新托盘（设置页在 P0-1.3）。
+	// 不产生双份上传。聚焦回调保持托盘状态可见（设置页由菜单入口负责）。
 	onFocus := func() {
-		logger.Printf("二次启动触发聚焦：设置页在 P0-1.3（首次向导）实现，本轮仅保持托盘状态可见")
+		logger.Printf("二次启动触发聚焦：如需配置，请从托盘菜单「打开设置」进入")
 	}
 	lock, ok, err := tray.AcquireInstance(stateDir, onFocus)
 	if err != nil {
@@ -75,43 +79,99 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var syncer *agent.Syncer
-	var runErr error
-	if cfgErr == nil {
-		syncer, runErr = newSyncer(cfg, *cfgPath, stateDir, logger)
-	}
-	degrade := cfgErr
-	if degrade == nil && syncer == nil {
-		degrade = runErr
-	}
-
-	var wake func()
-	var gameRunning func() bool
-	if syncer != nil {
-		wake = syncer.WakeNow
-		gameRunning = func() bool { return anyGameRunning(cfg) }
-	}
 	c := tray.NewController(tray.Options{
-		StateDir:    stateDir,
-		LogFile:     logFile,
-		WakeNow:     wake,
-		GameRunning: gameRunning,
+		StateDir: stateDir,
+		LogFile:  logFile,
 	})
 
-	if syncer != nil {
-		syncer.SetStatusListener(c.OnAgentStatus)
-		syncer.SetPauseCheck(c.PauseCheck)
-		go func() {
-			if err := syncer.Run(ctx); err != nil {
-				logger.Printf("同步循环退出: %v", err)
-			}
-		}()
-	} else {
-		// 配置/令牌不可用：状态机直接落「有问题」，快照同样落盘可查。
-		msg := "配置不可用：" + degrade.Error()
+	// ---- 同步循环（可重载）----
+	// 向导写盘成功（web.OnConfigSaved）后先停旧循环再起新循环，
+	// 这是「GUI 与 config.json 双向同步」落到托盘状态的闭环。
+	var syncMu sync.Mutex
+	var syncCancel context.CancelFunc
+	var syncWake func()
+	var syncCfg *agent.Config
+
+	syncAvailable := func() bool {
+		syncMu.Lock()
+		defer syncMu.Unlock()
+		return syncWake != nil
+	}
+	reportUnavailable := func(msg string) {
+		// 配置/令牌不可用：状态机直接落「有问题」，快照同样落盘可查；
+		// 修复入口是托盘菜单「打开设置」（设置页不依赖配置即可启动）。
 		c.Machine().Set(tray.StateError, msg)
 		logger.Print(msg)
 		_ = tray.WriteSnapshot(stateDir, tray.Snapshot{State: tray.StateError, Detail: msg})
+	}
+	startSync := func() {
+		syncMu.Lock()
+		defer syncMu.Unlock()
+		if syncCancel != nil {
+			syncCancel()
+			syncCancel = nil
+			syncWake = nil
+			syncCfg = nil
+		}
+		cfg, err := agent.LoadConfig(*cfgPath)
+		if err != nil {
+			syncMu.Unlock()
+			reportUnavailable("配置不可用：" + err.Error() + "（可从托盘菜单「打开设置」重新配置）")
+			syncMu.Lock()
+			return
+		}
+		syncer, err := newSyncer(cfg, *cfgPath, stateDir, logger)
+		if err != nil {
+			syncMu.Unlock()
+			reportUnavailable("同步初始化失败：" + err.Error())
+			syncMu.Lock()
+			return
+		}
+		syncer.SetStatusListener(c.OnAgentStatus)
+		syncer.SetPauseCheck(c.PauseCheck)
+		sctx, sCancel := context.WithCancel(ctx)
+		syncCancel = sCancel
+		syncWake = syncer.WakeNow
+		syncCfg = cfg
+		go func() {
+			if err := syncer.Run(sctx); err != nil {
+				logger.Printf("同步循环退出: %v", err)
+			}
+		}()
+	}
+	wake := func() {
+		syncMu.Lock()
+		w := syncWake
+		syncMu.Unlock()
+		if w != nil {
+			w()
+		}
+	}
+	gameRunning := func() bool {
+		syncMu.Lock()
+		cfg := syncCfg
+		syncMu.Unlock()
+		return cfg != nil && anyGameRunning(cfg)
+	}
+	c.WakeNow = wake
+	c.GameRunning = gameRunning
+
+	startSync()
+
+	// ---- 本地 Web 设置页（127.0.0.1 随机端口 + 一次性 token）----
+	// 不依赖配置有效性：配置损坏时它就是修复入口。
+	ws := web.New(web.Options{
+		ConfigPath: *cfgPath,
+		Platform:   runtime.GOOS,
+		OnConfigSaved: func(cfg *agent.Config) {
+			logger.Printf("设置页写入新配置（%d 个目标），重载同步循环", len(cfg.Targets))
+			startSync()
+		},
+	})
+	if err := ws.Start(); err != nil {
+		logger.Printf("本地设置页启动失败（菜单「打开设置」将不可用）: %v", err)
+	} else {
+		defer ws.Close()
 	}
 
 	// 巡检：暂停到期自动解除并补传；「暂停到游戏退出」靠游戏进程反馈解除。
@@ -137,8 +197,8 @@ func main() {
 			mi := systray.AddMenuItem(it.Title, it.Tooltip)
 			menus[it.Action] = mi
 		}
-		if syncer == nil {
-			// 配置不可用：同步类动作全部置灰，只留 打开日志 / 退出。
+		if !syncAvailable() {
+			// 配置不可用：同步类动作全部置灰，只留 打开设置 / 打开日志 / 退出。
 			menus[tray.MenuBackupNow].Disable()
 			menus[tray.MenuPauseOneHour].Disable()
 			menus[tray.MenuPauseUntilGameExit].Disable()
@@ -156,7 +216,7 @@ func main() {
 				}
 			}()
 		}
-		onClick(menus[tray.MenuBackupNow], func() { syncer.WakeNow() })
+		onClick(menus[tray.MenuBackupNow], wake)
 		onClick(menus[tray.MenuPauseOneHour], func() {
 			if err := c.PauseOneHour(); err != nil {
 				logger.Printf("暂停 1 小时失败: %v", err)
@@ -173,10 +233,15 @@ func main() {
 			}
 		})
 		onClick(menus[tray.MenuOpenSettings], func() {
-			logger.Printf("打开设置：本地 Web 设置页在 P0-1.3（首次向导与配置双向同步）实现")
+			// 设置页入口：每次点击生成新的一次性 token，只进一次页面。
+			if err := openPath(ws.SettingsURL()); err != nil {
+				logger.Printf("打开设置页失败: %v", err)
+			}
 		})
 		onClick(menus[tray.MenuOpenHistory], func() {
-			logger.Printf("查看历史：历史浏览页在 P0-1.3（首次向导与配置双向同步）实现")
+			// 历史浏览页不在 P0-1.3 验收清单（卡面只含设置页与向导），
+			// 保持占位并在日志留痕，待后续卡补页面。
+			logger.Printf("查看历史：历史浏览页待后续任务卡实现")
 		})
 		onClick(menus[tray.MenuOpenLog], func() {
 			if err := openPath(logFile); err != nil {
@@ -188,7 +253,7 @@ func main() {
 		c.SetStateHook(func(s tray.State, detail string) {
 			systray.SetIcon(iconData(s))
 			systray.SetTooltip(tipFor(s, detail))
-			if syncer == nil {
+			if !syncAvailable() {
 				return
 			}
 			if s == tray.StatePaused {
