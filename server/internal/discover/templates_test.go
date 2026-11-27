@@ -74,7 +74,7 @@ func TestValidateTemplates(t *testing.T) {
 	valid := Template{
 		ID: "demo", Name: "Demo", Kind: "save", Mode: ModeMirrorDir,
 		ConflictPolicy: "handoff", Retention: "tiered",
-		Paths:        []PathSpec{{Base: BaseAppData, Rel: "Demo"}},
+		Paths:            []PathSpec{{Base: BaseAppData, Rel: "Demo"}},
 		PauseWhenRunning: []string{"demo.exe"},
 	}
 

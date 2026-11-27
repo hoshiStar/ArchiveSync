@@ -42,6 +42,11 @@ func joinForTest(base, rel string) string {
 // local_path / mode / pause_when_running 正确。
 func TestScanSixGamesAllHit(t *testing.T) {
 	tmp := t.TempDir()
+	// macOS 的临时目录经 /var 符号链接指向 /private/var；
+	// 候选路径会 EvalSymlinks 解析，fixture 期望值用同一基准。
+	if resolved, err := filepath.EvalSymlinks(tmp); err == nil {
+		tmp = resolved
+	}
 	appdata := tmp + "/AppData/Roaming"
 	localappdata := tmp + "/AppData/Local"
 	locallow := tmp + "/AppData/LocalLow"
@@ -87,15 +92,15 @@ func TestScanSixGamesAllHit(t *testing.T) {
 	}
 
 	want := map[string]struct {
-		path string
+		path  string
 		pause string
 	}{
-		"elden-ring":      {path: appdata + "/EldenRing", pause: "eldenring.exe"},
-		"stardew-valley":  {path: appdata + "/StardewValley/Saves", pause: "Stardew Valley.exe"},
-		"baldurs-gate-3":  {path: localappdata + "/Larian Studios/Baldur's Gate 3/PlayerProfiles/Public/Savegames", pause: "bg3.exe"},
-		"cyberpunk-2077":  {path: savedgames + "/CD Projekt Red/Cyberpunk 2077", pause: "Cyberpunk2077.exe"},
-		"hollow-knight":   {path: locallow + "/Team Cherry/Hollow Knight", pause: "hollow_knight.exe"},
-		"the-witcher-3":   {path: documents + "/The Witcher 3", pause: "witcher3.exe"},
+		"elden-ring":     {path: appdata + "/EldenRing", pause: "eldenring.exe"},
+		"stardew-valley": {path: appdata + "/StardewValley/Saves", pause: "Stardew Valley.exe"},
+		"baldurs-gate-3": {path: localappdata + "/Larian Studios/Baldur's Gate 3/PlayerProfiles/Public/Savegames", pause: "bg3.exe"},
+		"cyberpunk-2077": {path: savedgames + "/CD Projekt Red/Cyberpunk 2077", pause: "Cyberpunk2077.exe"},
+		"hollow-knight":  {path: locallow + "/Team Cherry/Hollow Knight", pause: "hollow_knight.exe"},
+		"the-witcher-3":  {path: documents + "/The Witcher 3", pause: "witcher3.exe"},
 	}
 	if len(byID) != len(want) {
 		t.Fatalf("候选数 = %d, want %d: %v", len(byID), len(want), got)
@@ -372,7 +377,12 @@ func TestScanProtonCompatdata(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("应命中 1 个 Proton 候选，实际 %v", got)
 	}
-	want := lib + "/steamapps/compatdata/1245620/pfx/drive_c/users/steamuser/EldenRing"
+	// t.TempDir() 在 macOS 上经 /var 符号链接指向 /private/var，
+	// 候选路径已 EvalSymlinks 解析，期望值同样解析后再比。
+	want, err := filepath.EvalSymlinks(lib + "/steamapps/compatdata/1245620/pfx/drive_c/users/steamuser/EldenRing")
+	if err != nil {
+		t.Fatalf("EvalSymlinks() error = %v", err)
+	}
 	if got[0].LocalPath != want {
 		t.Errorf("local_path = %q, want %q", got[0].LocalPath, want)
 	}

@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "templates": [
+    {
+      "id": "elden-ring",
+      "name": "Elden Ring",
+      "kind": "save",
+      "paths": [
+        { "base": "appdata", "rel": "EldenRing" }
+      ],
+      "mode": "mirror_dir",
+      "conflict_policy": "handoff",
+      "ignore_globs": [],
+      "pause_when_running": ["eldenring.exe", "eldenring"],
+      "retention": "tiered"
+    },
+    {
+      "id": "stardew-valley",
+      "name": "Stardew Valley",
+      "kind": "save",
+      "paths": [
+        { "base": "appdata", "rel": "StardewValley/Saves" },
+        { "base": "steam_userdata", "appid": 413150 }
+      ],
+      "mode": "mirror_dir",
+      "conflict_policy": "handoff",
+      "ignore_globs": [],
+      "pause_when_running": ["Stardew Valley.exe", "StardewModdingAPI.exe"],
+      "retention": "tiered"
+    },
+    {
+      "id": "baldurs-gate-3",
+      "name": "Baldur's Gate 3",
+      "kind": "save",
+      "paths": [
+        { "base": "localappdata", "rel": "Larian Studios/Baldur's Gate 3/PlayerProfiles/Public/Savegames" }
+      ],
+      "mode": "mirror_dir",
+      "conflict_policy": "handoff",
+      "ignore_globs": [],
+      "pause_when_running": ["bg3.exe", "bg3_dx11.exe"],
+      "retention": "tiered"
+    },
+    {
+      "id": "cyberpunk-2077",
+      "name": "Cyberpunk 2077",
+      "kind": "save",
+      "paths": [
+        { "base": "saved_games", "rel": "CD Projekt Red/Cyberpunk 2077" }
+      ],
+      "mode": "mirror_dir",
+      "conflict_policy": "handoff",
+      "ignore_globs": [],
+      "pause_when_running": ["Cyberpunk2077.exe"],
+      "retention": "tiered"
+    },
+    {
+      "id": "hollow-knight",
+      "name": "Hollow Knight",
+      "kind": "save",
+      "paths": [
+        { "base": "locallow", "rel": "Team Cherry/Hollow Knight" },
+        { "base": "appdata", "rel": "com.teamcherry.hollowknight", "os": "darwin" },
+        { "base": "steam_userdata", "appid": 367520 }
+      ],
+      "mode": "mirror_dir",
+      "conflict_policy": "handoff",
+      "ignore_globs": [],
+      "pause_when_running": ["hollow_knight.exe", "Hollow Knight"],
+      "retention": "tiered"
+    },
+    {
+      "id": "the-witcher-3",
+      "name": "The Witcher 3",
+      "kind": "save",
+      "paths": [
+        { "base": "documents", "rel": "The Witcher 3/gamesaves", "os": "windows" },
+        { "base": "documents", "rel": "The Witcher 3", "os": "darwin" }
+      ],
+      "mode": "mirror_dir",
+      "conflict_policy": "handoff",
+      "ignore_globs": [],
+      "pause_when_running": ["witcher3.exe", "Witcher 3"],
+      "retention": "tiered"
+    }
+  ]
+}
