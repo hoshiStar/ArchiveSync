@@ -301,7 +301,7 @@ Content-Length: 262144
 | `GET /api/v1/folders` | 列出文件夹 |
 | `PUT /api/v1/folders/{id}` | 创建/更新文件夹；`sync_mode` 三态 `inherit` / `sync` / `localOnly`，非法值 `400 invalid_sync_mode`；`version_retention` 二态 `count` / `tiered`，非法值 `400 invalid_version_retention`；`conflict_policy` 三态 `keep_both` / `lww` / `handoff`，非法值 `400 invalid_conflict_policy` |
 | `GET /api/v1/objects?folder=<id>` | 列出对象；默认排除墓碑，`?include_tombstoned=true` 包含 |
-| `GET /api/v1/objects/{id}` | 查单个对象的元数据；响应含 `current_version_id`（客户端下一次上传要带的基线版本就是它） |
+| `GET /api/v1/objects/{id}` | 查单个对象的元数据；响应含 `current_version_id`（客户端下一次上传要带的基线版本就是它）与 `current_version_device_id`（当前版本的上传设备，P0-4.1 接力分级判定用） |
 | `PUT /api/v1/objects/{id}` | 创建/更新对象（直接写元数据，不走分块上传时用） |
 | `DELETE /api/v1/objects/{id}` | 置墓碑（不物理删除）；幂等，重复删返回 `already_tombstoned` |
 | `GET /api/v1/changelog?since=<seq>` | 增量拉取变更，`seq > since` 升序，响应含 `latest_seq` |
@@ -317,6 +317,7 @@ Content-Length: 262144
     "logical_path": "/Documents/report.bin",
     "name": "report.bin",
     "current_version_id": "ver_7c1f0a4e9d2b6f8a3c5e1d0b9a8f7c6d",
+    "current_version_device_id": "dev_1a2b3c4d",
     "size": 300000,
     "content_hash": "b2aa...",
     "tombstoned": false,
@@ -325,6 +326,16 @@ Content-Length: 262144
   }
 }
 ```
+
+**`current_version_device_id`（P0-4.1）**：当前版本的上传设备 ID（`object_versions.device_id`，
+服务端在接收该版本时从令牌取得并落库，客户端无法伪造）。Agent 在上传收到
+`409 base_version_conflict` 后读它做**接力分级判定**（设计文档 v1.4 第 14 节第 5 条）：
+等于本机设备（本机 device_id 同样由服务端在下发的版本行里给出，不靠显示名比对）→
+按现有逻辑以最新版本为新基线重试一次；不等于本机 → **不重试、不上传**，等用户在
+「用云端的 / 保留本机并覆盖云端 / 两份都留」之间选择。该字段出现在单对象 `GET`
+与本对象 `PUT` 的响应里；`GET /api/v1/objects` 列表不带它（列表逐对象回查版本行
+是 N+1 查询，且列表场景用不到）。当前版本不存在、或该版本的设备记录为空（旧数据）
+时字段省略，客户端按「无法判定」回退到原有 `lww` 行为。
 
 | 情况 | 状态码 | 响应体 `error` |
 |---|---|---|
@@ -336,7 +347,7 @@ Content-Length: 262144
 
 **为什么这个端点只补字段、不改既有语义**：它返回的对象字段与 `GET /api/v1/objects` 列表里的是同一套（`objectView`），`current_version_id` 本来就在列表里，只是单对象查询此前没有端点。加这个端点只是把同一份数据换个取法，不引入新的字段语义。
 
-对应：`internal/api/metadata.go`、`internal/api/auth.go`。
+对应：`internal/api/metadata.go`、`internal/api/auth.go`（`current_version_device_id` 由 `handleGetObject` 经 `metadata.DB.GetVersion` 回查当前版本行取得）。
 
 **保留策略与冲突策略字段（P0-2.2）**：`GET /api/v1/folders` 与 `PUT /api/v1/folders/{id}`
 的文件夹表示新增两个字段（schema 见 `migrations/0006_version_retention.sql`）：
