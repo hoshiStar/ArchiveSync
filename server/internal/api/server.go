@@ -227,6 +227,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/objects/{id}/versions", s.requireAuth(s.handleListObjectVersions))
 	s.mux.HandleFunc("/api/v1/objects/{id}/rollback", s.requireAuth(s.handleRollbackObject))
 
+	// 版本固定（P0-2.2）：手动 pin 不参与分层裁剪，路径挂在版本维度。
+	s.mux.HandleFunc("/api/v1/versions/{version_id}/pin", s.requireAuth(s.handlePinVersion))
+
 	// 回收站恢复（任务 #11）：受认证保护。
 	s.mux.HandleFunc("/api/v1/objects/{id}/restore", s.requireAuth(s.handleRestoreObject))
 }

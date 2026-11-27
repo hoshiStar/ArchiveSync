@@ -88,6 +88,9 @@ type UploadCompleteResult struct {
 	Object  metadata.Object
 	Version metadata.ObjectVersion
 	Created bool
+	// RetentionCapped 是提交后按目录策略裁剪时触发单对象字节上限的标记；
+	// 裁剪失败或未装配裁剪钩子时为 false。
+	RetentionCapped bool
 }
 
 // uploadService 是 UploadsService 的真实实现。
@@ -257,18 +260,22 @@ func (u *uploadService) Complete(ctx context.Context, userID, uploadID string) (
 	// 提前 return 了，不会重复追加。所以裁剪条件不能写成 created——created 的
 	// 含义是「对象是这次新建的」，给已有对象追加第 2、3 个版本时它是 false，
 	// 按 created 判断会导致只有首次上传才裁剪、之后版本无限堆积。
+	result := UploadCompleteResult{Object: obj, Version: ver, Created: created}
 	if u.pruner != nil {
 		// 传入 ctx 会被请求结束取消；裁剪是提交后的收尾工作，用 WithoutCancel 让它跑完。
 		out, pruneErr := u.pruner.Prune(context.WithoutCancel(ctx), userID, obj.ID)
 		if pruneErr != nil {
 			// 裁剪失败不影响上传结果，见 NewUploadServiceWithPruner 的注释。
 			log.Printf("[prune] 提交新版本后裁剪旧版本失败（本次上传仍成功）: object_id=%s err=%v", obj.ID, pruneErr)
-		} else if out.Pruned > 0 || out.FailedDeletes > 0 {
-			log.Printf("[prune] 提交新版本后裁剪旧版本: object_id=%s 删除 %d 个版本，保留 %d 个，删盘失败 %d 个",
-				obj.ID, out.Pruned, out.Remaining, out.FailedDeletes)
+		} else {
+			result.RetentionCapped = out.RetentionCapped
+			if out.Pruned > 0 || out.FailedDeletes > 0 {
+				log.Printf("[prune] 提交新版本后裁剪旧版本: object_id=%s 删除 %d 个版本，保留 %d 个，删盘失败 %d 个",
+					obj.ID, out.Pruned, out.Remaining, out.FailedDeletes)
+			}
 		}
 	}
-	return UploadCompleteResult{Object: obj, Version: ver, Created: created}, nil
+	return result, nil
 }
 
 // checkSessionWritable 判断会话当前是否还能接收字节。
@@ -429,6 +436,9 @@ type uploadCompleteResponse struct {
 	Object  objectView  `json:"object"`
 	Version versionView `json:"version"`
 	Created bool        `json:"created"`
+	// RetentionCapped：本次提交后的按目录策略裁剪触发了单对象字节上限。
+	// 始终回（false 也回），旧客户端忽略未知字段不受影响。
+	RetentionCapped bool `json:"retention_capped"`
 }
 
 // handleCompleteUpload 处理 POST /api/v1/uploads/{id}/complete（受保护）。
@@ -453,9 +463,10 @@ func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, uploadCompleteResponse{
-		Object:  newObjectView(res.Object),
-		Version: newVersionView(res.Version),
-		Created: res.Created,
+		Object:          newObjectView(res.Object),
+		Version:         newVersionView(res.Version),
+		Created:         res.Created,
+		RetentionCapped: res.RetentionCapped,
 	})
 }
 

@@ -74,6 +74,10 @@ var (
 	ErrObjectNotFound = errors.New("metadata: 对象不存在")
 	// ErrInvalidSyncMode 表示 sync_mode 不是三态之一。
 	ErrInvalidSyncMode = errors.New("metadata: sync_mode 必须是 inherit/sync/localOnly 之一")
+	// ErrInvalidVersionRetention 表示 version_retention 不是 count/tiered 之一。
+	ErrInvalidVersionRetention = errors.New("metadata: version_retention 必须是 count/tiered 之一")
+	// ErrInvalidConflictPolicy 表示 conflict_policy 不是 keep_both/lww/handoff 之一。
+	ErrInvalidConflictPolicy = errors.New("metadata: conflict_policy 必须是 keep_both/lww/handoff 之一")
 	// ErrInvalidInput 表示必填字段缺失或取值越界。
 	ErrInvalidInput = errors.New("metadata: 输入不合法")
 	// ErrPathConflict 表示同一用户下逻辑路径已被另一个 ID 占用。
@@ -90,17 +94,57 @@ func ValidSyncMode(mode string) bool {
 	}
 }
 
+// 目录级保留与冲突策略（设计文档 v1.4 第 14 节第 6 条、第 190 行）。
+//
+// 目录行只存模式，分层参数（recent/桶数/字节上限）是冻结默认值，
+// 由 versioning.DefaultPolicy 统一给出——改参数等于改产品规则，去那里改。
+const (
+	// VersionRetentionCount 按个数保留（文档类，最近 5 版）。
+	VersionRetentionCount = "count"
+	// VersionRetentionTiered 分层保留（存档类）。
+	VersionRetentionTiered = "tiered"
+
+	// ConflictPolicyKeepBoth 冲突时两份都留（文档类默认）。
+	ConflictPolicyKeepBoth = "keep_both"
+	// ConflictPolicyLWW 同设备并发时后写胜（存档类同设备）。
+	ConflictPolicyLWW = "lww"
+	// ConflictPolicyHandoff 跨设备旧档不覆盖新档，等用户选择（存档类跨设备）。
+	ConflictPolicyHandoff = "handoff"
+)
+
+// ValidVersionRetention 判断取值是否是合法的保留策略。
+func ValidVersionRetention(mode string) bool {
+	switch mode {
+	case VersionRetentionCount, VersionRetentionTiered:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidConflictPolicy 判断取值是否是合法的冲突策略。
+func ValidConflictPolicy(mode string) bool {
+	switch mode {
+	case ConflictPolicyKeepBoth, ConflictPolicyLWW, ConflictPolicyHandoff:
+		return true
+	default:
+		return false
+	}
+}
+
 // Folder 是 folders 表的一行。
 type Folder struct {
-	ID          string
-	UserID      string
-	ParentID    string // 空表示顶层
-	LogicalPath string
-	Name        string
-	SyncMode    string
-	DeletedAt   time.Time
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID               string
+	UserID           string
+	ParentID         string // 空表示顶层
+	LogicalPath      string
+	Name             string
+	SyncMode         string
+	VersionRetention string
+	ConflictPolicy   string
+	DeletedAt        time.Time
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 // Deleted 表示该文件夹已被逻辑删除。
@@ -125,14 +169,20 @@ type Object struct {
 func (o Object) Tombstoned() bool { return !o.TombstonedAt.IsZero() }
 
 // ObjectVersion 是 object_versions 表的一行。
+//
+// Pinned / PinExpiresAt / CheckpointKind 来自 0006 迁移：pin（含恢复前保护）
+// 不参与分层裁剪；CheckpointKind 记录保留原因，写入时默认 recent。
 type ObjectVersion struct {
-	ID          string
-	ObjectID    string
-	StorageKey  string
-	ContentHash string
-	Size        int64
-	DeviceID    string
-	CreatedAt   time.Time
+	ID             string
+	ObjectID       string
+	StorageKey     string
+	ContentHash    string
+	Size           int64
+	DeviceID       string
+	CreatedAt      time.Time
+	Pinned         bool
+	PinExpiresAt   time.Time // 零值表示永久（或未固定）
+	CheckpointKind string
 }
 
 // Change 是 changelog 表的一行，供客户端增量拉取。
@@ -157,6 +207,10 @@ type FolderInput struct {
 	Name        string
 	ParentID    string
 	SyncMode    string
+	// VersionRetention / ConflictPolicy 可空：更新时留空即保持原值，
+	// 新建时留空取默认值（count / keep_both）。非法枚举直接拒（ErrInvalid*）。
+	VersionRetention string
+	ConflictPolicy   string
 }
 
 // ObjectInput 是写入对象元数据的入参。
@@ -184,6 +238,12 @@ func (d *DB) UpsertFolder(ctx context.Context, userID string, in FolderInput) (F
 	if in.SyncMode != "" && !ValidSyncMode(in.SyncMode) {
 		return Folder{}, false, ErrInvalidSyncMode
 	}
+	if in.VersionRetention != "" && !ValidVersionRetention(in.VersionRetention) {
+		return Folder{}, false, fmt.Errorf("%w: %q", ErrInvalidVersionRetention, in.VersionRetention)
+	}
+	if in.ConflictPolicy != "" && !ValidConflictPolicy(in.ConflictPolicy) {
+		return Folder{}, false, fmt.Errorf("%w: %q", ErrInvalidConflictPolicy, in.ConflictPolicy)
+	}
 
 	now := time.Now()
 
@@ -210,20 +270,30 @@ func (d *DB) UpsertFolder(ctx context.Context, userID string, in FolderInput) (F
 		if in.SyncMode != "" {
 			next.SyncMode = in.SyncMode
 		}
+		if in.VersionRetention != "" {
+			next.VersionRetention = in.VersionRetention
+		}
+		if in.ConflictPolicy != "" {
+			next.ConflictPolicy = in.ConflictPolicy
+		}
 
 		if next.LogicalPath == existing.LogicalPath &&
 			next.Name == existing.Name &&
 			next.ParentID == existing.ParentID &&
-			next.SyncMode == existing.SyncMode {
+			next.SyncMode == existing.SyncMode &&
+			next.VersionRetention == existing.VersionRetention &&
+			next.ConflictPolicy == existing.ConflictPolicy {
 			// 幂等重复提交：不写 changelog，直接返回现有状态。
 			return existing, false, nil
 		}
 
 		const q = `UPDATE folders
-		           SET parent_id = ?, logical_path = ?, name = ?, sync_mode = ?, updated_at = ?
+		           SET parent_id = ?, logical_path = ?, name = ?, sync_mode = ?,
+		               version_retention = ?, conflict_policy = ?, updated_at = ?
 		           WHERE id = ? AND user_id = ?`
 		if _, err := tx.ExecContext(ctx, q,
-			nullText(next.ParentID), next.LogicalPath, next.Name, next.SyncMode, now.UnixMilli(),
+			nullText(next.ParentID), next.LogicalPath, next.Name, next.SyncMode,
+			next.VersionRetention, next.ConflictPolicy, now.UnixMilli(),
 			in.ID, userID,
 		); err != nil {
 			return Folder{}, false, wrapConstraint(err, "更新文件夹失败")
@@ -248,12 +318,22 @@ func (d *DB) UpsertFolder(ctx context.Context, userID string, in FolderInput) (F
 		if mode == "" {
 			mode = SyncModeInherit
 		}
+		retention := in.VersionRetention
+		if retention == "" {
+			retention = VersionRetentionCount
+		}
+		conflict := in.ConflictPolicy
+		if conflict == "" {
+			conflict = ConflictPolicyKeepBoth
+		}
 
 		const q = `INSERT INTO folders
-		             (id, user_id, parent_id, logical_path, name, sync_mode, deleted_at, created_at, updated_at)
-		           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+		             (id, user_id, parent_id, logical_path, name, sync_mode,
+		              version_retention, conflict_policy, deleted_at, created_at, updated_at)
+		           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
 		if _, err := tx.ExecContext(ctx, q,
 			in.ID, userID, nullText(in.ParentID), in.LogicalPath, in.Name, mode,
+			retention, conflict,
 			now.UnixMilli(), now.UnixMilli(),
 		); err != nil {
 			return Folder{}, false, wrapConstraint(err, "创建文件夹失败")
@@ -264,14 +344,16 @@ func (d *DB) UpsertFolder(ctx context.Context, userID string, in FolderInput) (F
 		}
 
 		f := Folder{
-			ID:          in.ID,
-			UserID:      userID,
-			ParentID:    in.ParentID,
-			LogicalPath: in.LogicalPath,
-			Name:        in.Name,
-			SyncMode:    mode,
-			CreatedAt:   now,
-			UpdatedAt:   now,
+			ID:               in.ID,
+			UserID:           userID,
+			ParentID:         in.ParentID,
+			LogicalPath:      in.LogicalPath,
+			Name:             in.Name,
+			SyncMode:         mode,
+			VersionRetention: retention,
+			ConflictPolicy:   conflict,
+			CreatedAt:        now,
+			UpdatedAt:        now,
 		}
 		if err := tx.Commit(); err != nil {
 			return Folder{}, false, fmt.Errorf("metadata: 提交文件夹创建失败: %w", err)
@@ -286,7 +368,7 @@ func (d *DB) UpsertFolder(ctx context.Context, userID string, in FolderInput) (F
 // ListFolders 列出本用户的所有文件夹，按逻辑路径升序。
 func (d *DB) ListFolders(ctx context.Context, userID string) ([]Folder, error) {
 	const q = `SELECT id, user_id, parent_id, logical_path, name, sync_mode,
-	                  deleted_at, created_at, updated_at
+	                  version_retention, conflict_policy, deleted_at, created_at, updated_at
 	           FROM folders WHERE user_id = ?
 	           ORDER BY logical_path ASC, id ASC`
 	rows, err := d.QueryContext(ctx, q, userID)
@@ -471,15 +553,19 @@ func (d *DB) GetVersion(ctx context.Context, id string) (ObjectVersion, error) {
 	if strings.TrimSpace(id) == "" {
 		return ObjectVersion{}, fmt.Errorf("%w: 版本 ID 不能为空", ErrInvalidInput)
 	}
-	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at
+	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at,
+	                  pinned, pin_expires_at, checkpoint_kind
 	           FROM object_versions WHERE id = ?`
 	var (
-		v         ObjectVersion
-		deviceID  sql.NullString
-		createdAt int64
+		v          ObjectVersion
+		deviceID   sql.NullString
+		createdAt  int64
+		pinned     int64
+		pinExpires sql.NullInt64
 	)
 	err := d.QueryRowContext(ctx, q, id).Scan(&v.ID, &v.ObjectID, &v.StorageKey,
-		&v.ContentHash, &v.Size, &deviceID, &createdAt)
+		&v.ContentHash, &v.Size, &deviceID, &createdAt,
+		&pinned, &pinExpires, &v.CheckpointKind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ObjectVersion{}, ErrObjectNotFound
 	}
@@ -488,6 +574,8 @@ func (d *DB) GetVersion(ctx context.Context, id string) (ObjectVersion, error) {
 	}
 	v.DeviceID = deviceID.String
 	v.CreatedAt = time.UnixMilli(createdAt)
+	v.Pinned = pinned != 0
+	v.PinExpiresAt = timeFromNull(pinExpires)
 	return v, nil
 }
 
@@ -672,7 +760,7 @@ func latestSeqTx(ctx context.Context, tx *sql.Tx, userID string) (int64, error) 
 // getFolderTx 在事务内按 ID 读文件夹；不属于该用户时按不存在处理，防止用 ID 探测。
 func getFolderTx(ctx context.Context, tx *sql.Tx, userID, id string) (Folder, error) {
 	const q = `SELECT id, user_id, parent_id, logical_path, name, sync_mode,
-	                  deleted_at, created_at, updated_at
+	                  version_retention, conflict_policy, deleted_at, created_at, updated_at
 	           FROM folders WHERE id = ? AND user_id = ?`
 	row := tx.QueryRowContext(ctx, q, id, userID)
 	f, err := scanFolder(row)
@@ -716,6 +804,7 @@ func scanFolder(row rowScanner) (Folder, error) {
 		updatedAt int64
 	)
 	if err := row.Scan(&f.ID, &f.UserID, &parentID, &f.LogicalPath, &f.Name, &f.SyncMode,
+		&f.VersionRetention, &f.ConflictPolicy,
 		&deletedAt, &createdAt, &updatedAt); err != nil {
 		return Folder{}, err
 	}

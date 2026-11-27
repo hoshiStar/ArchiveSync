@@ -156,7 +156,8 @@ func (d *DB) ListVersions(ctx context.Context, userID, objectID string, limit in
 // listVersionsUnscoped 只按 object_id 取版本，不做归属校验。
 // 调用方必须已经确认过该对象属于这个用户（GetObject / getObjectTx）。
 func (d *DB) listVersionsUnscoped(ctx context.Context, objectID string, limit int) ([]ObjectVersion, error) {
-	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at
+	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at,
+	                  pinned, pin_expires_at, checkpoint_kind
 	           FROM object_versions WHERE object_id = ?
 	           ORDER BY created_at DESC, id DESC LIMIT ?`
 	rows, err := d.QueryContext(ctx, q, objectID, clampVersionLimit(limit))
@@ -168,16 +169,21 @@ func (d *DB) listVersionsUnscoped(ctx context.Context, objectID string, limit in
 	out := make([]ObjectVersion, 0, 8)
 	for rows.Next() {
 		var (
-			v         ObjectVersion
-			deviceID  sql.NullString
-			createdAt int64
+			v          ObjectVersion
+			deviceID   sql.NullString
+			createdAt  int64
+			pinned     int64
+			pinExpires sql.NullInt64
 		)
 		if err := rows.Scan(&v.ID, &v.ObjectID, &v.StorageKey, &v.ContentHash,
-			&v.Size, &deviceID, &createdAt); err != nil {
+			&v.Size, &deviceID, &createdAt,
+			&pinned, &pinExpires, &v.CheckpointKind); err != nil {
 			return nil, fmt.Errorf("metadata: 解析对象版本失败: %w", err)
 		}
 		v.DeviceID = deviceID.String
 		v.CreatedAt = time.UnixMilli(createdAt)
+		v.Pinned = pinned != 0
+		v.PinExpiresAt = timeFromNull(pinExpires)
 		out = append(out, v)
 	}
 	if err := rows.Err(); err != nil {
@@ -279,9 +285,153 @@ func (d *DB) PruneVersions(ctx context.Context, userID, objectID string, keep in
 	return result, nil
 }
 
+// PruneVersionsForPolicy 按对象所属目录的保留策略裁剪旧版本。
+//
+// 目录 version_retention = count（或对象不属于任何目录）时与 PruneVersions
+// 的默认行为完全一致（保留最近 5 个 + current）；tiered 时走分层保留
+// （versioning.PlanTiered），pin 与 current 永不裁，并把保留版本的
+// checkpoint_kind 按保留原因回填落库。第二个返回值表示本轮触发了
+// 单对象字节上限（retention_capped），调用方随响应透出。
+// 与 PruneVersions 同样的约束：只在事务内删行，磁盘文件由调用方在事务外删。
+func (d *DB) PruneVersionsForPolicy(
+	ctx context.Context, userID, objectID string, now time.Time,
+) (PruneResult, bool, error) {
+	policy, err := d.policyForObject(ctx, userID, objectID)
+	if err != nil {
+		return PruneResult{}, false, err
+	}
+	return d.pruneVersionsWithPolicy(ctx, userID, objectID, now, policy)
+}
+
+// policyForObject 读对象生效的保留策略：对象有目录时用目录的
+// version_retention，否则（旧客户端/根级对象）按文档类 count。
+func (d *DB) policyForObject(ctx context.Context, userID, objectID string) (versioning.Policy, error) {
+	obj, err := d.GetObject(ctx, userID, objectID)
+	if err != nil {
+		return versioning.Policy{}, err
+	}
+	mode := versioning.ModeCount
+	if obj.FolderID != "" {
+		f, err := d.GetFolder(ctx, userID, obj.FolderID)
+		if err == nil && f.VersionRetention == VersionRetentionTiered {
+			mode = versioning.ModeTiered
+		} else if err != nil && !errors.Is(err, ErrFolderNotFound) {
+			return versioning.Policy{}, err
+		}
+	}
+	return versioning.DefaultPolicy(mode), nil
+}
+
+// pruneVersionsWithPolicy 是 PruneVersionsForPolicy 的实现体，策略由调用方给定
+// （内部测试用它注入小字节上限验证 retention_capped）。
+//
+// 事务边界与 PruneVersions 相同：读对象与版本 → 纯函数判定 → 事务内删行 +
+// 回填 kind + 写 op=prune 变更 → 提交；Pruned 的 storage_key 交调用方删盘。
+func (d *DB) pruneVersionsWithPolicy(
+	ctx context.Context, userID, objectID string, now time.Time, policy versioning.Policy,
+) (PruneResult, bool, error) {
+	if strings.TrimSpace(objectID) == "" {
+		return PruneResult{}, false, fmt.Errorf("%w: 对象 ID 不能为空", ErrInvalidInput)
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return PruneResult{}, false, fmt.Errorf("metadata: 开启裁剪事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	obj, err := getObjectTx(ctx, tx, userID, objectID)
+	if err != nil {
+		return PruneResult{}, false, err
+	}
+
+	versions, err := versionsTx(ctx, tx, objectID)
+	if err != nil {
+		return PruneResult{}, false, err
+	}
+
+	plan := make([]versioning.Version, 0, len(versions))
+	for _, v := range versions {
+		plan = append(plan, versioning.Version{
+			ID:             v.ID,
+			ObjectID:       v.ObjectID,
+			StorageKey:     v.StorageKey,
+			ContentHash:    v.ContentHash,
+			Size:           v.Size,
+			DeviceID:       v.DeviceID,
+			CreatedAt:      v.CreatedAt,
+			Pinned:         v.Pinned,
+			PinExpiresAt:   v.PinExpiresAt,
+			CheckpointKind: v.CheckpointKind,
+		})
+	}
+
+	var (
+		retained, pruned []versioning.Version
+		capped           bool
+	)
+	if policy.Mode == versioning.ModeCount {
+		retained, pruned = versioning.Plan(plan, obj.CurrentVersionID, policy.MaxVersions)
+	} else {
+		retained, pruned, capped = versioning.PlanTiered(plan, obj.CurrentVersionID, now, policy)
+	}
+
+	// 按 ID 回查原始 ObjectVersion，避免在两个结构之间来回转换丢字段。
+	byID := make(map[string]ObjectVersion, len(versions))
+	for _, v := range versions {
+		byID[v.ID] = v
+	}
+	result := PruneResult{ObjectID: objectID}
+	for _, v := range retained {
+		kept := byID[v.ID]
+		// 分层计划回填的保留原因落库（count 模式不改 kind）。
+		if v.CheckpointKind != kept.CheckpointKind {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE object_versions SET checkpoint_kind = ? WHERE id = ?`,
+				v.CheckpointKind, v.ID); err != nil {
+				return PruneResult{}, false, fmt.Errorf("metadata: 回填检查点类型失败: %w", err)
+			}
+		}
+		kept.CheckpointKind = v.CheckpointKind
+		result.Kept = append(result.Kept, kept)
+	}
+	for _, v := range pruned {
+		result.Pruned = append(result.Pruned, byID[v.ID])
+	}
+
+	if len(result.Pruned) == 0 {
+		if err := tx.Commit(); err != nil {
+			return PruneResult{}, false, fmt.Errorf("metadata: 提交裁剪失败: %w", err)
+		}
+		return result, capped, nil
+	}
+
+	const delVersion = `DELETE FROM object_versions WHERE id = ? AND object_id = ?`
+	for _, v := range result.Pruned {
+		if _, err := tx.ExecContext(ctx, delVersion, v.ID, objectID); err != nil {
+			return PruneResult{}, false, fmt.Errorf("metadata: 删除旧版本失败: %w", err)
+		}
+	}
+
+	for _, v := range result.Pruned {
+		if err := insertChange(ctx, tx, userID, EntityObject, objectID, OpPrune, v.ID, "", now); err != nil {
+			return PruneResult{}, false, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return PruneResult{}, false, fmt.Errorf("metadata: 提交裁剪失败: %w", err)
+	}
+	return result, capped, nil
+}
+
 // versionsTx 在事务内按创建时间倒序读某对象的全部版本。
 func versionsTx(ctx context.Context, tx *sql.Tx, objectID string) ([]ObjectVersion, error) {
-	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at
+	const q = `SELECT id, object_id, storage_key, content_hash, size, device_id, created_at,
+	                  pinned, pin_expires_at, checkpoint_kind
 	           FROM object_versions WHERE object_id = ?
 	           ORDER BY created_at DESC, id DESC`
 	rows, err := tx.QueryContext(ctx, q, objectID)
@@ -293,16 +443,21 @@ func versionsTx(ctx context.Context, tx *sql.Tx, objectID string) ([]ObjectVersi
 	out := make([]ObjectVersion, 0, 8)
 	for rows.Next() {
 		var (
-			v         ObjectVersion
-			deviceID  sql.NullString
-			createdAt int64
+			v          ObjectVersion
+			deviceID   sql.NullString
+			createdAt  int64
+			pinned     int64
+			pinExpires sql.NullInt64
 		)
 		if err := rows.Scan(&v.ID, &v.ObjectID, &v.StorageKey, &v.ContentHash,
-			&v.Size, &deviceID, &createdAt); err != nil {
+			&v.Size, &deviceID, &createdAt,
+			&pinned, &pinExpires, &v.CheckpointKind); err != nil {
 			return nil, fmt.Errorf("metadata: 解析对象版本失败: %w", err)
 		}
 		v.DeviceID = deviceID.String
 		v.CreatedAt = time.UnixMilli(createdAt)
+		v.Pinned = pinned != 0
+		v.PinExpiresAt = timeFromNull(pinExpires)
 		out = append(out, v)
 	}
 	if err := rows.Err(); err != nil {
