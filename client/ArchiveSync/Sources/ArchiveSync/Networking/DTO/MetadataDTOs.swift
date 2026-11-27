@@ -146,6 +146,9 @@ struct RestoreResponse: Codable {
 
 /// GET /api/v1/objects/{id}/versions 单条历史版本（versions.go versionListView）。
 /// 不返回 storage_key（服务端磁盘布局细节，客户端不依赖）；is_current 由服务端标出当前版。
+/// pinned / checkpointKind 为 P0-2.2 新增：pinned 固定标记；checkpoint_kind ∈
+/// recent / ten_minute / hourly / daily / manual / pre_restore。两者只在 UI 层经
+/// VersionLabels 映射为中文徽标，不把枚举字面量直接展示。可选解码兼容旧服务端。
 struct VersionListItem: Codable, Identifiable {
     let id: String
     let size: Int64
@@ -153,6 +156,8 @@ struct VersionListItem: Codable, Identifiable {
     let deviceId: String?
     let createdAt: String
     let isCurrent: Bool
+    let pinned: Bool?
+    let checkpointKind: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -161,6 +166,33 @@ struct VersionListItem: Codable, Identifiable {
         case deviceId = "device_id"
         case createdAt = "created_at"
         case isCurrent = "is_current"
+        case pinned
+        case checkpointKind = "checkpoint_kind"
+    }
+}
+
+/// GET /api/v1/objects/{id}/versions 的 retention 概要（versions.go retentionView，P0-2.2）。
+/// 目录行只存模式，参数为服务端冻结默认值；两种模式各自只出现属于自己的字段，
+/// 因此数值字段全部可选。mode ∈ count / tiered；未知模式由 UI 按 count 口径回退。
+struct RetentionSummaryView: Codable {
+    let mode: String?
+    let conflictPolicy: String?
+    let maxVersions: Int?
+    let recent: Int?
+    let tenMinute: Int?
+    let hourly: Int?
+    let daily: Int?
+    let maxBytes: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case conflictPolicy = "conflict_policy"
+        case maxVersions = "max_versions"
+        case recent
+        case tenMinute = "ten_minute"
+        case hourly
+        case daily
+        case maxBytes = "max_bytes"
     }
 }
 
@@ -170,12 +202,15 @@ struct VersionsResponse: Codable {
     let objectID: String
     let currentVersionID: String?
     let retainedLimit: Int
+    /// 对象所属目录的保留策略概要（P0-2.2）；旧服务端缺失时按 count 口径回退。
+    let retention: RetentionSummaryView?
     let versions: [VersionListItem]
 
     enum CodingKeys: String, CodingKey {
         case objectID = "object_id"
         case currentVersionID = "current_version_id"
         case retainedLimit = "retained_limit"
+        case retention
         case versions
     }
 }

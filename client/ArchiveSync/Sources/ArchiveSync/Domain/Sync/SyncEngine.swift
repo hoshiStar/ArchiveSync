@@ -908,6 +908,7 @@ final class SyncEngine {
     // MARK: - 版本历史与回滚
 
     /// 版本历史一行（UI 只读快照；字段对齐服务端 VersionListItem）。
+    /// pinned / checkpointKind 由 UI 层经 VersionLabels 映射为中文徽标，不在本层展开。
     struct VersionRow: Identifiable {
         let id: String
         let size: Int64
@@ -915,6 +916,15 @@ final class SyncEngine {
         let deviceID: String?
         let createdAt: String
         let isCurrent: Bool
+        let pinned: Bool
+        let checkpointKind: String?
+    }
+
+    /// 对象所属目录的保留策略概要（P0-2.2）；旧服务端缺失时 mode/maxVersions 均为 nil，
+    /// UI 按 count 口径回退。
+    struct RetentionSummary {
+        let mode: String?
+        let maxVersions: Int?
     }
 
     /// 一次版本列表查询结果。
@@ -922,6 +932,7 @@ final class SyncEngine {
         let objectID: String
         let currentVersionID: String?
         let retainedLimit: Int
+        let retention: RetentionSummary?
         let versions: [VersionRow]
         var id: String { objectID }
     }
@@ -955,11 +966,16 @@ final class SyncEngine {
                            contentHash: v.contentHash,
                            deviceID: v.deviceId,
                            createdAt: v.createdAt,
-                           isCurrent: v.isCurrent)
+                           isCurrent: v.isCurrent,
+                           pinned: v.pinned ?? false,
+                           checkpointKind: v.checkpointKind)
             }
             return .loaded(VersionHistory(objectID: resp.objectID,
                                            currentVersionID: resp.currentVersionID,
                                            retainedLimit: resp.retainedLimit,
+                                           retention: resp.retention.map {
+                                               RetentionSummary(mode: $0.mode, maxVersions: $0.maxVersions)
+                                           },
                                            versions: rows))
         } catch {
             return .failed(describe(error: error, statusCode: nil))

@@ -3,6 +3,8 @@
 //  ArchiveSync
 //
 //  Task #19：B2 文件详情（含已删除对象态；版本历史 G-1 占位）。
+//  P0-2.4：版本行增徽标（已固定/检查点，统一中文映射，见 VersionLabels），
+//  section footer 按目录保留策略（分层/5 版）说明；完整改造在 P0-3.2。
 //  ⚠️ 本源码未经 Mac 编译验证（Task #19）：验收口径为结构审查 + 契约一致性 + 静态自查，
 //  Mac + Xcode 编译属后续真机收口，不在本卡范围。
 //
@@ -178,8 +180,12 @@ struct FileDetailView: View {
                 } header: {
                     Text("版本历史")
                 } footer: {
-                    if let history = versions, history.versions.count >= history.retainedLimit {
-                        Text("服务端仅保留最近 \(history.retainedLimit) 个版本，更早的修改已取不回。")
+                    // P0-2.4：footer 按目录保留策略说明（tiered → 分层文案；count/缺失 → 5 版文案）。
+                    // 无版本时保持旧占位行为，不显示 footer。
+                    if let history = versions, !history.versions.isEmpty {
+                        Text(VersionLabels.retentionFooter(mode: history.retention?.mode,
+                                                           maxVersions: history.retention?.maxVersions,
+                                                           retainedLimit: history.retainedLimit))
                     }
                 }
             }
@@ -234,6 +240,16 @@ struct FileDetailView: View {
                             .font(.caption2.bold())
                             .foregroundColor(.green)
                     }
+                    // P0-2.4 徽标：已固定（绿）/ 检查点（灰）等，统一经 VersionLabels 中文映射；
+                    // VoiceOver 读完整说法（如「已固定版本」），不读内部枚举字面量。
+                    if let badge = VersionLabels.badge(pinned: row.pinned,
+                                                       checkpointKind: row.checkpointKind,
+                                                       isCurrent: isCurrent) {
+                        Text(badge.text)
+                            .font(.caption2.bold())
+                            .foregroundColor(badgeColor(badge.tone))
+                            .accessibilityLabel(Text(badge.accessibilityLabel))
+                    }
                 }
                 Text("\(ByteFormatter.fileSize(row.size)) · \(versionTime(row.createdAt))")
                     .font(.footnote)
@@ -280,6 +296,14 @@ struct FileDetailView: View {
 
     private func shortID(_ id: String) -> String {
         String(id.prefix(12))
+    }
+
+    /// 徽标色调 → 颜色（逻辑在 VersionLabels，颜色属表现层）。
+    private func badgeColor(_ tone: VersionLabels.Tone) -> Color {
+        switch tone {
+        case .green: return .green
+        case .gray: return .gray
+        }
     }
 
     private func versionTime(_ raw: String) -> String {
