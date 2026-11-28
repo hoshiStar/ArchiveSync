@@ -2,11 +2,135 @@ package metadata
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 )
+
+// buildP0Database 造一个「只含 0001–0006 的带 P0 数据的库」：手动执行 0007 之前的
+// 迁移并登记 schema_migrations，再写入一套 P0 业务数据。用来验证 0007 在存量库
+// 上执行成功（P1-2.1 验收第一条）。
+func buildP0Database(t *testing.T, dir string) {
+	t.Helper()
+	path := filepath.Join(dir, DBFileName)
+	sqlDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("打开旧库失败: %v", err)
+	}
+	defer sqlDB.Close()
+
+	if _, err := sqlDB.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+		name       TEXT PRIMARY KEY,
+		applied_at INTEGER NOT NULL
+	)`); err != nil {
+		t.Fatalf("建 schema_migrations 失败: %v", err)
+	}
+
+	files, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("读取迁移清单失败: %v", err)
+	}
+	for _, f := range files {
+		if strings.HasPrefix(f.name, "0007") {
+			continue // 模拟升级前的旧库
+		}
+		if _, err := sqlDB.Exec(f.body); err != nil {
+			t.Fatalf("执行旧迁移 %s 失败: %v", f.name, err)
+		}
+		if _, err := sqlDB.Exec(`INSERT INTO schema_migrations (name, applied_at) VALUES (?, 1)`, f.name); err != nil {
+			t.Fatalf("登记旧迁移 %s 失败: %v", f.name, err)
+		}
+	}
+
+	// P0 业务数据：用户、两台设备、文件夹、对象、版本、changelog 各一条。
+	stmts := []string{
+		`INSERT INTO users (id, display_name, created_at) VALUES ('usr_local', 'P0 用户', 0)`,
+		`INSERT INTO devices (id, user_id, display_name, platform, fingerprint, revoked_at, last_seen_at, created_at)
+		 VALUES ('dev_p0_a', 'usr_local', 'PC-A', 'windows', '', NULL, NULL, 0)`,
+		`INSERT INTO devices (id, user_id, display_name, platform, fingerprint, revoked_at, last_seen_at, created_at)
+		 VALUES ('dev_p0_b', 'usr_local', 'PC-B', 'darwin', '', NULL, NULL, 0)`,
+		`INSERT INTO folders (id, user_id, parent_id, logical_path, name, sync_mode, deleted_at, created_at, updated_at)
+		 VALUES ('fld_p0', 'usr_local', NULL, '/P0', 'P0', 'inherit', NULL, 0, 0)`,
+		`INSERT INTO objects (id, user_id, folder_id, logical_path, name, current_version_id, size, content_hash, tombstoned_at, created_at, updated_at)
+		 VALUES ('obj_p0', 'usr_local', 'fld_p0', '/P0/a.dat', 'a.dat', 'ver_p0', 1, 'hash_p0', NULL, 0, 0)`,
+		`INSERT INTO object_versions (id, object_id, storage_key, content_hash, size, device_id, created_at)
+		 VALUES ('ver_p0', 'obj_p0', 'objects/obj_p0/ver_p0', 'hash_p0', 1, 'dev_p0_a', 0)`,
+		`INSERT INTO changelog (user_id, entity_type, entity_id, operation, version_id, device_id, created_at)
+		 VALUES ('usr_local', 'object', 'obj_p0', 'create', 'ver_p0', 'dev_p0_a', 0)`,
+	}
+	for _, s := range stmts {
+		if _, err := sqlDB.Exec(s); err != nil {
+			t.Fatalf("写入 P0 数据失败: %s: %v", s, err)
+		}
+	}
+}
+
+// TestOpenApplies0007OnP0Data 验收清单第一条：0007 迁移在带 P0 数据的库上执行成功，
+// 且二次 Open 不重复执行、P0 数据完好。
+func TestOpenApplies0007OnP0Data(t *testing.T) {
+	dir := t.TempDir()
+	buildP0Database(t, dir)
+
+	first, err := Open(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("在 P0 库上 Open（应用 0007）失败: %v", err)
+	}
+	first.Close()
+
+	second, err := Open(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("二次 Open 失败: %v", err)
+	}
+	defer second.Close()
+
+	// 0007 真的建出了表。
+	tables, err := second.Tables(context.Background())
+	if err != nil {
+		t.Fatalf("Tables 失败: %v", err)
+	}
+	found := false
+	for _, name := range tables {
+		if name == "device_commands" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("0007 应用后未出现 device_commands 表，实际表: %v", tables)
+	}
+
+	// 二次 Open 不重复执行：记录数等于迁移脚本数。
+	files, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("读取迁移清单失败: %v", err)
+	}
+	var applied int
+	if err := second.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&applied); err != nil {
+		t.Fatalf("查询 schema_migrations 失败: %v", err)
+	}
+	if applied != len(files) {
+		t.Errorf("schema_migrations 记录数 = %d，期望 %d（二次 Open 不应重复执行）", applied, len(files))
+	}
+
+	// P0 数据完好。
+	var (
+		devCount, objCount, logCount int
+	)
+	if err := second.QueryRow(`SELECT COUNT(*) FROM devices`).Scan(&devCount); err != nil {
+		t.Fatalf("查询 devices 失败: %v", err)
+	}
+	if err := second.QueryRow(`SELECT COUNT(*) FROM objects`).Scan(&objCount); err != nil {
+		t.Fatalf("查询 objects 失败: %v", err)
+	}
+	if err := second.QueryRow(`SELECT COUNT(*) FROM changelog`).Scan(&logCount); err != nil {
+		t.Fatalf("查询 changelog 失败: %v", err)
+	}
+	if devCount != 2 || objCount != 1 || logCount != 1 {
+		t.Errorf("P0 数据受损：devices=%d objects=%d changelog=%d，期望 2/1/1", devCount, objCount, logCount)
+	}
+}
 
 // wantTables 是设计文档第 5 节「服务端 SQLite」要求的逻辑实体对应的物理表。
 // 实体与表的对应关系：
@@ -21,6 +145,7 @@ import (
 var wantTables = []string{
 	"changelog",
 	"credentials",
+	"device_commands",
 	"devices",
 	"folders",
 	"object_versions",
