@@ -754,6 +754,37 @@ final class SyncEngine {
                                  needsReauthentication: needsReauthentication)
     }
 
+    // MARK: 服务器余量（P1-2.5；契约 §4.6 GET /server/storage）
+    //
+    // D1 私有云卡片的「已用 / 剩余」与占用明细页的数据源。只读统计、低频调用
+    // （页面出现与下拉刷新时各一次），没有轮询——余量不是实时状态。
+
+    /// 服务器余量取数结果（卡片与明细页共用；failed 携带三要素一体文案）。
+    enum StorageOutcome {
+        case loaded(ServerStorageResponse)
+        case failed(String)
+    }
+
+    /// 拉取服务器余量与占用明细（契约 §4.6.1；占用口径详见 DTO 注释）。
+    /// 拉取失败不抛异常：返回 .failed 三要素文案，卡片退回「已连接」基础态、
+    /// 明细页显示错误行——不做虚假展示，本地功能不受影响。
+    func fetchServerStorage() async -> StorageOutcome {
+        guard api.config != nil, api.tokenProvider?() != nil else {
+            return .failed("尚未连接服务器。本地功能不受影响。请先连接服务器，再查看服务器余量。")
+        }
+        do {
+            let resp = try await api.requestJSON(expect: ServerStorageResponse.self,
+                                                 path: APIEndpoints.serverStorage,
+                                                 method: "GET",
+                                                 token: true)
+            return .loaded(resp)
+        } catch let error as APIClientError {
+            return .failed(ErrorText.forConnectionError(error))
+        } catch {
+            return .failed("服务器余量暂时读不到。本地功能不受影响。请稍后刷新重试。")
+        }
+    }
+
     private static func makeItemSnapshot(_ f: ManagedFileItem) -> ItemSnapshot {
         // 状态读取与状态写入分离：这里只读 ManagedSyncState（引擎写），UI 不落库。
         var status = SyncStatus.localOnly.rawValue

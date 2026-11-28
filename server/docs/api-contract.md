@@ -832,6 +832,73 @@ source 发起一条指令。source 就是令牌所属设备，不接受在请求
 （`command_store.go`）、`internal/api` 指令 handler（`commands.go`）+ `routes()`、`internal/api/auth.go` 的
 `handleRevokeDevice` 同事务联动 `RevokeDeviceAndCancelCommands`）。
 
+### 4.6 服务端余量与占用明细（P1-2.5）
+
+手机位置页的 D1 私有云卡片要回答两个数：服务器上这份存档「已用多少」、服务器磁盘
+「还剩多少」。本节补齐设计文档 §8 预留的端点：一个只读端点，返回纯数字汇总与按目录
+的占用明细。**响应不含任何文件名与对象 ID**（隐私约定同路线图 §6：占用明细只到目录
+粒度，明细里的 `logical_path` 是目录的逻辑路径，不是文件名）。
+
+#### 4.6.1 `GET /api/v1/server/storage`
+
+挂 `requireAuth`；只接受 GET，其他方法 `405 method_not_allowed`。无请求体、无查询参数。
+
+响应 `200`：
+
+```json
+{
+  "total_bytes": 9634112,
+  "recycle_bytes": 3072,
+  "recycle_objects": 1,
+  "disk": { "total_bytes": 494384712704, "free_bytes": 123456789012 },
+  "by_folder": [
+    { "folder_id": "fld_saves", "logical_path": "/Saves", "objects": 2, "bytes": 9631040 }
+  ]
+}
+```
+
+字段口径（全部以本表为准）：
+
+| 字段 | 口径 |
+|---|---|
+| `total_bytes` | 该用户**全部版本行**（活跃对象 + 回收站对象）的 `SUM(object_versions.size)`。选全部版本而不是当前版本，是因为磁盘上每个历史版本都是一个真实文件，这个口径才能与 `objects/` 区磁盘文件逐个求和对账（版本裁剪同时去掉版本行与文件，两侧同步变小，口径始终一致） |
+| `recycle_bytes` | 其中回收站（墓碑）对象版本行的字节合计；是 `total_bytes` 的子集 |
+| `recycle_objects` | 墓碑对象的个数（不是版本数） |
+| `disk.total_bytes` / `disk.free_bytes` | 数据目录所在文件系统的总容量与剩余可用字节（unix `statfs` / Windows `GetDiskFreeSpaceEx`，`free_bytes` 取调用方可用量）。只读统计，服务端不据此做任何清理动作 |
+| `by_folder[]` | 活跃（非墓碑）对象按目录分组的占用：`objects` 是该目录下活跃对象个数（去重），`bytes` 是这些对象的**全部版本**字节合计；按 `bytes` 降序、同字节按 `logical_path` 升序，顺序稳定 |
+
+边界口径（有测试锁定）：
+
+- 空库（没有任何对象）：`total_bytes` / `recycle_bytes` / `recycle_objects` 为 0，
+  `by_folder` 是空数组 `[]`（不是 null），`disk` 照常返回。
+- 空文件夹（有目录行、没有活跃对象）**不出现**在 `by_folder`。
+- 回收站对象计入 `recycle_bytes` / `recycle_objects`，**不计入** `by_folder`。
+- `folder_id` 为空（不属于任何已登记目录）的对象计入 `total_bytes`（若已墓碑则计入
+  `recycle_bytes`），**不出现**在 `by_folder`；`folder_id` 指向**他人目录**的对象同理
+  （外键只约束目录 ID 存在，跨用户引用能落库，聚合时按「目录行缺失」口径排除）。
+  因此恒有 `total_bytes ≥ Σ by_folder.bytes + recycle_bytes`，差额即「无目录对象」——
+  客户端明细页不单独展示它，对账按上式理解。
+
+本端点的错误（**无新增错误码**，全部复用既有码）：
+
+| 情况 | 状态码 | 响应体 `error` |
+|---|---|---|
+| 返回成功 | `200` | —（响应体见上） |
+| 未带令牌或令牌失效 | `401` | `unauthorized` |
+| 非 GET 方法 | `405` | `method_not_allowed` |
+| 磁盘余量不可得（数据目录所在卷不可 stat，正常部署不会发生） | `500` | `internal_error` |
+
+**为什么磁盘余量只给数字不给路径**：剩余空间是服务器整盘的属性，与用户数据无关；
+返回路径会泄漏服务端目录布局，违反第 1 节「不把磁盘路径放进响应」。
+
+**已知取舍**：聚合是每次请求实时 `SUM` / `GROUP BY`，不物化。当前量级（个人自建、
+版本行有 `object_id` 索引可走）无虞；若将来超过十万版本行再议物化汇总（列入 P2
+backlog，见任务卡 P1-2.5 风险注记）。回滚：端点与卡片独立可下线，不影响既有端点。
+
+对应：`internal/api/storage_info.go`（handler + 路由）、`internal/api/diskusage_unix.go` /
+`diskusage_windows.go`（磁盘余量平台隔离，仿 `ioerr_unix.go` / `ioerr_windows.go` 先例）、
+`internal/metadata/storage_summary.go` 的 `SummarizeStorage`（聚合查询）。
+
 ---
 
 ## 5. 错误码与 HTTP 状态码对照表
@@ -843,7 +910,7 @@ source 发起一条指令。source 就是令牌所属设备，不接受在请求
 > 已逐条核对 `internal/api/commands.go` 中的常量定义与 `writeJSON` 调用。
 
 **范围说明**：第 1–4 节描述已冻结的端点（认证、上传、下载、元数据、回收站恢复、历史版本与回滚）；
-4.5 已随 P1-2.1 实现合入。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
+4.5 已随 P1-2.1 实现合入，4.6 已随 P1-2.5 实现合入。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
 
 | 错误码 | HTTP 状态 | 触发场景 | 定义位置 |
 |---|---|---|---|
@@ -895,6 +962,8 @@ source 发起一条指令。source 就是令牌所属设备，不接受在请求
   该码，`410 object_tombstoned` 只属下载端点，指令不使用）。`fail` 请求体里的 `error_code`（`game_running` / `file_locked` /
   `disk_full` / `download_failed` / `version_pruned`）与联动取消写入的 `target_revoked` / `source_revoked`
   是**指令的失败原因**，存在 `device_commands.error_code` 列里，不是 HTTP 错误码，不在本表。
+- 4.6 的余量端点同样复用既有码、不重复登记：`401 unauthorized`、`405 method_not_allowed`、
+  `500 internal_error`（磁盘余量不可得）。端点不产生任何新错误码。
 
 ---
 
@@ -952,5 +1021,6 @@ source 发起一条指令。source 就是令牌所属设备，不接受在请求
 | 4.2 回收站恢复 | `internal/api/lifecycle_handlers.go`、`internal/api/lifecycle.go`、`internal/metadata/lifecycle.go` |
 | 4.3 自动清理 | `internal/versioning/versioning.go`、`internal/metadata/lifecycle.go`、`internal/api/lifecycle.go` |
 | 4.5 设备指令队列 | `internal/api/commands.go`（handler + 路由）、`internal/metadata/command_store.go`（store）、`server/migrations/0007_device_commands.sql`（表）、`internal/api/auth.go`（撤销联动） |
+| 4.6 服务端余量与占用明细 | `internal/api/storage_info.go`（handler + 路由）、`internal/api/diskusage_unix.go` / `diskusage_windows.go`（磁盘余量）、`internal/metadata/storage_summary.go`（聚合查询） |
 | 5 错误码表 | `internal/api/{auth,metadata,uploads,download,lifecycle,ratelimit,commands}.go` |
 | 6 临时文件回收 | `internal/storage/reclaim.go` |

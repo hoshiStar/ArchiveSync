@@ -28,6 +28,9 @@
 		BBBBBBBB0000000000000028 /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000028 /* QRScannerView.swift */; };
 		BBBBBBBB0000000000000029 /* ScannedAddress.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000029 /* ScannedAddress.swift */; };
 		BBBBBBBB000000000000002A /* CommandDTOs.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000002A /* CommandDTOs.swift */; };
+		BBBBBBBB000000000000002D /* StorageDTOs.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000002D /* StorageDTOs.swift */; };
+		BBBBBBBB000000000000002E /* StorageUsageText.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000002E /* StorageUsageText.swift */; };
+		BBBBBBBB000000000000002F /* StorageDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000002F /* StorageDetailView.swift */; };
 		BBBBBBBB000000000000002B /* RemoteRestoreModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000002B /* RemoteRestoreModel.swift */; };
 		BBBBBBBB000000000000002C /* ShareSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000002C /* ShareSheet.swift */; };
 		BBBBBBBB000000000000000E /* FilesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000000E /* FilesView.swift */; };
@@ -79,6 +82,9 @@
 		AAAAAAAA0000000000000028 /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerView.swift; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000029 /* ScannedAddress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScannedAddress.swift; sourceTree = "<group>"; };
 		AAAAAAAA000000000000002A /* CommandDTOs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandDTOs.swift; sourceTree = "<group>"; };
+		AAAAAAAA000000000000002D /* StorageDTOs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageDTOs.swift; sourceTree = "<group>"; };
+		AAAAAAAA000000000000002E /* StorageUsageText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageUsageText.swift; sourceTree = "<group>"; };
+		AAAAAAAA000000000000002F /* StorageDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageDetailView.swift; sourceTree = "<group>"; };
 		AAAAAAAA000000000000002B /* RemoteRestoreModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteRestoreModel.swift; sourceTree = "<group>"; };
 		AAAAAAAA000000000000002C /* ShareSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareSheet.swift; sourceTree = "<group>"; };
 		AAAAAAAA000000000000000E /* FilesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesView.swift; sourceTree = "<group>"; };
@@ -270,6 +276,8 @@
 			isa = PBXGroup;
 			children = (
 				AAAAAAAA0000000000000018 /* StorageLocationsView.swift */,
+				AAAAAAAA000000000000002F /* StorageDetailView.swift */,
+				AAAAAAAA000000000000002E /* StorageUsageText.swift */,
 			);
 			path = StorageLocations;
 			sourceTree = "<group>";
@@ -302,6 +310,7 @@
 				AAAAAAAA000000000000001F /* MetadataDTOs.swift */,
 				AAAAAAAA0000000000000020 /* PairingDTOs.swift */,
 				AAAAAAAA0000000000000021 /* UploadDTOs.swift */,
+				AAAAAAAA000000000000002D /* StorageDTOs.swift */,
 			);
 			path = DTO;
 			sourceTree = "<group>";
@@ -421,6 +430,9 @@
 				BBBBBBBB000000000000002A /* CommandDTOs.swift in Sources */,
 				BBBBBBBB000000000000002B /* RemoteRestoreModel.swift in Sources */,
 				BBBBBBBB000000000000002C /* ShareSheet.swift in Sources */,
+				BBBBBBBB000000000000002D /* StorageDTOs.swift in Sources */,
+				BBBBBBBB000000000000002E /* StorageUsageText.swift in Sources */,
+				BBBBBBBB000000000000002F /* StorageDetailView.swift in Sources */,
 				BBBBBBBB0000000000000014 /* SettingsView.swift in Sources */,
 				BBBBBBBB0000000000000015 /* SettingsViewModel.swift in Sources */,
 				BBBBBBBB0000000000000016 /* ErrorBanner.swift in Sources */,

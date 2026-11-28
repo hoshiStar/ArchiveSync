@@ -41,6 +41,10 @@ enum APIEndpoints {
     // MARK: 变更日志（契约 §4；since 游标增量；limit 默认 100、上限 500）
     static let changelog = "/api/v1/changelog"
 
+    // MARK: 服务端余量（契约 §4.6，P1-2.5；挂 requireAuth）
+    /// GET /api/v1/server/storage — 余量与占用明细（只读统计；无新增错误码）。
+    static let serverStorage = "/api/v1/server/storage"
+
     // MARK: 设备指令队列（契约 §4.5，P1-2.1；全部挂 requireAuth）
     /// POST /api/v1/commands 发起；GET /api/v1/commands?role=target|source&since=<seq>&limit=
     /// 按角色游标拉取（since 是非负整数 seq，不是指令 id）。
