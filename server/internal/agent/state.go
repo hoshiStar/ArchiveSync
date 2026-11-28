@@ -70,6 +70,11 @@ type State struct {
 	DeviceID string `json:"device_id,omitempty"`
 	// ChangelogSeq 是已拉取的变更游标（P0-4.1 第 5 条）：下次从 seq > 它拉。
 	ChangelogSeq int64 `json:"changelog_seq,omitempty"`
+	// CommandsSeq 是已处置的指令游标（P1-2.2，契约 §4.5.4）：下次拉取 seq > 它。
+	// 只越过连续的终态指令（done/failed/canceled/expired）；排队中 / 执行中的
+	// 指令挡住游标，保证 agent 重启后能重新拉取接手（服务端租约超时后允许
+	// 重新执行）。旧 state.json 没有该字段按 0 处理，行为不变。
+	CommandsSeq int64 `json:"commands_seq,omitempty"`
 
 	path string
 }
