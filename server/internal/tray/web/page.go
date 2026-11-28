@@ -36,6 +36,7 @@ button.ghost { background:#eef1f6; color:var(--ink); }
 .cand .meta { font-size:12px; color:var(--sub); }
 .pill { display:inline-block; font-size:11px; border:1px solid var(--line); border-radius:999px;
         padding:1px 8px; color:var(--sub); margin-left:6px; }
+a { color:#2456c8; }
 .state { font-size:13px; padding:10px 12px; border-radius:8px; margin-bottom:14px; }
 .state.ok { background:#e8f4ee; color:var(--ok); }
 .state.bad { background:#fdecea; color:var(--bad); }
@@ -47,7 +48,8 @@ td, th { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); 
 <body>
 <div class="wrap">
   <h1>ArchiveSync 设置</h1>
-  <div class="sub">首次使用只需三步：连接服务器 → 选择游戏存档 → 开始备份。全程不需要手写 JSON 或填写目录编号。</div>
+  <div class="sub">首次使用只需三步：连接服务器 → 选择游戏存档 → 开始备份。全程不需要手写 JSON 或填写目录编号。
+    出门在外想连回来？<a href="/remote">设置远程访问</a>。</div>
 
   <div id="stateBanner" class="state hidden"></div>
 

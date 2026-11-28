@@ -87,6 +87,11 @@ type Config struct {
 		// Fingerprint 是本机持久化的稳定设备指纹（B3）。agent 自身不发起配对，
 		// 该值由配对引导/脚本写入，供后续设备身份复用；留空则不上报。
 		Fingerprint string `json:"fingerprint"`
+		// PreviousBaseURL 是切换到远程地址（魔术域名）之前的局域网地址。
+		// 由远程向导（P1-1.2）写入，供「切回局域网地址」一键还原；
+		// 旧配置无该字段时为空，agent 行为不变（字段仅向导读写，同步循环不消费）。
+		// 切回后清空，落盘时省略（omitempty），旧版本客户端仍可读。
+		PreviousBaseURL string `json:"previous_base_url,omitempty"`
 	} `json:"server"`
 	Defaults struct {
 		// PollSeconds 轮询间隔；<=0 用 1 秒。

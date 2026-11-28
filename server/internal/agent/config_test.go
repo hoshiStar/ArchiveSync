@@ -227,3 +227,63 @@ func TestNormalizeHash(t *testing.T) {
 		t.Fatalf("应剥前缀并转小写，实际 %s", got)
 	}
 }
+
+// TestPreviousBaseURLBackwardCompat（P1-1.2）：server.previous_base_url 新字段
+// 对旧配置的行为——旧 config 无该字段时加载为空、行为不变；写盘后原值保留。
+func TestPreviousBaseURLBackwardCompat(t *testing.T) {
+	// 旧配置（P1-1.2 之前）没有 previous_base_url 字段：照常加载，值为空。
+	// local_path 用真实临时路径（json.Marshal 转义，避免 Windows 路径反斜杠问题）。
+	rawPath, err := json.Marshal(filepath.Join(t.TempDir(), "ER0000.sl2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := writeConfig(t, `{
+  "server": {
+    "base_url": "https://192.168.1.10:8443",
+    "token": "t"
+  },
+  "targets": [{
+    "id": "tgt-1",
+    "local_path": `+string(rawPath)+`,
+    "remote_folder_id": "f1",
+    "remote_logical_path": "/GameSaves/A",
+    "mode": "mirror_dir"
+  }]
+}`)
+	cfg, err := LoadConfig(old)
+	if err != nil {
+		t.Fatalf("旧配置应照常加载: %v", err)
+	}
+	if cfg.Server.PreviousBaseURL != "" {
+		t.Fatalf("旧配置 previous_base_url 应为空，实际 %q", cfg.Server.PreviousBaseURL)
+	}
+	if cfg.Server.BaseURL != "https://192.168.1.10:8443" {
+		t.Fatalf("base_url 应保持不变，实际 %q", cfg.Server.BaseURL)
+	}
+
+	// 写入 previous_base_url 后原值随 SaveConfig/LoadConfig 往返保留。
+	cfg.Server.PreviousBaseURL = "https://192.168.1.10:8443"
+	cfg.Server.BaseURL = "https://game-pc.example.com:8443"
+	if err := SaveConfig(old, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	reloaded, err := LoadConfig(old)
+	if err != nil {
+		t.Fatalf("重载: %v", err)
+	}
+	if reloaded.Server.BaseURL != "https://game-pc.example.com:8443" ||
+		reloaded.Server.PreviousBaseURL != "https://192.168.1.10:8443" {
+		t.Fatalf("往返后 base_url/previous_base_url 应保留，实际 %q / %q",
+			reloaded.Server.BaseURL, reloaded.Server.PreviousBaseURL)
+	}
+
+	// 清空后（切回局域网地址）落盘不再输出该字段（omitempty），旧客户端可读。
+	reloaded.Server.PreviousBaseURL = ""
+	if err := SaveConfig(old, reloaded); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	raw, _ := os.ReadFile(old)
+	if strings.Contains(string(raw), "previous_base_url") {
+		t.Fatalf("空值不应输出 previous_base_url 字段: %s", raw)
+	}
+}
