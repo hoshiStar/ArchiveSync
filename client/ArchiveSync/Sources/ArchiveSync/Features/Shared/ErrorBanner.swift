@@ -149,11 +149,49 @@ enum ErrorText {
             return "服务器上找不到文件内容。请刷新列表；本地副本不受影响。"
         case "already_active":
             return "内容已恢复，无需再次操作。列表已刷新。"
+        // P1-2.3「恢复到 PC」创建期错误码（契约 §4.5.3；已登记进契约 §5 表）。
+        case "target_device_revoked":
+            return "所选电脑已在服务器上被撤销，恢复没有发起。任何内容都没有变化。请先在该电脑重新配对登记，再重新发起恢复。"
+        case "target_not_capable":
+            return "所选设备不能执行恢复（手机只能发起，不能执行）。恢复没有发起，任何内容都没有变化。请选择一台电脑后重试。"
+        case "invalid_payload":
+            return "恢复请求无法被服务器接受。恢复没有发起，任何内容都没有变化。请更新 App 后重试。"
+        case "object_in_recycle_bin":
+            return "该内容已在回收站，不能发起恢复。恢复没有发起，任何内容都没有变化。请先在回收站恢复该内容，再重新发起。"
+        case "version_pruned":
+            return "该时间点已超出保留范围，服务器上已取不回。恢复没有发起，任何内容都没有变化。请在版本列表里另选一个仍显示的时间点。"
+        case "command_not_actionable":
+            return "该恢复当前状态不允许此操作。请刷新状态后重试；若反复出现请更新 App。"
+        case "forbidden_device":
+            return "当前设备无权查看这条恢复。本地内容不受影响。请重新配对或联系服务器维护者。"
         case "internal_error":
             return "服务器暂时不可用，稍后重试。本地功能不受影响。"
         default:
             // 契约 §1：未知码按 500 internal_error 语义处置。
             return "服务器暂时不可用，稍后重试。本地功能不受影响。"
+        }
+    }
+
+    /// 「恢复到 PC」指令的失败原因 → 三要素文案（P1-2.3；契约 §4.5.8）。
+    /// 这些值存于指令的失败原因字段（game_running / file_locked / disk_full /
+    /// download_failed / version_pruned + unknown 兜底），不是 HTTP 错误码、
+    /// 不进契约 §5 表；未知码走三要素兜底（发生了什么 / 影响 / 下一步），
+    /// 不把原始错误码透出给用户（P6）。
+    static func forCommandFailure(_ code: String?) -> String {
+        switch code {
+        case "game_running":
+            return "PC 正在运行游戏，未执行恢复。目标 PC 上的内容没有变化。请关闭 PC 上的游戏后重试。"
+        case "file_locked":
+            return "PC 上的文件正被其他程序占用，未执行恢复。目标 PC 上的内容没有变化。请关闭占用该文件的程序后重试。"
+        case "disk_full":
+            return "PC 磁盘空间不足，未执行恢复。目标 PC 上的内容没有变化。请清理 PC 磁盘空间后重试。"
+        case "download_failed":
+            return "PC 下载恢复内容失败，未执行恢复。目标 PC 上的内容没有变化。请检查 PC 的网络后重试。"
+        case "version_pruned":
+            return "该时间点已超出保留范围，PC 未执行恢复。内容没有变化。请在版本列表里另选一个仍显示的时间点。"
+        default:
+            // unknown 与一切未知码：三要素兜底，不透出原始码。
+            return "PC 执行恢复时出现问题，未执行恢复。目标 PC 上的内容没有变化。请稍后重试；反复出现请在「设置 → 关于与诊断」导出诊断反馈。"
         }
     }
 
