@@ -93,6 +93,7 @@ archivesync-agent history   -config config.json -target eldenring -path slot1.sa
 archivesync-agent rollback  -config config.json -target eldenring -path slot1.sav -version ver_xxx [--force]
 archivesync-agent conflicts -config config.json
 archivesync-agent resolve   -config config.json -target eldenring -path slot1.sav -keep local|remote|both
+archivesync-agent commands  -config config.json [-limit 20]           # 发给本机的恢复指令
 ```
 
 `history` 输出（P0-3.3 人话化：列顺序为时间（本地 + 相对）、类型、设备、大小、
@@ -175,6 +176,41 @@ FAILED 约定，`Out-Null` 掉输出就只能看到二手现象）。
 - 游戏退出后 10 秒内完成一轮「上传 + changelog 拉取」（退出检测 2 秒轮询 + 立即唤醒）；
   游戏未运行时每 5 分钟预取一次 changelog，游标存在 state.json 的 `changelog_seq`。
 
+### 4.2 恢复指令（P1-2.2）
+
+手机发起「恢复到 PC」后，指令在服务端排队；常驻 `run` 的每一轮轮询顺带拉取一次发给本机的
+指令（默认 1 秒轮询，在线 PC 上 60 秒内执行完成），只执行排队中的指令，逐条回执。
+`commands` 子命令列出最近的指令（时间 / 来源设备 / 状态 / 结果），实机调试入口：
+
+```
+共 2 条恢复指令：
+
+时间                  来源设备    状态         结果
+11-28 15:04·56分钟前  dev_012345  已完成       已恢复 · 可撤销 ver_5b2d236c51a1
+11-28 14:59·1小时前   dev_012345  等待 PC 上线  -
+```
+
+状态按术语表展示（`等待 PC 上线` / `PC 执行中` / `已完成` / `失败` / `已取消` / `已过期`）；
+失败原因人话化（游戏运行中 / 本地文件被占用 / 磁盘空间不足 / 云端下载失败 /
+版本已超出保留范围），未知原因不亮内部码。
+
+执行约定（手机可见的结果由这些约定决定）：
+
+- **执行序列**：接手（accept）→ 检查目标 `pause_when_running`：游戏在跑时直接回执失败
+  `game_running`、不弹窗不阻塞（确认游戏退出后由手机重新发起，或改在 PC 上用 `rollback`）→
+  服务端回滚到指令指定的版本 → 下载 + SHA-256 校验 + 原子替换本地文件 → 回执恢复前版本 ID
+  （撤销仍在 PC 侧完成，手机只做提示）。
+- **失败不重试**：回执失败即终态，agent 不会自动重试，由手机重新发起。失败不影响本地文件——
+  下载先落临时文件、校验通过才改名，任何一步失败本地都保持原内容。
+- **手动暂停期间不接新指令**：托盘暂停生效时本轮不拉取，指令保持排队（手机看到「等待 PC 上线」），
+  解除后下一轮自然执行。
+- **执行恢复期间该目标停传**：大档恢复可能持续数分钟，期间该目标的同步轮跳过，避免与本地上传
+  交错；其余目标照常同步。
+- **不重复执行**：同一条指令在执行期间不会被重复接手；agent 执行中崩溃时，指令停在执行中状态，
+  服务端 10 分钟租约超时后本机会重新接手并重新执行（恢复本身幂等，「至少一次」）。
+- 指令与本地上传并发的前提与 changelog 相同：游标（`commands_seq`）落在 state.json，重启后
+  从上次位置继续（见 §6）。
+
 ## 5. 为什么不会传上半截文件（三道闸）
 
 1. **过滤**：`*.tmp / *.part / *.partial / *.crdownload / ~` 等临时后缀直接跳过，
@@ -202,7 +238,10 @@ Windows 上文件被游戏独占打开时，`openForRead` 会失败，这一轮�
         }
       }
     }
-  }
+  },
+  "device_id": "dev_...",
+  "changelog_seq": 42,
+  "commands_seq": 7
 }
 ```
 
@@ -213,6 +252,11 @@ Windows 上文件被游戏独占打开时，`openForRead` 会失败，这一轮�
   folder 行的策略：与当前配置的推导值一致就不打 PUT；不一致（改 `kind` 或改配置）
   下一轮只更新 folder 行，不重传文件。旧 state.json 没有这两个字段视为未下发，
   下一轮补一次 PUT。
+- `changelog_seq`（P0-4.1）是变更拉取游标；`commands_seq`（P1-2.2）是恢复指令的
+  已处置游标：下次拉取 seq 大于它的指令。**只越过已到终态的指令**（已完成 / 失败 /
+  已取消 / 已过期）——排队中或执行中的指令挡住游标，agent 重启后才能重新拉取接手
+  （服务端 10 分钟租约超时后允许重新执行）。旧 state.json 没有该字段按 0 处理，
+  行为不变。
 
 换机器时把 config.json 带过去、把 `state_dir` 置空即可：agent 会按 `logical_path`
 在服务端反查已有对象，第一次上传走「无 object_id」的新建路径，内容相同则由服务端秒传去重
