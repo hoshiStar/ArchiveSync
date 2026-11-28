@@ -29,6 +29,8 @@ import QuickLook
 struct FileDetailView: View {
     let itemID: UUID
 
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var item: SyncEngine.ItemSnapshot?
     @State private var folderName: String?
     @State private var restoreNotice: String?
@@ -52,6 +54,21 @@ struct FileDetailView: View {
     @State private var showEarlier = false       // 「更早」默认折叠
     @State private var clockNow = Date()         // 撤销窗口倒计时基准（定时刷新）
 
+    // 远程恢复「恢复到 PC」（P1-2.3）：版本行 context menu 入口 → 设备选择 sheet
+    // → 人话确认 → POST → 页面内状态卡（前台 5 秒轮询，退后台即停）。
+    @State private var remoteRestoreVersion: SyncEngine.VersionRow?  // sheet(item:) 入口选中的版本
+    @State private var remoteCommand: RemoteCommandCard?             // 状态卡模型（nil = 无进行中恢复）
+    @State private var remoteRetryError: String?                     // 状态卡「重试」失败的提示
+    @State private var pollActive = true                             // 前台轮询闸门（退后台置 false）
+
+    // 单档导出（P1-2.3）：云端内容 → 临时目录 → 系统分享 → 清理临时文件。
+    @State private var exporting = false
+    @State private var exportReceived: Int64 = 0
+    @State private var exportError: String?
+    @State private var exportURL: URL?
+    @State private var exportTask: Task<Void, Never>?
+    @State private var showShareSheet = false
+
     /// 恢复确认 / 撤销二次确认共用一个 alert 槽（iOS 15 单 .alert(item:)）。
     private enum ConfirmTarget: Identifiable {
         case restore(SyncEngine.VersionRow)
@@ -73,6 +90,13 @@ struct FileDetailView: View {
         let deadline: Date
     }
 
+    /// 轮询任务的复合键：指令变化或前后台切换都会重启轮询
+    /// （退后台即停、回前台续轮——诚实边界，不伪装实时）。
+    private struct RemotePollKey: Equatable {
+        let commandID: String?
+        let active: Bool
+    }
+
     var body: some View {
         Group {
             if let item = item {
@@ -85,6 +109,20 @@ struct FileDetailView: View {
         }
         .task {
             await reload()
+        }
+        // 恢复到 PC 状态卡：前台 5 秒轮询（RemoteRestore.pollIntervalSeconds），
+        // 退后台即停（pollActive 置 false，task(id:) 随之取消轮询）。
+        .task(id: RemotePollKey(commandID: remoteCommand?.commandID, active: pollActive)) {
+            await pollRemoteCommand()
+        }
+        .onChange(of: scenePhase) { phase in
+            // 诚实边界（任务卡 ③）：App 退后台即停轮询，回前台自动续轮。
+            pollActive = (phase == .active)
+        }
+        .onDisappear {
+            // 离开页面：停导出任务并清理临时文件（分享面板收起回调亦会清理）。
+            exportTask?.cancel()
+            cleanupExportTemp()
         }
     }
 
@@ -125,6 +163,10 @@ struct FileDetailView: View {
     private func content(_ item: SyncEngine.ItemSnapshot) -> some View {
         List {
             restoreStatusSection
+
+            // 恢复到 PC 状态卡（P1-2.3：queued → running → done / failed，
+            // 重试入口在 failed 卡内；轮询失败保持上次状态并给出提示）。
+            remoteRestoreSection
 
             // 已删除对象态（§5.5）。
             if let deletedAt = item.deletedAt {
@@ -199,6 +241,31 @@ struct FileDetailView: View {
                     }
                 }
             }
+
+            // 单档导出（P1-2.3）：云端当前内容 → 临时目录 → 系统分享 → 清理临时文件；
+            // 下载进度复用 ByteProgressRow（§12：进度更新节流由引擎回调侧保证）。
+            if item.remoteObjectID != nil {
+                Section {
+                    if exporting {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在准备导出…")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
+                        ByteProgressRow(byteOffset: exportReceived, totalSize: item.size)
+                    } else {
+                        Button {
+                            startExport(item: item)
+                        } label: {
+                            Label("导出", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    if let exportError {
+                        ErrorBanner(text: exportError, onRetry: { startExport(item: item) })
+                    }
+                }
+            }
         }
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -211,6 +278,21 @@ struct FileDetailView: View {
                                timeText: VersionTimelineText.timeText(row.createdAt, now: clockNow),
                                typeText: typeText(row),
                                deviceLabel: deviceLabel(row))
+        }
+        // 恢复到 PC：设备选择 → 人话确认 → POST（P1-2.3；iOS 15 基线 sheet）。
+        .sheet(item: $remoteRestoreVersion) { row in
+            RemoteRestoreSheet(version: row) { target in
+                await submitRemoteRestore(to: target, version: row)
+            }
+        }
+        // 导出分享面板（iOS 15 基线 UIActivityViewController，不用 ShareLink）。
+        // 面板收起（完成或取消）即清理临时文件——不残留半文件。
+        .sheet(isPresented: $showShareSheet) {
+            if let exportURL {
+                ShareSheet(items: [exportURL]) { _ in
+                    cleanupExportTemp()
+                }
+            }
         }
         // 恢复确认 / 撤销二次确认（单 alert 槽；文案为任务卡冻结措辞）。
         .alert(item: $confirmTarget) { target in
@@ -457,6 +539,15 @@ struct FileDetailView: View {
                     .foregroundColor(.secondary)
             }
         }
+        // 恢复到 PC 入口（P1-2.3）：版本行 context menu → 设备选择 sheet；
+        // 手机发起、目标 PC 执行（术语表：恢复到 PC，不写远程回滚/下发指令）。
+        .contextMenu {
+            Button {
+                remoteRestoreVersion = row
+            } label: {
+                Label(RemoteRestore.entryMenuTitle, systemImage: "desktopcomputer")
+            }
+        }
     }
 
     /// 版本行类型：来自其他设备 → 「来自 设备名」；否则按检查点类型映射（自动/手动/会话结束/恢复前）。
@@ -530,6 +621,156 @@ struct FileDetailView: View {
         await reload()
     }
 
+    // MARK: - 恢复到 PC（P1-2.3；契约 §4.5 指令队列）
+
+    /// 状态卡 section：发起后页面内展示 queued → running → done / failed，
+    /// failed 卡带人话原因与重试入口（任务卡 ③）。
+    @ViewBuilder
+    private var remoteRestoreSection: some View {
+        if let card = remoteCommand {
+            Section {
+                RemoteCommandCardView(card: card) {
+                    Task { await retryRemoteRestore() }
+                }
+            } header: {
+                Text(RemoteRestore.sectionHeader)
+            }
+            if let err = remoteRetryError {
+                Section {
+                    ErrorBanner(text: err, onRetry: {
+                        Task { await retryRemoteRestore() }
+                    })
+                }
+                .listRowBackground(Color.clear)
+            }
+        }
+    }
+
+    /// 前台 5 秒轮询 GET /commands/{id}（诚实边界：退后台即停、回前台续轮；
+    /// 视图销毁随 .task 取消）。轮询失败保持上次状态并标记 pollFailed 提示，
+    /// 不中断循环；到终态即停。
+    private func pollRemoteCommand() async {
+        while !Task.isCancelled {
+            guard pollActive, let card = remoteCommand else { return }
+            let state = card.view.map {
+                RemoteRestore.cardState(status: $0.status, errorCode: $0.errorCode)
+            } ?? .waiting
+            if RemoteRestore.isTerminal(state) { return }
+            do {
+                try await Task.sleep(nanoseconds: UInt64(RemoteRestore.pollIntervalSeconds) * 1_000_000_000)
+            } catch {
+                return // 任务被取消（退后台 / 视图销毁）
+            }
+            guard pollActive, remoteCommand?.commandID == card.commandID else { return }
+            if let fresh = await SyncEngine.shared.fetchCommand(id: card.commandID) {
+                remoteCommand?.view = fresh
+                remoteCommand?.pollFailed = false
+            } else {
+                remoteCommand?.pollFailed = true
+            }
+        }
+    }
+
+    /// 发起恢复到 PC（确认页提交）。成功：收起 sheet、进入状态卡；失败：返回
+    /// 三要素文案（sheet 内展示，用户可改选设备或重试）。
+    private func submitRemoteRestore(to target: DeviceView,
+                                     version: SyncEngine.VersionRow) async -> String? {
+        guard let objectID = item?.remoteObjectID else {
+            return "该文件尚未上传到服务器，不能发起恢复。"
+        }
+        let outcome = await SyncEngine.shared.postCommand(targetDeviceID: target.id,
+                                                          objectID: objectID,
+                                                          versionID: version.id)
+        switch outcome {
+        case .accepted(let view):
+            remoteRetryError = nil
+            remoteCommand = RemoteCommandCard(commandID: view.id,
+                                              targetDeviceID: target.id,
+                                              targetDeviceName: target.displayName,
+                                              objectID: objectID,
+                                              versionID: version.id,
+                                              view: view)
+            remoteRestoreVersion = nil // 受理成功：收起 sheet，页面内状态卡接手
+            return nil
+        case .failed(let message):
+            return message
+        }
+    }
+
+    /// 状态卡重试（failed / expired 卡）：重新发起同参数恢复（新指令替换状态卡，
+    /// 旧指令保持历史）；失败提示在状态卡下方的 ErrorBanner 展示。
+    private func retryRemoteRestore() async {
+        guard let card = remoteCommand else { return }
+        remoteRetryError = nil
+        let outcome = await SyncEngine.shared.postCommand(targetDeviceID: card.targetDeviceID,
+                                                          objectID: card.objectID,
+                                                          versionID: card.versionID)
+        switch outcome {
+        case .accepted(let view):
+            remoteCommand = RemoteCommandCard(commandID: view.id,
+                                              targetDeviceID: card.targetDeviceID,
+                                              targetDeviceName: card.targetDeviceName,
+                                              objectID: card.objectID,
+                                              versionID: card.versionID,
+                                              view: view)
+        case .failed(let message):
+            remoteRetryError = message
+        }
+    }
+
+    // MARK: - 单档导出（P1-2.3）
+
+    /// 导出临时目录（tmp 下独立目录；分享结束/失败/离开页面统一清理）。
+    private var exportTempDirectory: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("archivesync-export", isDirectory: true)
+    }
+
+    private func cleanupExportTemp() {
+        try? FileManager.default.removeItem(at: exportTempDirectory)
+        exportURL = nil
+    }
+
+    /// 导出：云端当前内容下载到临时目录（原文件名作分享文件名），完成后弹系统
+    /// 分享面板；失败/取消清理临时目录，不残留半文件。
+    private func startExport(item: SyncEngine.ItemSnapshot) {
+        guard !exporting, item.remoteObjectID != nil else { return }
+        exportError = nil
+        exporting = true
+        exportReceived = 0
+        let directory = exportTempDirectory
+        // 文件名剥除路径非法字符（分享出去的文件名即此名，含扩展名）。
+        let fileName = item.name.replacingOccurrences(of: "/", with: "_")
+        let destination = directory.appendingPathComponent(fileName)
+        exportTask = Task {
+            // 上次残留（如分享未结束就离开页面）先清掉，不掺进本次导出。
+            try? FileManager.default.removeItem(at: directory)
+            do {
+                try FileManager.default.createDirectory(at: directory,
+                                                        withIntermediateDirectories: true)
+            } catch {
+                exporting = false
+                exportError = "导出失败：无法创建临时文件。请重试。"
+                return
+            }
+            let outcome = await SyncEngine.shared.exportObject(fileID: itemID,
+                                                               to: destination,
+                                                               onProgress: { received in
+                                                                   exportReceived = received
+                                                               })
+            switch outcome {
+            case .file(let url):
+                exporting = false
+                exportURL = url
+                showShareSheet = true
+            case .failed(let message):
+                exporting = false
+                cleanupExportTemp()
+                exportError = message
+            }
+        }
+    }
+
     /// 徽标色调 → 颜色（逻辑在 VersionLabels，颜色属表现层）。
     private func badgeColor(_ tone: VersionLabels.Tone) -> Color {
         switch tone {
@@ -546,6 +787,317 @@ struct FileDetailView: View {
                 .foregroundColor(.secondary)
                 .lineLimit(1)
         }
+    }
+}
+
+/// 「恢复到 PC」状态卡模型（本文件内使用）：保留发起参数（重试入口用）+
+/// 最近一次指令视图（轮询更新）。
+private struct RemoteCommandCard: Identifiable, Equatable {
+    var id: String { commandID }
+    let commandID: String
+    let targetDeviceID: String
+    let targetDeviceName: String?
+    let objectID: String
+    let versionID: String
+    var view: CommandView?
+    var pollFailed: Bool = false
+}
+
+/// 恢复到 PC 状态卡（P1-2.3）：queued → running → done / failed（+ canceled /
+/// expired）；failed / expired 卡带重试入口；done 卡展示可撤销提示
+/// （撤销仍在 PC 侧完成，手机只提示）。文案统一经 RemoteRestore（术语表）。
+private struct RemoteCommandCardView: View {
+    let card: RemoteCommandCard
+    let onRetry: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            stateContent
+            if card.pollFailed {
+                Text(RemoteRestore.pollUnavailableNote)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var stateContent: some View {
+        let state = card.view.map {
+            RemoteRestore.cardState(status: $0.status, errorCode: $0.errorCode)
+        } ?? .waiting
+        switch state {
+        case .waiting:
+            LabeledState(icon: "clock",
+                         iconColor: .blue,
+                         spinning: true,
+                         title: RemoteRestore.waitingTitle,
+                         note: RemoteRestore.waitingNote)
+        case .running:
+            LabeledState(icon: "desktopcomputer.and.arrow.down",
+                         iconColor: .blue,
+                         spinning: true,
+                         title: RemoteRestore.runningTitle,
+                         note: RemoteRestore.runningNote)
+        case .done:
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(.green)
+                    Text(RemoteRestore.doneTitle(targetName: card.targetDeviceName))
+                        .font(.subheadline.bold())
+                }
+                if card.view?.result?.previousVersionID != nil,
+                   let hint = RemoteRestore.undoHintText(hasPreviousVersion: true) {
+                    Text(hint)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+        case .failed(let reason):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundColor(.red)
+                    Text(reason)
+                        .font(.footnote)
+                }
+                Button(RemoteRestore.retryTitle, action: onRetry)
+                    .buttonStyle(.bordered)
+                    .font(.subheadline)
+            }
+        case .canceled:
+            LabeledState(icon: "xmark.circle",
+                         iconColor: .gray,
+                         spinning: false,
+                         title: RemoteRestore.canceledTitle,
+                         note: RemoteRestore.canceledNote)
+        case .expired:
+            VStack(alignment: .leading, spacing: 6) {
+                LabeledState(icon: "clock.badge.exclamationmark",
+                             iconColor: .orange,
+                             spinning: false,
+                             title: RemoteRestore.expiredTitle,
+                             note: RemoteRestore.expiredNote)
+                Button(RemoteRestore.retryTitle, action: onRetry)
+                    .buttonStyle(.bordered)
+                    .font(.subheadline)
+            }
+        case .unknown:
+            LabeledState(icon: "questionmark.circle",
+                         iconColor: .gray,
+                         spinning: false,
+                         title: RemoteRestore.unknownTitle,
+                         note: RemoteRestore.unknownNote)
+        }
+    }
+
+    /// 状态行（图标 + 标题 + 说明；spinning 的状态带转轮）。
+    private struct LabeledState: View {
+        let icon: String
+        let iconColor: Color
+        let spinning: Bool
+        let title: String
+        let note: String
+
+        var body: some View {
+            HStack(alignment: .top, spacing: 8) {
+                if spinning {
+                    ProgressView()
+                } else {
+                    Image(systemName: icon)
+                        .foregroundColor(iconColor)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.subheadline.bold())
+                    Text(note)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+    }
+}
+
+/// 恢复到 PC 的设备选择 → 人话确认（P1-2.3，iOS 15 基线 sheet + NavigationView）。
+/// 选择页：GET /devices 过滤后的候选（已撤销 / iOS / 本机剔除；「最近活跃 X 分钟前」，
+/// 不承诺在线态）；确认页：版本时间 / 大小 / 目标设备 / 「PC 执行时游戏需关闭」→ POST。
+private struct RemoteRestoreSheet: View {
+    let version: SyncEngine.VersionRow
+    /// 提交回调：返回 nil = 受理成功（外层收起 sheet 进入状态卡）；返回文案 = 失败提示。
+    let onSubmit: (DeviceView) async -> String?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var targets: [DeviceView] = []
+    @State private var loading = true
+    @State private var loadError: String?
+    @State private var picked: DeviceView?
+    @State private var submitting = false
+    @State private var postError: String?
+
+    var body: some View {
+        NavigationView {
+            Group {
+                if picked != nil {
+                    confirmPage
+                } else {
+                    pickerPage
+                }
+            }
+            .navigationTitle(picked == nil ? RemoteRestore.pickerTitle : RemoteRestore.confirmTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(picked == nil ? RemoteRestore.confirmCancelTitle : RemoteRestore.backTitle) {
+                        if picked != nil {
+                            picked = nil // 回设备选择
+                            postError = nil
+                        } else {
+                            dismiss()
+                        }
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+        .task {
+            await loadTargets()
+        }
+    }
+
+    // MARK: 设备选择页
+
+    private var pickerPage: some View {
+        List {
+            if loading {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text(RemoteRestore.pickerLoading)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            } else if let loadError {
+                Section {
+                    ErrorBanner(text: loadError, onRetry: { Task { await loadTargets() } })
+                }
+                .listRowBackground(Color.clear)
+            } else if targets.isEmpty {
+                Section {
+                    Text(RemoteRestore.pickerEmpty)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            } else {
+                Section {
+                    ForEach(targets, id: \.id) { device in
+                        Button {
+                            picked = device
+                            postError = nil
+                        } label: {
+                            HStack {
+                                Image(systemName: "desktopcomputer")
+                                    .foregroundColor(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(device.displayName)
+                                        .foregroundColor(.primary)
+                                    Text(RemoteRestore.lastSeenText(device.lastSeenAt, now: Date()))
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Text(RemoteRestore.pickerFooter)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+    }
+
+    // MARK: 人话确认页（版本时间 / 大小 / 目标设备 / PC 执行时游戏需关闭）
+
+    private var confirmPage: some View {
+        List {
+            Section {
+                detailRow(RemoteRestore.confirmRowVersionTime,
+                          VersionTimelineText.timeText(version.createdAt, now: Date()))
+                detailRow(RemoteRestore.confirmRowVersionSize,
+                          ByteFormatter.fileSize(version.size))
+                detailRow(RemoteRestore.confirmRowTargetDevice,
+                          picked?.displayName ?? "—")
+            }
+            Section {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundColor(.orange)
+                    Text(RemoteRestore.confirmGameNote)
+                        .font(.footnote)
+                }
+            }
+            if let postError {
+                Section {
+                    ErrorBanner(text: postError, onRetry: nil)
+                }
+                .listRowBackground(Color.clear)
+            }
+            Section {
+                Button {
+                    Task { await submit() }
+                } label: {
+                    HStack {
+                        if submitting {
+                            ProgressView()
+                        }
+                        Text(RemoteRestore.confirmSubmitTitle)
+                    }
+                }
+                .disabled(submitting)
+            }
+        }
+    }
+
+    private func submit() async {
+        guard let target = picked, !submitting else { return }
+        submitting = true
+        let error = await onSubmit(target)
+        submitting = false
+        if let error = error {
+            postError = error // 受理失败：sheet 保留，展示三要素提示可重试
+        }
+        // 受理成功：外层 submitRemoteRestore 已置 sheet item 为 nil（收起并进入状态卡）。
+    }
+
+    private func loadTargets() async {
+        loading = true
+        loadError = nil
+        let outcome = await SyncEngine.shared.fetchRestorableTargets()
+        loading = false
+        switch outcome {
+        case .loaded(let list):
+            targets = list
+        case .failed(let message):
+            loadError = message
+        }
+    }
+
+    private func detailRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(value)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+        .font(.subheadline)
     }
 }
 
