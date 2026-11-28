@@ -41,6 +41,13 @@ enum APIEndpoints {
     // MARK: 变更日志（契约 §4；since 游标增量；limit 默认 100、上限 500）
     static let changelog = "/api/v1/changelog"
 
+    // MARK: 设备指令队列（契约 §4.5，P1-2.1；全部挂 requireAuth）
+    /// POST /api/v1/commands 发起；GET /api/v1/commands?role=target|source&since=<seq>&limit=
+    /// 按角色游标拉取（since 是非负整数 seq，不是指令 id）。
+    static let commands = "/api/v1/commands"
+    /// GET /api/v1/commands/{id} 指令详情（仅 source / target 可读）。
+    static func command(_ id: String) -> String { "/api/v1/commands/\(id)" }
+
     // MARK: 上传三步（契约 §2；chunk_size 冻结 8388608 = 8 MiB）
     static let uploads = "/api/v1/uploads"
     static func uploadSession(_ id: String, offset: Int64) -> String {

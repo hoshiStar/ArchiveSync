@@ -105,6 +105,16 @@ struct TaskListView: View {
             }
             .listRowSeparator(.hidden)
 
+            // P1-2.3：进行中的「恢复到 PC」——一条任务卡（点击回跳文件详情），
+            // 不新增独立页面；退后台后状态以下次打开为准（诚实边界）。
+            if !vm.inFlightRestores.isEmpty {
+                Section(header: Text("进行中的恢复")) {
+                    ForEach(vm.inFlightRestores) { restore in
+                        InFlightRestoreRow(restore: restore)
+                    }
+                }
+            }
+
             if vm.tasks.isEmpty {
                 // §6.4 空态。
                 VStack(spacing: 8) {
@@ -210,6 +220,70 @@ struct FailedTaskRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+// MARK: - 进行中的「恢复到 PC」任务卡（P1-2.3；点击回跳文件详情，不新增独立页面）
+
+/// 一条进行中恢复的行：文件名 + 状态（等待 PC 上线 / PC 执行中）+ 目标设备；
+/// 对象仍在本地时整行可点进文件详情（状态卡在详情页接续展示）。
+struct InFlightRestoreRow: View {
+    let restore: SyncEngine.InFlightCommand
+
+    var body: some View {
+        rowContent
+            .modifier(InFlightRestoreLink(restore: restore))
+    }
+
+    private var rowContent: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "desktopcomputer.and.arrow.down")
+                .foregroundColor(.blue)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(restore.fileName ?? "恢复到 PC")
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(InFlightRestoreText.title(for: restore.command))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    if let target = restore.targetDeviceName {
+                        Text("· \(target)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            Spacer()
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// 行内可达性：fileID 可解析时挂 NavigationLink 回跳文件详情；解析不出（对象
+/// 不在本地）时只展示状态。
+private struct InFlightRestoreLink: ViewModifier {
+    let restore: SyncEngine.InFlightCommand
+
+    func body(content: Content) -> some View {
+        if let fileID = restore.fileID {
+            NavigationLink { FileDetailView(itemID: fileID) } label: { content }
+        } else {
+            content
+        }
+    }
+}
+
+/// 进行中恢复的行文案（状态机复用 RemoteRestore.cardState；单档卡片不重复三要素）。
+enum InFlightRestoreText {
+    static func title(for command: CommandView) -> String {
+        switch RemoteRestore.cardState(status: command.status, errorCode: command.errorCode) {
+        case .waiting: return RemoteRestore.waitingTitle
+        case .running: return RemoteRestore.runningTitle
+        case .done, .failed, .canceled, .expired, .unknown:
+            // 数据源只收 queued / running；此处兜底不展示终态细节（详情页承担）。
+            return RemoteRestore.sectionHeader
+        }
     }
 }
 
@@ -325,6 +399,8 @@ final class SyncCenterViewModel: ObservableObject {
     @Published var tasks: [SyncEngine.TaskSnapshot] = []
     @Published var conflictItems: [SyncEngine.ItemSnapshot] = []
     @Published var trashItems: [SyncEngine.ItemSnapshot] = []
+    /// P1-2.3：进行中的「恢复到 PC」指令（queued / running；点击回跳文件详情）。
+    @Published var inFlightRestores: [SyncEngine.InFlightCommand] = []
     @Published var showConflicts = false
     @Published var showRecycleBin = false
     /// C4 恢复结果提示（alert(item:) 需 Identifiable）。
@@ -377,6 +453,7 @@ final class SyncCenterViewModel: ObservableObject {
         tasks = await engine.fetchTasks()
         conflictItems = await engine.fetchConflictItems()
         trashItems = await engine.fetchTrashItems()
+        inFlightRestores = await engine.fetchInFlightCommands()
         cachedFolderTree = await engine.fetchFolderTree()
     }
 
