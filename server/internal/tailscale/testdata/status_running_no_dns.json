@@ -1,0 +1,38 @@
+{
+  "BackendState": "Running",
+  "AuthURL": "",
+  "TailscaleIPs": ["100.101.102.103"],
+  "Self": {
+    "ID": "nodeid-abc123",
+    "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+    "HostName": "game-pc",
+    "DNSName": "",
+    "OS": "windows",
+    "UserID": 1001,
+    "TailscaleIPs": ["100.101.102.103"],
+    "Online": true,
+    "Active": true,
+    "KeyExpiry": "2027-01-01T00:00:00Z",
+    "Created": "2026-01-01T00:00:00Z"
+  },
+  "Health": {
+    "HealthWarnings": [],
+    "Self": {}
+  },
+  "MagicDNSSuffix": "",
+  "CurrentTailnet": {
+    "Name": "tail4567.ts.net",
+    "MagicDNSSuffix": ""
+  },
+  "CertDomains": null,
+  "Peer": {},
+  "User": {
+    "1001": {
+      "ID": 1001,
+      "LoginName": "user@example.com",
+      "DisplayName": "User"
+    }
+  },
+  "Version": "1.86.0",
+  "TUN": true
+}

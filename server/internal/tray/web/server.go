@@ -42,6 +42,9 @@ type Options struct {
 	HandoffCards  func() []tray.HandoffCardView
 	HandoffChoose func(ctx context.Context, targetID, rel, keep string) error
 	HandoffIgnore func(targetID, rel string)
+	// Autostart 是开机自启同步器（P0-1.4）：向导提交后把勾选同步到系统，
+	// /api/state 回显当前注册状态（已注册 / 未注册 / 失败原因）。nil 时页面不回显。
+	Autostart AutostartSyncer
 }
 
 // wizardSession 是一次「打开设置」的会话：入口 token 兑换后建立，
@@ -295,6 +298,11 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	out["base_url"] = cfg.Server.BaseURL
 	out["targets"] = views
 	out["autostart"] = cfg.Tray.Autostart
+	// 开机自启注册状态回显（P0-1.4）：GET 只读探测系统里的自启项，不写系统；
+	// 对齐动作在提交（Submit）与托盘启动时做。失败原因由 Sync 留在同步器里，这里带回。
+	if s.opts.Autostart != nil {
+		out["autostart_status"] = s.opts.Autostart.Status(cfg.Tray.Autostart)
+	}
 	writeOK(w, out)
 }
 
@@ -381,7 +389,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := agent.NewClient(sess.BaseURL, sess.Token)
-	cfg, err := Submit(r.Context(), s.opts.ConfigPath, client, SubmitRequest{
+	cfg, autoSt, err := Submit(r.Context(), s.opts.ConfigPath, client, SubmitRequest{
 		BaseURL:    sess.BaseURL,
 		Token:      sess.Token,
 		Candidates: req.Candidates,
@@ -389,6 +397,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		Retention:  req.Retention,
 		PauseNames: req.PauseNames,
 		Autostart:  req.Autostart,
+		Registrar:  s.opts.Autostart,
 	})
 	if err != nil {
 		writeOK(w, map[string]any{"ok": false, "reason": "submit_failed", "message": err.Error()})
@@ -396,6 +405,11 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.opts.OnConfigSaved != nil {
 		s.opts.OnConfigSaved(cfg)
+	}
+	// 自启注册失败不影响提交成功：状态随响应回显，页面提示失败原因（P0-1.4）。
+	if s.opts.Autostart != nil {
+		writeOK(w, map[string]any{"autostart_status": autoSt})
+		return
 	}
 	writeOK(w, nil)
 }

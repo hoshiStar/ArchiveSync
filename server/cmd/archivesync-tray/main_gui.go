@@ -46,7 +46,9 @@ func main() {
 	cfgPath := flag.String("config", "config.json", "配置文件路径")
 	flag.Parse()
 
-	_, stateDir, cfgErr := loadSetup(*cfgPath)
+	// startupCfg 是启动时读到的配置（损坏/缺失时为 nil）：下面开机自启对齐要知道
+	// 用户是否勾了自启；读不到就不动系统项（不能凭空删掉用户勾过的注册）。
+	startupCfg, stateDir, cfgErr := loadSetup(*cfgPath)
 	if cfgErr != nil {
 		// 配置损坏/缺失时托盘仍要启动（设计文档 §12：给出修复入口）；
 		// 状态目录退回当前目录，保证 pause.json/status.json/tray.log 仍可落。
@@ -83,6 +85,19 @@ func main() {
 		StateDir: stateDir,
 		LogFile:  logFile,
 	})
+
+	// ---- 开机自启注册（P0-1.4）----
+	// 系统项（Windows HKCU Run 键 / macOS LaunchAgent）与 tray.autostart 双向同步：
+	// 启动时按配置对齐一次（勾选→幂等注册；关闭但有残留→静默清理），
+	// 之后向导提交时由 web.Options.Autostart 同步。自启参数里带 -config 绝对路径，
+	// 因为系统项不在用户工作目录拉起进程。任何失败只记日志，托盘照常启动。
+	autostart := tray.NewAutostart(
+		tray.NewAutostartRegistrar(tray.AutostartOptions{Args: tray.AutostartArgs(*cfgPath)}),
+		logger.Printf,
+	)
+	if startupCfg != nil {
+		autostart.Sync(startupCfg.Tray.Autostart)
+	}
 
 	// ---- 同步循环（可重载）----
 	// 向导写盘成功（web.OnConfigSaved）后先停旧循环再起新循环，
@@ -201,6 +216,7 @@ func main() {
 				logger.Printf("忽略接力写盘失败: %v", err)
 			}
 		},
+		Autostart: autostart,
 		OnConfigSaved: func(cfg *agent.Config) {
 			logger.Printf("设置页写入新配置（%d 个目标），重载同步循环", len(cfg.Targets))
 			startSync()

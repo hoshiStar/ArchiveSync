@@ -10,6 +10,7 @@ import (
 
 	"archivesync/server/internal/agent"
 	"archivesync/server/internal/discover"
+	"archivesync/server/internal/tray"
 )
 
 // FolderCreator 是向导建远端目录所需的最小服务端能力。
@@ -35,6 +36,18 @@ type SubmitRequest struct {
 	PauseNames []string
 	// Autostart 第 3 步的开机自启勾选，写进 config.json 的 tray 字段。
 	Autostart bool
+	// AutostartSyncer 非 nil 时在配置落盘后把勾选同步到系统（注册 / 注销），
+	// 并把注册状态随提交结果回显；nil 表示只写配置（P0-1.4 之前的行为）。
+	// 只需要 *tray.Autostart 的 Sync 方法，便于测试替换。
+	Registrar AutostartSyncer
+}
+
+// AutostartSyncer 是向导需要的最小自启同步能力（生产实现 *tray.Autostart）。
+type AutostartSyncer interface {
+	// Sync 把勾选同步到系统（注册 / 注销），返回最新状态。
+	Sync(enabled bool) tray.AutostartStatus
+	// Status 只读探测系统注册状态（GET /api/state 回显用，不写系统）。
+	Status(enabled bool) tray.AutostartStatus
 }
 
 // gameSavesPrefix 是远端逻辑路径前缀（任务卡 P0-1.3 第 6 条）。
@@ -177,35 +190,38 @@ func add(localPath, name, mode, conflict string, ignore, pause []string, retenti
 //
 //  1. 校验全部目标路径（存在、可读、至少 1 个文件）——失败什么都不动；
 //  2. 用配对得到的令牌逐个 PUT /api/v1/folders/{id}（同 ID 幂等）；
-//  3. 全部成功后才写 config.json（配对成功才写配置）。
+//  3. 全部成功后才写 config.json（配对成功才写配置）；
+//  4. 配置落盘后把 tray.autostart 同步到系统开机自启项（P0-1.4）：
+//     勾选即注册、取消即注销。失败只回显状态，不影响配置与提交结果。
 //
 // 任一步失败时 config.json 保持原样，可直接重试。
-func Submit(ctx context.Context, cfgPath string, client FolderCreator, req SubmitRequest) (*agent.Config, error) {
+// 返回的 AutostartStatus 在未注入同步器时为零值（页面不回显）。
+func Submit(ctx context.Context, cfgPath string, client FolderCreator, req SubmitRequest) (*agent.Config, tray.AutostartStatus, error) {
 	if client == nil {
-		return nil, errors.New("缺少服务端客户端")
+		return nil, tray.AutostartStatus{}, errors.New("缺少服务端客户端")
 	}
 	if strings.TrimSpace(req.Token) == "" {
-		return nil, errors.New("尚未完成配对，不能写配置（请先完成第 1 步连接）")
+		return nil, tray.AutostartStatus{}, errors.New("尚未完成配对，不能写配置（请先完成第 1 步连接）")
 	}
 	base, err := NormalizeBaseURL(req.BaseURL)
 	if err != nil {
-		return nil, err
+		return nil, tray.AutostartStatus{}, err
 	}
 
 	existing, _ := agent.LoadConfig(cfgPath) // 损坏/缺失按全新处理：向导也是修复入口
 	targets, err := CandidatesToTargets(req.Candidates, req.ManualDirs, req.Retention, req.PauseNames, existing)
 	if err != nil {
-		return nil, err
+		return nil, tray.AutostartStatus{}, err
 	}
 	if len(targets) == 0 {
-		return nil, errors.New("至少要选择一个存档目录")
+		return nil, tray.AutostartStatus{}, errors.New("至少要选择一个存档目录")
 	}
 
 	// 幂等建目录：同 ID 重复 PUT 是服务端定义的更新语义（复用现有 folder PUT）。
 	for _, t := range targets {
 		folderName := strings.TrimPrefix(t.RemoteLogicalPath, gameSavesPrefix)
 		if _, err := client.PutFolder(ctx, t.RemoteFolderID, t.RemoteLogicalPath, folderName, "sync"); err != nil {
-			return nil, fmt.Errorf("创建远端目录 %s 失败: %w", t.RemoteLogicalPath, err)
+			return nil, tray.AutostartStatus{}, fmt.Errorf("创建远端目录 %s 失败: %w", t.RemoteLogicalPath, err)
 		}
 	}
 
@@ -218,9 +234,15 @@ func Submit(ctx context.Context, cfgPath string, client FolderCreator, req Submi
 	cfg.Targets = targets
 	cfg.Tray.Autostart = req.Autostart
 	if err := agent.SaveConfig(cfgPath, cfg); err != nil {
-		return nil, err
+		return nil, tray.AutostartStatus{}, err
 	}
-	return cfg, nil
+	// 系统注册放在配置落盘之后：注册失败不回滚配置（勾选仍是用户的意图，
+	// 下次打开设置页会再试一次并回显失败原因）。
+	var st tray.AutostartStatus
+	if req.Registrar != nil {
+		st = req.Registrar.Sync(req.Autostart)
+	}
+	return cfg, st, nil
 }
 
 // displayName 取目标展示名：候选用模板名，手动目录取目录名。
