@@ -550,13 +550,300 @@ Content-Length: 262144
 
 ---
 
+### 4.5 设备指令队列（P1-2.1）
+
+手机端「保险箱遥控器」的服务端地基：手机（下称 **source**，发起方）对某台 PC（下称 **target**，执行方）
+发起一条指令，目标 PC 拉取、执行并回执；**target 离线时指令排队，上线后执行**。v1 只有一种
+指令类型 `restore_request`（远程恢复到历史版本），执行动作本身等价于 4.4.2 的回滚。
+
+> **契约先行 → 已落地**：本节已随 P1-2.1 实现合入——迁移 `server/migrations/0007_device_commands.sql`、
+> `internal/metadata` 指令 store、`internal/api/commands.go` handler + 路由、`internal/api/auth.go` 的撤销设备联动。
+> 本节全部是**新增端点与新增表**，不改既有路由的任何语义，旧客户端无感知。
+>
+> **2026-11-28 契约评审修订 2 已对齐**（起草时标出的待拍板项按仓内既有口径收口）：墓碑对象统一
+> `409 object_in_recycle_bin`（`410` 只属下载端点）；创建成功一律 `200`（仓内 POST 无 `201`）；请求体
+> `target_device_id` / `type` / `payload` 用 `snake_case`；视图空值 `omitempty`；`latest_seq` 按角色过滤；
+> 租约由服务端在 accept 时判定；`fail` 的 `error_code` 按五码 + `unknown` 做枚举校验；`role` / `since` /
+> `limit` 非法 → `400 invalid_request`、指令 `id` 不存在 → `404 not_found`。
+
+**不在本节**：Agent 如何执行指令并回执（P1-2.2）、iOS 发起界面（P1-2.3）、`restore_request`
+之外的指令类型（`type` 的 CHECK 约束单值起步，后续类型随需求加）。
+
+**前提：服务端不做推送。** 没有长连接、没有服务端通知，一切靠客户端轮询拉取——iOS 前台轮询、
+agent 随 tick 拉取。客户端不应期待指令被「实时」送达。
+
+#### 4.5.1 数据模型：表 `device_commands`
+
+| 列 | 约束 | 语义 |
+|---|---|---|
+| `seq` | `INTEGER PRIMARY KEY AUTOINCREMENT` | 单调整数游标（changelog 同款）。`id` 是随机串、不可比较，**游标一律用 `seq`** |
+| `id` | `TEXT NOT NULL UNIQUE` | 指令 ID：`cmd_` + 24 位十六进制（`newID` 风格） |
+| `user_id` | — | 所属用户 |
+| `source_device_id` | — | 发起设备（发起时取自令牌） |
+| `target_device_id` | — | 执行设备 |
+| `type` | CHECK，单值起步 | 指令类型，v1 仅 `restore_request` |
+| `status` | CHECK | `queued` / `running` / `done` / `failed` / `canceled` / `expired` |
+| `payload` | JSON | 指令参数，v1 为 `{object_id, version_id}` |
+| `result` | JSON | 回执结果（`complete` 的 body 原样保存） |
+| `error_code` | — | 失败原因（`fail` 的 body，或服务端联动取消时写入） |
+| `created_at` | — | 发起时刻 |
+| `accepted_at` | — | 最近一次 `accept` 的时刻，同时是 running 租约的起点 |
+| `finished_at` | — | 结束时刻 |
+| `expires_at` | — | `created_at + 24h`，只约束 `queued`（见 4.5.2） |
+
+索引：`(target_device_id, status)`（执行方按状态拉取）、`(source_device_id, created_at)`（发起方按时间查看）。
+契约只冻结列名与语义；各列的 SQL 类型、可空性与索引写法以迁移 `0007` 为准。
+
+#### 4.5.2 状态与迁移
+
+| 状态 | 含义 |
+|---|---|
+| `queued` | 已受理，等待 target 拉取 |
+| `running` | target 已 `accept`，执行中（受 10 分钟租约约束） |
+| `done` | 执行成功，`result` 可读 |
+| `failed` | 执行失败，`error_code` 可读 |
+| `canceled` | source 主动取消，或服务端因设备撤销联动取消 |
+| `expired` | `queued` 超过 `expires_at` 被惰性置为过期 |
+
+| 迁移 | 触发 | 触发方 |
+|---|---|---|
+| — → `queued` | `POST /commands` 校验全部通过 | source |
+| `queued` → `running` | `accept` | target |
+| `queued` → `canceled` | `cancel` | source |
+| `queued` → `canceled` | 撤销设备联动（见下） | 服务端 |
+| `queued` → `expired` | 读取 / 拉取时发现已过 `expires_at`（惰性，无后台任务） | 服务端 |
+| `running` → `done` | `complete` | target |
+| `running` → `failed` | `fail` | target |
+| `running` → `running` | 租约超时后重新 `accept` | target |
+
+上表之外的任何操作（对终态 `done` / `failed` / `canceled` / `expired` 的 accept / complete / fail / cancel，
+对 `running` 的 cancel，对 `queued` 的 complete / fail）一律 `409 command_not_actionable`。
+
+**running 租约（10 分钟）**：租约 = `accepted_at + 10 分钟`。超时视为 target 失联，允许 target 重新
+`accept` 并**重新执行**——覆盖「agent 执行中崩溃、回执没发出」的情况。因此本章的执行语义是
+**「至少一次」**：同一条指令可能被执行多于一次。重执行安全的前提是回滚本身幂等、且恢复前固定
+不重复（4.4.2 第 3、6 条）。`running` 不受过期约束，只由租约管。
+
+**过期（`expires_at = created_at + 24h`，只约束 `queued`）**：读取或拉取时，服务端把已过
+`expires_at` 的 `queued` 指令惰性置为 `expired`；没有定时任务，也正因为如此一条过期指令可能直到
+下次被读到才变成 `expired`。
+
+**撤销设备联动**：`DELETE /api/v1/devices/{id}` 在同一事务里，把该设备**作为 target** 的 `queued`
+指令置 `canceled`（`error_code=target_revoked`），把该设备**作为 source** 的 `queued` 指令置
+`canceled`（`error_code=source_revoked`）。联动只动 `queued`。被撤销设备的令牌已失效（第 0 节），
+所以取消结果由**对端**在轮询 / 读详情时看到。
+
+#### 4.5.3 发起指令 `POST /api/v1/commands`
+
+source 发起一条指令。source 就是令牌所属设备，不接受在请求里指定。请求体：
+
+```json
+{
+  "target_device_id": "dev_...",
+  "type": "restore_request",
+  "payload": { "object_id": "obj_...", "version_id": "ver_..." }
+}
+```
+
+响应 `200`，body 是这条指令的视图（字段见 4.5.4，`status` 为 `queued`）：
+
+```json
+{
+  "seq": 42,
+  "id": "cmd_0123456789abcdef01234567",
+  "source_device_id": "dev_...",
+  "target_device_id": "dev_...",
+  "type": "restore_request",
+  "status": "queued",
+  "payload": { "object_id": "obj_...", "version_id": "ver_..." },
+  "created_at": "2026-11-28T07:00:00Z",
+  "expires_at": "2026-11-29T07:00:00Z"
+}
+```
+
+校验**按下列顺序**执行：
+
+1. target 属于同一用户且存在，否则 `404 not_found`。
+2. target 未被撤销，否则 `400 target_device_revoked`。
+3. target 不是 source 自己，否则 `400 invalid_payload`。
+4. target 具备执行能力——v1 口径：`platform` 不是 iOS（iOS 是遥控器，不是执行者），否则
+   `400 target_not_capable`。
+5. payload 结构正确（`object_id` 与 `version_id` 齐全），否则 `400 invalid_payload`。
+6. payload 指向的对象存在，否则 `404 not_found`。
+7. 对象不在回收站。墓碑是同一状态（仓内只有 `metadata.ErrObjectTombstoned` 一个回收站状态），否则
+   `409 object_in_recycle_bin`（与元数据端点一致）；`410 object_tombstoned` 只属于下载端点，指令不使用。
+8. `version_id` 指向的版本存在且未被裁剪，否则 `404 version_pruned`（沿用既有状态码）。
+
+全部通过后才写入 `queued` 行并分配 `seq`。
+
+| 情况 | 状态码 | 响应体 `error` |
+|---|---|---|
+| 受理成功 | `200` | —（响应体见上） |
+| target 不存在，或属于别的用户 | `404` | `not_found` |
+| target 已被撤销 | `400` | `target_device_revoked` |
+| target 就是 source 自己 | `400` | `invalid_payload` |
+| target 不具备执行能力（`platform` 为 iOS） | `400` | `target_not_capable` |
+| payload 结构错误 | `400` | `invalid_payload` |
+| 对象不存在 | `404` | `not_found` |
+| 对象在回收站（墓碑是同一状态） | `409` | `object_in_recycle_bin` |
+| 版本不存在或已裁剪 | `404` | `version_pruned` |
+
+**为什么 `version_pruned` 是 `404` 而不是 `409`**：沿用 `metadata.go` 既有语义（4.4.2 / 4.4.3 已是
+`404`）；本章的 `409` 只留给 `command_not_actionable`，一个错误码只对应一个状态码。
+
+**冻结边界**：校验顺序、每一步的错误码与状态码、`target ≠ source`、iOS 一律不可作为 target，
+均不得在实现时调整。
+
+#### 4.5.4 拉取指令 `GET /api/v1/commands?role=target|source&since=<seq>&limit=`
+
+按角色游标拉取，与 `GET /api/v1/changelog` 同构：令牌设备作为发起方（source）的指令用
+`role=source` 拉，作为执行方（target）的指令用 `role=target` 拉。
+
+- `since`：非负整数 **seq**（不是指令 `id`），返回 `seq > since` 的指令，按 `seq` 升序。
+- 返回该角色下**全部状态**的指令；执行方自己按 `status=queued` 过滤出待执行的。
+- `limit`：默认 **100**，上限 **500**（`internal/metadata` 的 `DefaultChangeLimit` / `MaxChangeLimit`，
+  与 `GET /changelog` 同一组常量）；超上限截到上限。
+
+响应 `200`：
+
+```json
+{
+  "since": 40,
+  "latest_seq": 42,
+  "limit": 100,
+  "commands": [
+    {
+      "seq": 41,
+      "id": "cmd_0123456789abcdef01234567",
+      "source_device_id": "dev_...",
+      "target_device_id": "dev_...",
+      "type": "restore_request",
+      "status": "done",
+      "payload": { "object_id": "obj_...", "version_id": "ver_..." },
+      "result": { "previous_version_id": "ver_prev" },
+      "created_at": "2026-11-28T07:00:00Z",
+      "accepted_at": "2026-11-28T07:00:20Z",
+      "finished_at": "2026-11-28T07:00:21Z",
+      "expires_at": "2026-11-29T07:00:00Z"
+    }
+  ]
+}
+```
+
+1. 响应结构 `{since, latest_seq, limit, commands[]}` 与 changelog 的 `{since, latest_seq, limit, changes[]}`
+   同构，`since` 回显请求值，`limit` 回显实际生效值。
+2. `commands` 是指令视图数组，字段与 `device_commands` 的列一一对应（`user_id` 不回显，同用户）；
+   视图同时是 4.5.3、4.5.5 及四个动作端点的响应体。
+3. **空值一律 `omitempty`**：`result` / `error_code` / `accepted_at` / `finished_at` 为空时字段**不出现**，
+   不输出显式 `null`；未发生的时刻（未 accept / 未结束）同样省略。
+4. `latest_seq` 是**按角色过滤后**该角色当前最新的 `seq`（该角色的 `MAX(seq)`，该角色无指令时为 0），
+   仅作参考，不参与翻页判定；翻页用**本批最后一条**的 `seq` 作下一次 `since`（与 changelog 同约定）。
+5. 时间字段沿用 §4.4 版本视图口径：RFC 3339、UTC（如 `2026-11-28T07:00:00Z`）。
+6. 拉取是 4.5.2 惰性过期的触发时机之一。
+7. `since` / `limit` 不是合法的非负 / 正整数，或 `role` 不是 `target` / `source` → `400 invalid_request`
+   （与 changelog 的参数校验一致）。
+
+**冻结边界**：游标是 `seq` 而非 `id`；响应字段名；limit 的默认值与上限。
+
+#### 4.5.5 指令详情 `GET /api/v1/commands/{id}`
+
+读单条指令的视图（结构同 4.5.4 的数组元素）。**仅该指令的 source 与 target 可读**；
+同用户的其他设备读 → `403 forbidden_device`。
+
+| 情况 | 状态码 | 响应体 `error` |
+|---|---|---|
+| 调用方是该指令的 source 或 target | `200` | —（指令视图） |
+| 同一用户的其他设备 | `403` | `forbidden_device` |
+
+#### 4.5.6 接受指令 `POST /api/v1/commands/{id}/accept`
+
+仅 target 可调；把 `queued` 置为 `running`，并记 `accepted_at`。响应 `200` + 指令视图。
+
+1. **幂等**：对 `running` 重复 `accept` 同样回 `200` + 当前视图，不报错；租约内的重复 accept 不构成重新执行。
+2. **租约由服务端判定**：accept 时若 `status=running` 且 `accepted_at + 10 分钟 < now`，视为 target
+   失联后重新接手，允许重新 accept 并**刷新 `accepted_at`**，target 可重新执行（4.5.2 的「至少一次」）；
+   未超时则幂等返回当前视图、不刷新。客户端不需要、也不应自行按 `accepted_at` 判断租约。
+3. `queued` / `running` 之外的状态 → `409 command_not_actionable`。
+
+#### 4.5.7 完成指令 `POST /api/v1/commands/{id}/complete`
+
+仅 target 可调；`running → done`。请求体：
+
+```json
+{ "result": { "previous_version_id": "ver_prev" } }
+```
+
+响应 `200` + 指令视图（`status=done`、`result` 回显）。`result` 原样保存，source 通过拉取或
+读详情即可读到 `previous_version_id`。非 `running` → `409 command_not_actionable`。
+
+#### 4.5.8 失败指令 `POST /api/v1/commands/{id}/fail`
+
+仅 target 可调；`running → failed`。请求体：
+
+```json
+{ "error_code": "file_locked" }
+```
+
+`error_code` 推荐集：`game_running` / `file_locked` / `disk_full` / `download_failed` /
+`version_pruned`，另有 `unknown` 兜底。**服务端按这六个值做枚举校验**：其他值一律 `400 invalid_request`
+（前向兼容新增码时先改本契约，客户端不必猜）。它是**指令的失败原因**（写入 `device_commands.error_code`），
+不是 HTTP 错误码，不进第 5 节的表。响应 `200` + 指令视图（`status=failed`）。非 `running` → `409 command_not_actionable`。
+
+#### 4.5.9 取消指令 `POST /api/v1/commands/{id}/cancel`
+
+仅 source 可调；**只有 `queued` 可取消**，`queued → canceled`。响应 `200` + 指令视图。
+其他状态（含 `running`）→ `409 command_not_actionable`。
+
+#### 4.5.10 角色越权与错误码汇总
+
+**角色越权**：非 target 调 accept / complete / fail、非 source 调 cancel → `403 forbidden_device`；
+同用户其他设备读详情同码（4.5.5）。`409 command_not_actionable` 只覆盖「角色对、状态不对」的
+非法迁移。
+
+| 情况 | 状态码 | 响应体 `error` | 出现于 |
+|---|---|---|---|
+| 令牌缺失或失效 | `401` | `unauthorized` | 全部 7 个端点（均挂 `requireAuth`） |
+| 方法不对 | `405` | `method_not_allowed` | 全部 7 个端点 |
+| 请求体不是合法 JSON、含未知字段、超过 1 MiB | `400` | `invalid_request` | `POST /commands` 及四个动作端点 |
+| `role` / `since` / `limit` 非法 | `400` | `invalid_request` | `GET /commands` |
+| 指令 `id` 不存在（既有 `404` 口径） | `404` | `not_found` | 详情与四个动作端点 |
+| 同一用户的其他设备调用 | `403` | `forbidden_device` | 详情与四个动作端点 |
+| 状态不允许该动作 | `409` | `command_not_actionable` | accept / complete / fail / cancel |
+
+4.5.3 的创建期错误（`target_device_revoked` / `target_not_capable` / `invalid_payload` /
+`version_pruned` / `object_in_recycle_bin` / `object_tombstoned`）见该节表格；全部新码已登记进第 5 节。
+
+**评审修订 2 已收口的实现细节**（原「需回到评审确认」清单，2026-11-28 定稿）：
+
+- 视图空值用 `omitempty`：`result` / `error_code` / `accepted_at` / `finished_at` 为空时字段不出现，不输出 null。
+- `finished_at` 在全部四种终态（`done` / `failed` / `canceled` / `expired`）都写入结束时刻；`accepted_at`
+  只在首次 accept 之后出现。
+- `latest_seq` 按角色过滤（见 4.5.4 第 4 条）。
+- 不存在或跨用户的指令 `id`（读详情、调动作）按既有 `404 not_found` 口径；跨用户的对象 / target 沿用 `404`。
+- 租约过期的判定方：服务端在 accept 时判定（见 4.5.6 第 2 条）。
+- `fail` 的 `error_code` 由服务端做枚举校验：五码 + `unknown`，其他值 `400 invalid_request`。
+- `POST /commands` 请求体字段 `target_device_id` / `type` / `payload` 按表列名 snake_case 映射；受理成功回 `200`。
+- `GET /commands` 的 `role` 缺失或非 `target` / `source`、`since` / `limit` 非法 → `400 invalid_request`。
+
+**已知取舍**：指令表 v1 不做清理任务；`done` / `failed` / `expired` 行保留 90 天后清理列入 P2 backlog，
+在此之前客户端不应假设它们永远可查。
+
+对应：已随 P1-2.1 实现合入（迁移 `server/migrations/0007_device_commands.sql`、`internal/metadata` 指令 store
+（`command_store.go`）、`internal/api` 指令 handler（`commands.go`）+ `routes()`、`internal/api/auth.go` 的
+`handleRevokeDevice` 同事务联动 `RevokeDeviceAndCancelCommands`）。
+
+---
+
 ## 5. 错误码与 HTTP 状态码对照表
 
 本表由脚本扫描 `internal/api/*.go` 中全部 `errCode` 常量与 `writeJSON` 调用生成，与代码逐条对应。改代码必须同步改本表。
 
 > **扫描时间：** 2026-11-24（新增 4.4 节的两个端点后重扫）。
+> **2026-11-28 回填：** 末尾 5 个码（4.5 设备指令队列）随 P1-2.1 实现落代码，
+> 已逐条核对 `internal/api/commands.go` 中的常量定义与 `writeJSON` 调用。
 
-**范围说明**：第 1–4 节描述已冻结的端点（认证、上传、下载、元数据、回收站恢复、历史版本与回滚）。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
+**范围说明**：第 1–4 节描述已冻结的端点（认证、上传、下载、元数据、回收站恢复、历史版本与回滚）；
+4.5 已随 P1-2.1 实现合入。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
 
 | 错误码 | HTTP 状态 | 触发场景 | 定义位置 |
 |---|---|---|---|
@@ -590,6 +877,11 @@ Content-Length: 262144
 | `invalid_pin_request` | `400` | pin 请求缺 `pinned`、或 `expires_at` 不是 RFC 3339 | `versions.go`（`errCodeInvalidPinRequest`） |
 | `method_not_allowed` | `405` | 该端点不接受此 HTTP 方法；响应带 `Allow` 头 | `auth.go:199`（字面量，非常量） |
 | `too_many_requests` | `429` | 配对端点每 IP 60 秒滑动窗口超限（`verify` 10 次 / `request` 5 次）；响应带 `Retry-After` 头 | `ratelimit.go:40` |
+| `target_device_revoked` | `400` | 发起指令时 target 设备已被撤销 | `commands.go:34` |
+| `target_not_capable` | `400` | 发起指令时 target 不具备执行能力（v1：`platform` 为 iOS） | `commands.go:35` |
+| `invalid_payload` | `400` | 发起指令时 target 就是 source 自己，或 payload 结构错误 | `commands.go:36` |
+| `forbidden_device` | `403` | 同用户的其他设备读指令详情；非 target 调 accept / complete / fail；非 source 调 cancel | `commands.go:37` |
+| `command_not_actionable` | `409` | 角色正确但状态不允许该动作：cancel 非 `queued`、accept 非 `queued` / `running`、complete / fail 非 `running` | `commands.go:38` |
 
 补充说明：
 
@@ -598,6 +890,11 @@ Content-Length: 262144
 - `413` 有两个码（`object_too_large` / `chunk_too_large`），区别是整份文件超限还是单块超限。
 - 「客户端手里的状态过期了」这类语义有两个码：`base_version_conflict`（上传时基线版本被顶掉）和 `already_active`（恢复时对象已不在回收站）。两者都是 `409`，但处置不同：前者要重新拉最新版本再以冲突副本另传，后者重新拉一次对象状态即可。
 - `429` 只有一个码（`too_many_requests`），只出现在两个匿名配对端点，限流细节见第 0 节。
+- 4.5 的指令端点复用既有码、不重复登记：`401 unauthorized`、`405 method_not_allowed`、`400 invalid_request`、
+  `404 not_found`、`404 version_pruned`（沿用 `404`，不另设 `409`）、`409 object_in_recycle_bin`（4.5 只用
+  该码，`410 object_tombstoned` 只属下载端点，指令不使用）。`fail` 请求体里的 `error_code`（`game_running` / `file_locked` /
+  `disk_full` / `download_failed` / `version_pruned`）与联动取消写入的 `target_revoked` / `source_revoked`
+  是**指令的失败原因**，存在 `device_commands.error_code` 列里，不是 HTTP 错误码，不在本表。
 
 ---
 
@@ -634,6 +931,10 @@ Content-Length: 262144
 - **同步调度（什么时候拉变更、什么时候推）**：属里程碑 5 的剩余部分，本文档不含。
 - **客户端主动触发的版本裁剪 / 回收站清理**：当前两者都只由服务端自动执行（见 4.3），没有「立即清理」的 HTTP 端点。
 - **版本列表查询端点**：`object_versions` 目前只能通过 `GET /api/v1/changelog` 间接看到；独立的「列出某对象的全部版本」端点尚未定义。
+- **指令的服务端推送**（4.5）：不做。没有长连接 / 通知，全靠客户端轮询（iOS 前台轮询、agent 随 tick 拉取）。
+- **指令行的清理**（4.5）：v1 没有清理任务；`done` / `failed` / `expired` 行保留 90 天后清理列入 P2 backlog。
+- **指令的执行与发起界面**（4.5）：Agent 执行器与回执属 P1-2.2，iOS 遥控器界面属 P1-2.3；`restore_request`
+  之外的指令类型尚未定义。
 
 ---
 
@@ -650,5 +951,6 @@ Content-Length: 262144
 | 4.1 元数据（含 `GET /objects/{id}`） | `internal/api/metadata.go` |
 | 4.2 回收站恢复 | `internal/api/lifecycle_handlers.go`、`internal/api/lifecycle.go`、`internal/metadata/lifecycle.go` |
 | 4.3 自动清理 | `internal/versioning/versioning.go`、`internal/metadata/lifecycle.go`、`internal/api/lifecycle.go` |
-| 5 错误码表 | `internal/api/{auth,metadata,uploads,download,lifecycle,ratelimit}.go` |
+| 4.5 设备指令队列 | `internal/api/commands.go`（handler + 路由）、`internal/metadata/command_store.go`（store）、`server/migrations/0007_device_commands.sql`（表）、`internal/api/auth.go`（撤销联动） |
+| 5 错误码表 | `internal/api/{auth,metadata,uploads,download,lifecycle,ratelimit,commands}.go` |
 | 6 临时文件回收 | `internal/storage/reclaim.go` |
