@@ -1109,6 +1109,197 @@ final class SyncEngine {
         }
     }
 
+    // MARK: - 远程恢复指令（P1-2.3；契约 §4.5 设备指令队列）
+    //
+    // 手机是「保险箱遥控器」：发起恢复指令、轮询状态；执行在目标 PC（P1-2.2）。
+    // 服务端不做推送——App 前台 5 秒轮询 GET /commands/{id}，退后台即停
+    // （诚实边界，间隔见 RemoteRestore.pollIntervalSeconds）。
+    // 用户可见文案经 RemoteRestore / ErrorText 映射术语表词汇，不透出内部字面量。
+
+    /// 发起「恢复到 PC」的结果：受理（queued 视图）/ 失败（三要素一体文案）。
+    enum CommandPostOutcome {
+        case accepted(CommandView)
+        case failed(String)
+    }
+
+    /// 设备列表拉取结果（设备选择页；failed 携带人话文案）。
+    enum DevicesOutcome {
+        case loaded([DeviceView])
+        case failed(String)
+    }
+
+    /// 本机发起、仍在进行中的恢复指令（同步中心任务卡数据源；role=source）。
+    struct InFlightCommand: Identifiable {
+        /// 指令 id（指令视图唯一键）。
+        let id: String
+        let command: CommandView
+        /// 本地文件行（点击任务卡回跳文件详情用）；对象不在本地时为 nil。
+        let fileID: UUID?
+        let fileName: String?
+        /// 目标设备显示名（deviceNameMap 解析不出时为 nil，UI 不露设备 ID）。
+        let targetDeviceName: String?
+    }
+
+    /// 可发起「恢复到 PC」的设备候选：GET /devices 经 RemoteRestore.restorableTargets
+    /// 过滤（剔除已撤销、iOS、本机同名兜底），最近活跃倒序；不承诺在线态。
+    func fetchRestorableTargets() async -> DevicesOutcome {
+        guard api.config != nil, api.tokenProvider?() != nil else {
+            return .failed("尚未连接服务器。请先连接服务器，再发起恢复。")
+        }
+        do {
+            let resp = try await api.requestJSON(expect: DevicesResponse.self,
+                                                 path: APIEndpoints.devices,
+                                                 method: "GET",
+                                                 token: true)
+            return .loaded(RemoteRestore.restorableTargets(from: resp.devices,
+                                                           selfDeviceName: SessionStore.deviceName()))
+        } catch let error as APIClientError {
+            return .failed(ErrorText.forConnectionError(error))
+        } catch {
+            return .failed("设备列表获取失败。请检查网络或服务器状态后重试。")
+        }
+    }
+
+    /// 发起「恢复到 PC」：POST /commands（契约 §4.5.3；source 取令牌设备，
+    /// 不在请求体自报）。创建期错误码（target_device_revoked / target_not_capable /
+    /// invalid_payload / object_in_recycle_bin / version_pruned / not_found 等）
+    /// 走 ErrorText.forCode 三要素文案；受理成功返回 queued 指令视图。
+    func postCommand(targetDeviceID: String, objectID: String, versionID: String) async -> CommandPostOutcome {
+        guard api.config != nil, api.tokenProvider?() != nil else {
+            return .failed("尚未连接服务器。恢复没有发起，任何内容都没有变化。请先连接服务器，再重新发起。")
+        }
+        let body = CommandCreateRequest(targetDeviceID: targetDeviceID,
+                                        type: CommandType.restoreRequest,
+                                        payload: CommandPayload(objectID: objectID, versionID: versionID))
+        do {
+            let view = try await api.requestJSON(body,
+                                                 expect: CommandView.self,
+                                                 path: APIEndpoints.commands,
+                                                 method: "POST",
+                                                 token: true)
+            return .accepted(view)
+        } catch let error as APIClientError {
+            return .failed(ErrorText.forConnectionError(error))
+        } catch {
+            return .failed("恢复没有发起，任何内容都没有变化。请检查网络或服务器状态后重试。")
+        }
+    }
+
+    /// 拉取单条指令详情（契约 §4.5.5；前台 5 秒轮询用）。
+    /// 失败返回 nil：轮询方保持上次状态、下轮重试，不中断轮询循环。
+    func fetchCommand(id: String) async -> CommandView? {
+        guard api.config != nil, api.tokenProvider?() != nil else { return nil }
+        return try? await api.requestJSON(expect: CommandView.self,
+                                          path: APIEndpoints.command(id),
+                                          method: "GET",
+                                          token: true)
+    }
+
+    /// 按角色拉取指令页（契约 §4.5.4 role=target；since 是非负整数 seq 游标，
+    /// 翻页用本批最后一条的 seq）。本机是遥控器、v1 不会被指派执行（服务端拒绝
+    /// iOS 目标），该方法按契约对齐提供；本机发起的进行中指令见 fetchInFlightCommands()。
+    /// 失败返回 nil（调用方下轮重试）。
+    func fetchTargetCommands(since: Int64 = 0, limit: Int = 100) async -> CommandsResponse? {
+        guard api.config != nil, api.tokenProvider?() != nil else { return nil }
+        return try? await api.requestJSON(expect: CommandsResponse.self,
+                                          path: "\(APIEndpoints.commands)?role=target&since=\(since)&limit=\(limit)",
+                                          method: "GET",
+                                          token: true)
+    }
+
+    /// 本机发起、仍在进行中的恢复指令（同步中心「进行中的恢复」任务卡数据源）。
+    /// seq 在创建时固定、不随状态迁移推进，游标拉不到旧指令的状态变化，
+    /// 因此从 since=0 整页拉全量再过滤 queued / running（指令为手动发起的低频
+    /// 动作，个人自建量级可接受；服务端 24 小时过期惰性兜底积压）。
+    /// fileID / fileName 经本地同步状态反查（点击任务卡回跳文件详情用）；
+    /// 对象不在本地时为 nil（仍可看状态，不可回跳）。
+    func fetchInFlightCommands() async -> [InFlightCommand] {
+        guard api.config != nil, api.tokenProvider?() != nil else { return [] }
+        var since: Int64 = 0
+        var collected: [CommandView] = []
+        var guardCounter = 0
+        while guardCounter < 100 { // 护栏：最多 100 页 × 100 条
+            guardCounter += 1
+            guard let page = try? await api.requestJSON(
+                expect: CommandsResponse.self,
+                path: "\(APIEndpoints.commands)?role=source&since=\(since)&limit=100",
+                method: "GET",
+                token: true) else {
+                break // 网络失败：返回已收集部分，下次刷新继续
+            }
+            for cmd in page.commands where cmd.status == "queued" || cmd.status == "running" {
+                collected.append(cmd)
+            }
+            since = page.commands.last?.seq ?? since
+            if page.commands.isEmpty || since >= page.latestSeq { break }
+        }
+        guard !collected.isEmpty else { return [] }
+
+        let ctx = store.newBackgroundContext()
+        let resolved = (try? await SyncStore.perform(ctx) { ctx -> [String: (UUID, String)] in
+            var map: [String: (UUID, String)] = [:]
+            for cmd in collected {
+                if let state = try SyncStore.syncState(byRemoteObjectID: cmd.payload.objectID, in: ctx),
+                   let file = try SyncStore.fileItem(id: state.fileID, in: ctx) {
+                    map[cmd.id] = (file.id, file.name ?? "")
+                }
+            }
+            return map
+        }) ?? [:]
+        let deviceNames = await deviceNameMap()
+        return collected
+            .sorted { $0.createdAt > $1.createdAt } // 新发起的在前
+            .map { cmd in
+                InFlightCommand(id: cmd.id,
+                                command: cmd,
+                                fileID: resolved[cmd.id]?.0,
+                                fileName: resolved[cmd.id]?.1,
+                                targetDeviceName: deviceNames[cmd.targetDeviceID])
+            }
+    }
+
+    // MARK: - 单档导出（P1-2.3）
+
+    /// 导出结果：文件就绪（供分享面板使用）/ 失败（三要素一体文案）。
+    enum ExportOutcome {
+        case file(URL)
+        case failed(String)
+    }
+
+    /// 把云端当前内容下载到 UI 提供的临时位置（临时目录内；分享结束由 UI 清理），
+    /// 供系统分享面板使用。经 TransferCoordinator.download：流式写临时文件、
+    /// X-Content-SHA256 校验、原子落位——校验失败不留半截内容（取消/失败时
+    /// UI 负责清理临时目录，不残留半文件）。
+    func exportObject(fileID: UUID,
+                      to destination: URL,
+                      onProgress: @escaping (Int64) -> Void) async -> ExportOutcome {
+        guard api.config != nil, api.tokenProvider?() != nil else {
+            return .failed("尚未连接服务器。导出没有开始，本地文件不受影响。请先连接服务器，再导出。")
+        }
+        let ctx = store.newBackgroundContext()
+        let objectID: String? = (try? await SyncStore.perform(ctx) { ctx in
+            try SyncStore.syncState(forFileID: fileID, in: ctx)?.remoteObjectID
+        }) ?? nil
+        guard let objectID = objectID else {
+            return .failed("该文件尚未上传到服务器，没有可导出的云端内容。本地文件不受影响。")
+        }
+        do {
+            _ = try await TransferCoordinator.download(objectID: objectID,
+                                                       to: destination,
+                                                       api: api,
+                                                       onProgress: onProgress)
+            return .file(destination)
+        } catch let error as APIClientError {
+            return .failed(ErrorText.forConnectionError(error))
+        } catch TransferError.downloadHashMismatch {
+            return .failed("下载内容校验失败，导出已取消。临时文件已清理，原文件不受影响。请重试。")
+        } catch is CancellationError {
+            return .failed("导出已取消。临时文件已清理，原文件不受影响。")
+        } catch {
+            return .failed("导出失败。临时文件已清理，原文件不受影响。请重试。")
+        }
+    }
+
     /// 重命名/移动的结果：本地一定已生效；warning 只描述服务器侧尚未对齐的情况。
     struct MutationOutcome {
         let warning: String?
