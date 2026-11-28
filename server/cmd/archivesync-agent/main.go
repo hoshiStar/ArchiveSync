@@ -1,13 +1,17 @@
 // Command archivesync-agent 是桌面端存档同步 agent。
 //
-// 四个子命令：
+// 子命令：
 //   - run       常驻监听（轮询 + 静默期 + 双采样），把本地存档变化传上云
 //   - once      只跑一轮，用于验证与计划任务
 //   - history   列某个存档对象的历史版本
 //   - rollback  把服务端某个历史版本回滚，并下载到本地覆盖（原子替换）
+//   - resolve   处置跨设备接力（conflicts 先列出待处置项）
+//   - conflicts 列出待处置的接力（纯本地状态）
+//   - commands  列出发给本机的恢复指令（手机发起的「恢复到 PC」，P1-2.2）
 //
-// 与 iOS 客户端的分工：agent 负责「桌面游戏目录 ↔ 云端」，iOS 只读浏览与回滚，
-// 不参与写入，避免两端同时往一个 Groovy 存档里塞不同内容。
+// 与 iOS 客户端的分工：agent 负责「桌面游戏目录 ↔ 云端」；iOS 是遥控器，
+// 只读浏览、发起恢复与回滚提示，不参与写入，避免两端同时往一个 Groovy
+// 存档里塞不同内容。
 package main
 
 import (
@@ -46,6 +50,8 @@ func main() {
 		err = cmdResolve(os.Args[2:])
 	case "conflicts":
 		err = cmdConflicts(os.Args[2:])
+	case "commands":
+		err = cmdCommands(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -74,6 +80,7 @@ func usage() {
   archivesync-agent rollback  -config <config.json> -target <id> [-path <相对路径>] -version <ver_id> [--force]
   archivesync-agent resolve   -config <config.json> -target <id> [-path <相对路径>] -keep local|remote|both
   archivesync-agent conflicts -config <config.json>
+  archivesync-agent commands  -config <config.json> [-limit 20]
 
 rollback 前会检查目标的 pause_when_running 进程：游戏在跑时默认拒绝（本地文件不动），
 确认游戏已退出后重试，或加 --force 继续。成功后打印撤销命令（回到恢复前版本）。
@@ -416,6 +423,30 @@ func cmdResolve(args []string) error {
 		return err
 	}
 	fmt.Printf("已处置: %s（%s → %s）\n", out.Rel, *keep, out.VersionID)
+	return nil
+}
+
+// cmdCommands 列出发给本机的最近恢复指令（P1-2.2）：手机发起「恢复到 PC」后
+// 的排队 / 执行 / 结果都在这里可见，实机调试入口。
+// 展示为最近 N 条（服务端按 seq 升序返回，这里最新在最上面），80 列不折行。
+func cmdCommands(args []string) error {
+	fs := flag.NewFlagSet("commands", flag.ContinueOnError)
+	config := fs.String("config", "config.json", "配置文件路径")
+	limit := fs.Int("limit", 20, "最多列多少条")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	_, client, _, err := setup(*config)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmds, _, err := client.PullCommands(ctx, agent.CommandRoleTarget, 0, *limit)
+	if err != nil {
+		return err
+	}
+	fmt.Print(agent.FormatCommands(cmds, time.Now()))
 	return nil
 }
 

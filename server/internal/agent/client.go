@@ -524,3 +524,100 @@ func (c *Client) Download(ctx context.Context, objectID, dest string) error {
 
 	return writeAtomically(dest, resp.Body)
 }
+
+// ---------------------------------------------------------------------------
+// 设备指令队列（P1-2.2，契约 §4.5）：手机发起恢复到 PC，本机拉取执行并回执。
+// 服务端不做推送，一切靠轮询拉取；路径与字段以契约 §4.5 为准。
+// ---------------------------------------------------------------------------
+
+// CommandPayload 是指令参数，v1 为 {object_id, version_id}。
+type CommandPayload struct {
+	ObjectID  string `json:"object_id"`
+	VersionID string `json:"version_id"`
+}
+
+// CommandResult 是完成回执（complete 的 result）：恢复前版本 ID。
+// 撤销仍在 PC 侧完成，手机只拿它做提示。
+type CommandResult struct {
+	PreviousVersionID string `json:"previous_version_id"`
+}
+
+// DeviceCommand 是指令视图（契约 §4.5.4）：创建、拉取、详情与四个动作端点的
+// 响应体同一结构。result / error_code / accepted_at / finished_at 为空时缺席
+// （omitempty，服务端不输出 null）。
+type DeviceCommand struct {
+	Seq            int64          `json:"seq"`
+	ID             string         `json:"id"`
+	SourceDeviceID string         `json:"source_device_id"`
+	TargetDeviceID string         `json:"target_device_id"`
+	Type           string         `json:"type"`
+	Status         string         `json:"status"`
+	Payload        CommandPayload `json:"payload"`
+	Result         *CommandResult `json:"result,omitempty"`
+	ErrorCode      string         `json:"error_code,omitempty"`
+	CreatedAt      string         `json:"created_at"`
+	AcceptedAt     string         `json:"accepted_at,omitempty"`
+	FinishedAt     string         `json:"finished_at,omitempty"`
+	ExpiresAt      string         `json:"expires_at"`
+}
+
+// PullCommands 按角色游标拉取指令（契约 §4.5.4）：since 是已处置的 **seq**
+// （不是指令 id），返回 seq > since 的该角色全部状态指令（seq 升序）与服务端
+// 该角色最新 seq（latest_seq 仅参考，翻页判定不依赖它）。limit <= 0 用服务端
+// 默认（100，上限 500）。游标何时推进由调用方决定：只越过终态指令。
+func (c *Client) PullCommands(ctx context.Context, role string, since int64, limit int) ([]DeviceCommand, int64, error) {
+	path := fmt.Sprintf("/api/v1/commands?role=%s&since=%d", url.QueryEscape(role), since)
+	if limit > 0 {
+		path += "&limit=" + strconv.Itoa(limit)
+	}
+	var out struct {
+		Commands  []DeviceCommand `json:"commands"`
+		LatestSeq int64           `json:"latest_seq"`
+	}
+	_, raw, err := c.doRetry(ctx, http.MethodGet, path, nil, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, 0, fmt.Errorf("解析指令响应失败: %w", err)
+	}
+	return out.Commands, out.LatestSeq, nil
+}
+
+// AcceptCommand 接受指令（queued → running，契约 §4.5.6）。服务端幂等：租约
+// （accepted_at + 10 分钟）内的重复 accept 原样返回当前视图；超租约后刷新
+// accepted_at 并允许重新执行（「至少一次」）。
+func (c *Client) AcceptCommand(ctx context.Context, id string) (DeviceCommand, error) {
+	return c.commandAction(ctx, "/api/v1/commands/"+url.PathEscape(id)+"/accept", nil)
+}
+
+// CompleteCommand 回执完成（running → done，契约 §4.5.7）。
+func (c *Client) CompleteCommand(ctx context.Context, id string, result CommandResult) (DeviceCommand, error) {
+	return c.commandAction(ctx, "/api/v1/commands/"+url.PathEscape(id)+"/complete",
+		map[string]any{"result": result})
+}
+
+// FailCommand 回执失败（running → failed，契约 §4.5.8）。errorCode 必须在
+// 推荐集（game_running / file_locked / disk_full / download_failed /
+// version_pruned）+ unknown 内，其他值服务端 400 invalid_request。
+func (c *Client) FailCommand(ctx context.Context, id, errorCode string) (DeviceCommand, error) {
+	return c.commandAction(ctx, "/api/v1/commands/"+url.PathEscape(id)+"/fail",
+		map[string]string{"error_code": errorCode})
+}
+
+// commandAction 是三个动作端点的共用骨架：POST + 指令视图解析。
+//
+// 不做传输层重试：complete / fail 的重放可能撞上 409 command_not_actionable
+// （第一次实际已成功但响应丢失），语义含混；传输失败留下的 running 指令由
+// 服务端租约超时后的重新接手兜底（回滚幂等，重新执行结果一致）。
+func (c *Client) commandAction(ctx context.Context, path string, body any) (DeviceCommand, error) {
+	_, raw, err := c.do(ctx, http.MethodPost, path, body, nil)
+	if err != nil {
+		return DeviceCommand{}, err
+	}
+	var out DeviceCommand
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return DeviceCommand{}, fmt.Errorf("解析指令响应失败: %w", err)
+	}
+	return out, nil
+}

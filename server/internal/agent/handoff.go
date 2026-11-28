@@ -126,7 +126,7 @@ func (s *Syncer) ResolvePending(ctx context.Context, t Target, rel string, keep 
 
 	switch keep {
 	case KeepRemote:
-		outVer, err := s.resolveRemote(ctx, t, rel, localPath)
+		outVer, err := s.resolveRemote(ctx, t, rel, localPath, s.pendingObjectID(t, rel))
 		if err != nil {
 			return out, err
 		}
@@ -162,9 +162,10 @@ func (s *Syncer) ResolvePending(ctx context.Context, t Target, rel string, keep 
 }
 
 // resolveRemote 用云端的：下载当前版本 + 哈希校验 + 原子替换本地文件，
-// 文件记录对齐到远端版本。
-func (s *Syncer) resolveRemote(ctx context.Context, t Target, rel, localPath string) (string, error) {
-	meta, err := s.client.GetObject(ctx, s.pendingObjectID(t, rel))
+// 文件记录对齐到远端版本。objectID 由调用方给出：接力处置取 pending 记录，
+// 恢复指令执行器取指令参数（commands.go）。
+func (s *Syncer) resolveRemote(ctx context.Context, t Target, rel, localPath, objectID string) (string, error) {
+	meta, err := s.client.GetObject(ctx, objectID)
 	if err != nil {
 		return "", fmt.Errorf("取服务端对象失败: %w", err)
 	}
@@ -172,20 +173,43 @@ func (s *Syncer) resolveRemote(ctx context.Context, t Target, rel, localPath str
 	if err != nil {
 		return "", err
 	}
-	if err := s.client.Download(ctx, meta.ID, localPath); err != nil {
-		return "", fmt.Errorf("下载云端版本失败（本地文件未动）: %w", err)
-	}
-	// 下载落盘后再校验一遍：哈希不一致说明内容在传输或服务端被改，不能装作成功。
-	hash, size, err := hashFile(localPath)
+	hash, size, err := s.fetchRemoteVersion(ctx, meta.ID, localPath, ver)
 	if err != nil {
-		return "", fmt.Errorf("校验下载内容失败: %w", err)
-	}
-	if normalizeHash(ver.ContentHash) != hash || ver.Size != size {
-		return "", fmt.Errorf("下载内容校验不过：期望 %s/%d，实际 %s/%d（本地文件未替换）",
-			ver.ContentHash, ver.Size, hash, size)
+		return "", err
 	}
 	s.updateFileRecord(t, rel, meta.ID, ver.ID, hash, size)
 	return ver.ID, nil
+}
+
+// fetchRemoteVersion 下载 objectID 当前内容，SHA-256 与大小校验通过后原子
+// 替换 localPath（P1-2.2：先落临时文件、校验通过才改名——哈希不一致等任何
+// 失败路径本地文件都保持原内容一个字节不动；接力处置与恢复指令执行器共用）。
+// 返回落盘内容的哈希与大小（文件记录用本地实算值，与服务端 storage 口径一致）。
+func (s *Syncer) fetchRemoteVersion(ctx context.Context, objectID, localPath string, want Version) (string, int64, error) {
+	// 临时名带 .archivesync-part 后缀（扫描器 defaultTempSuffixes 忽略），
+	// 中途崩溃最多残留一个被忽略的临时文件，不会产生半替换的存档。
+	stage := localPath + ".archivesync-part"
+	if err := s.client.Download(ctx, objectID, stage); err != nil {
+		os.Remove(stage)
+		return "", 0, fmt.Errorf("下载云端版本失败（本地文件未动）: %w", err)
+	}
+	hash, size, err := hashFile(stage)
+	if err != nil {
+		os.Remove(stage)
+		return "", 0, fmt.Errorf("校验下载内容失败: %w", err)
+	}
+	// 哈希不一致说明内容在传输或服务端被改，不能装作成功，更不能把错的内容
+	// 留在本地：删掉临时文件，原名文件保持原样。
+	if normalizeHash(want.ContentHash) != hash || want.Size != size {
+		os.Remove(stage)
+		return "", 0, fmt.Errorf("下载内容校验不过：期望 %s/%d，实际 %s/%d（本地文件未替换）",
+			want.ContentHash, want.Size, hash, size)
+	}
+	if err := os.Rename(stage, localPath); err != nil {
+		os.Remove(stage)
+		return "", 0, fmt.Errorf("替换本地文件失败: %w", err)
+	}
+	return hash, size, nil
 }
 
 // resolveLocal 保留本机并覆盖云端：以远端 current 为 base 重传，

@@ -63,6 +63,12 @@ type Syncer struct {
 	exitPullDue bool
 	// lastPullAt 上次 changelog 拉取时刻（5 分钟预取的节流锚点）。
 	lastPullAt time.Time
+
+	// P1-2.2 指令执行器：cmdEvents 接收执行协程的回执（Run 主循环消费），
+	// cmdExec 记录正在执行的指令（同一时刻最多一条；仅主循环协程读写）。
+	// 执行协程不碰 state，state 的读写只发生在主循环，避免数据竞争。
+	cmdEvents chan commandEvent
+	cmdExec   *runningCommand
 }
 
 // NewSyncer 创建同步器。
@@ -79,6 +85,7 @@ func NewSyncer(cfg *Config, client *Client, state *State, logger *log.Logger) *S
 		now:              time.Now,
 		gameProcessCheck: anyProcessRunning,
 		gameRunning:      map[string][]string{},
+		cmdEvents:        make(chan commandEvent, 8),
 	}
 }
 
@@ -577,6 +584,9 @@ func (s *Syncer) Run(ctx context.Context) error {
 			s.tick(ctx, scanners, now)
 		case <-s.wake:
 			s.tick(ctx, scanners, s.now())
+		case ev := <-s.cmdEvents:
+			// 恢复指令执行协程的回执（P1-2.2）：清执行标记、更新本地记录。
+			s.handleCommandEvent(ev)
 		case <-gameTicker.C:
 			if s.checkGameExits() {
 				s.exitPullDue = true
@@ -598,6 +608,12 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 	s.hub.update(func(st *Status) { st.Paused, st.PauseReason = false, "" })
 	anyUpload := false
 	for _, t := range s.cfg.Targets {
+		if s.cmdExec != nil && s.cmdExec.targetID == t.ID {
+			// 该目标正在执行恢复指令（P1-2.2 ⑤）：跳过同步轮，避免恢复的下载
+			// 替换与本地上传交错（复用 handoff pending 时按目标停传的思路）。
+			s.log.Printf("[%s] 正在执行恢复指令，本轮同步跳过", t.ID)
+			continue
+		}
 		s.hub.update(func(st *Status) { st.CurrentTarget = t.ID })
 		sc := scanners[t.ID]
 		roundErr := func() error {
@@ -623,6 +639,9 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 		})
 	}
 	s.refreshHandoffStatus()
+	// 指令拉取（P1-2.2 ②）：每轮顺带拉一次发给本机的恢复指令，游标推进与
+	// 执行调度在 pollCommands（手动暂停在上方已提前返回，暂停期间不拉不执行）。
+	s.pollCommands(ctx)
 	// changelog 拉取时机（P0-4.1 第 5 条）：游戏退出后的补传轮强制拉一次；
 	// 有实际上传的轮次拉一次；其余在游戏未运行时每 5 分钟预取一次。
 	force := s.exitPullDue
