@@ -233,6 +233,32 @@ func idempotencyKey(targetID, rel, hash string, size int64, base string) string 
 	return key
 }
 
+// adoptExistingObject 在本地没有对象记录（新机器 / 状态丢失）时，按 logical_path
+// 反查服务端已有对象，兑现 agent.md §6「换机续同步」的承诺（2026-11-28 双机联调
+// 发现上传路径漏接，会产生同路径重复对象、跨设备接力无法触发）。
+// 返回：对象 ID、服务端当前版本（作上传基线）、内容是否与当前版本一致。
+// 反查只比对未回收对象（列表端点默认排除墓碑）。
+func (s *Syncer) adoptExistingObject(ctx context.Context, t Target, rel, hash string, size int64) (string, string, bool, error) {
+	objs, err := s.client.ListObjects(ctx, t.RemoteFolderID)
+	if err != nil {
+		return "", "", false, err
+	}
+	want := RemoteLogicalPathFor(t, rel)
+	for _, o := range objs {
+		if strings.TrimSuffix(o.LogicalPath, "/") != strings.TrimSuffix(want, "/") {
+			continue
+		}
+		if o.CurrentVersionID == "" {
+			return o.ID, "", false, nil
+		}
+		if normalizeHash(o.ContentHash) == hash && o.Size == size {
+			return o.ID, o.CurrentVersionID, true, nil
+		}
+		return o.ID, o.CurrentVersionID, false, nil
+	}
+	return "", "", false, nil
+}
+
 // upload 执行一次三步上传，并在基线冲突时按策略重试一次。
 func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, size int64, prev FileRecord, hasPrev bool) (string, string, error) {
 	baseVer := ""
@@ -250,6 +276,20 @@ func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, s
 	if hasPrev && prev.ObjectID != "" {
 		in.ObjectID = prev.ObjectID
 		in.BaseVersionID = prev.VersionID
+	} else if objID, baseVer, identical, adoptErr := s.adoptExistingObject(ctx, t, rel, hash, size); adoptErr != nil {
+		// 反查失败不阻塞主路径：记日志后按新建继续（行为与旧版一致）。
+		s.log.Printf("[%s] %s 反查已有对象失败（按新建继续）: %v", t.ID, rel, adoptErr)
+	} else if objID != "" {
+		if identical {
+			// 服务端当前版本与本地上传内容一致：直接采纳，不产生重复版本。
+			s.log.Printf("[%s] %s 服务端已有相同内容版本，直接采纳不重传", t.ID, rel)
+			return objID, baseVer, nil
+		}
+		// 复用已有对象，以服务端当前版本为基线：反查与上传之间另一台设备
+		// 又写入时走正常 409 冲突路径（P0-4.1 分级），不会静默覆盖。
+		in.ObjectID = objID
+		in.BaseVersionID = baseVer
+		in.IdempotencyKey = idempotencyKey(t.ID, rel, hash, size, baseVer)
 	}
 
 	obj, ver, capped, err := s.client.UploadFile(ctx, path, in)

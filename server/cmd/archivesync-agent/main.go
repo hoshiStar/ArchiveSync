@@ -131,6 +131,7 @@ func cmdRun(args []string, once bool) error {
 		defer cancel()
 		syncer := agent.NewSyncer(cfg, client, state, logger)
 		total := 0
+		handoffs := 0
 		for _, t := range cfg.Targets {
 			sc := agent.NewScanner(t, 0)
 			if _, _, err := sc.Ready(time.Now()); err != nil {
@@ -148,7 +149,7 @@ func cmdRun(args []string, once bool) error {
 					fmt.Printf("FAILED  %-14s %-40s %v\n", o.TargetID, o.Rel, o.Err)
 				case o.Action == "handoff":
 					fmt.Printf("HANDOFF %-14s %-40s 云端有另一台设备的更新存档，等待处置（conflicts / resolve）\n", o.TargetID, o.Rel)
-					total++
+					handoffs++
 				case o.Action == "uploaded":
 					fmt.Printf("UPLOAD  %-14s %-40s %d B  %s -> %s\n", o.TargetID, o.Rel, o.Size, o.ObjectID, o.VersionID)
 					total++
@@ -157,7 +158,13 @@ func cmdRun(args []string, once bool) error {
 				}
 			}
 		}
-		fmt.Printf("本轮完成，上传 %d 个文件\n", total)
+		// 接力停住的文件没上传，不计入上传数；有待处置时单独说明，避免误导。
+		switch {
+		case handoffs > 0:
+			fmt.Printf("本轮完成，上传 %d 个文件，%d 条接力待处置（conflicts 查看，resolve 处置）\n", total, handoffs)
+		default:
+			fmt.Printf("本轮完成，上传 %d 个文件\n", total)
+		}
 		// P0-4.1：once 轮次也补一次 changelog 拉取，保持与常驻模式同口径。
 		syncer.PullChangelog(ctx)
 		return nil
