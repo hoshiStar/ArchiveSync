@@ -654,9 +654,13 @@ func MatchedProcesses(names []string) []string {
 	var out []byte
 	var err error
 	if runtime.GOOS == "windows" {
-		out, err = exec.Command("tasklist", "/FO", "CSV", "/NH").Output()
+		cmd := exec.Command("tasklist", "/FO", "CSV", "/NH")
+		hideConsoleWindow(cmd)
+		out, err = cmd.Output()
 	} else {
-		out, err = exec.Command("ps", "-A", "-o", "comm=").Output()
+		cmd := exec.Command("ps", "-A", "-o", "comm=")
+		hideConsoleWindow(cmd)
+		out, err = cmd.Output()
 	}
 	if err != nil {
 		return nil
