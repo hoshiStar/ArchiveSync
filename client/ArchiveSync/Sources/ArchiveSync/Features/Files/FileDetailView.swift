@@ -286,10 +286,11 @@ struct FileDetailView: View {
             }
         }
         // 导出分享面板（iOS 15 基线 UIActivityViewController，不用 ShareLink）。
-        // 面板收起（完成或取消）即清理临时文件——不残留半文件。
+        // 面板收起（完成或取消）即同步 isPresented 绑定并清理临时文件——不残留半文件。
         .sheet(isPresented: $showShareSheet) {
             if let exportURL {
                 ShareSheet(items: [exportURL]) { _ in
+                    showShareSheet = false // 活动面板自行 dismiss 时同步绑定（个别系统版本不回写）
                     cleanupExportTemp()
                 }
             }
