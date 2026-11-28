@@ -26,6 +26,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+	"time"
 )
 
 // 指令状态（契约 §4.5.2 的服务端枚举取值）。
@@ -330,4 +332,121 @@ func (s *Syncer) reacceptRunning(ctx context.Context, cmd DeviceCommand) *Device
 		return nil
 	}
 	return &fresh
+}
+
+// ---------------------------------------------------------------------------
+// commands 子命令的人话化列表（P1-2.2 ⑥，风格对齐 P0-3.3 history）：
+// 时间（本地 + 相对）/ 来源设备 / 状态 / 结果，任何行不超过 80 列；
+// 文案走术语表（等待 PC 上线 等），不认识的枚举不亮内部字面量。
+// ---------------------------------------------------------------------------
+
+// 列宽预算：20+1+10+1+12+1+34 = 79 ≤ 80。
+const (
+	commandsColTime   = 20
+	commandsColDevice = 10 // dev_ + 6 位 hex（与 history 的设备列同宽）
+	commandsColStatus = 12 // 「等待 PC 上线」= 12 列
+	commandsColResult = 34
+)
+
+// CommandStatusLabel 把指令状态映射成术语表文案（不认识的显示「未知状态」）。
+func CommandStatusLabel(status string) string {
+	switch status {
+	case commandStatusQueued:
+		return "等待 PC 上线"
+	case commandStatusRunning:
+		return "PC 执行中"
+	case commandStatusDone:
+		return "已完成"
+	case commandStatusFailed:
+		return "失败"
+	case commandStatusCanceled:
+		return "已取消"
+	case commandStatusExpired:
+		return "已过期"
+	default:
+		return "未知状态"
+	}
+}
+
+// CommandFailureLabel 把失败 / 联动取消的 error_code 映射成人话；
+// 未知码一律「恢复失败」，不亮内部枚举（与 iOS 侧同一口径）。
+func CommandFailureLabel(code string) string {
+	switch code {
+	case commandFailGameRunning:
+		return "PC 正在运行游戏"
+	case commandFailFileLocked:
+		return "本地文件被占用"
+	case commandFailDiskFull:
+		return "磁盘空间不足"
+	case commandFailDownloadFailed:
+		return "云端下载失败"
+	case commandFailVersionPruned:
+		return "版本已超出保留范围"
+	case "target_revoked":
+		return "本机已被移除配对"
+	case "source_revoked":
+		return "发起设备已被移除配对"
+	default:
+		return "恢复失败"
+	}
+}
+
+// FormatCommands 渲染 commands 子命令的完整输出。cmds 按服务端返回的 seq
+// 升序传入，展示时最新一条在最上面。
+func FormatCommands(cmds []DeviceCommand, now time.Time) string {
+	if len(cmds) == 0 {
+		return "没有恢复指令记录\n"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "共 %d 条恢复指令：\n\n", len(cmds))
+	b.WriteString(fitDisplay("时间", commandsColTime) + historyGap)
+	b.WriteString(fitDisplay("来源设备", commandsColDevice) + historyGap)
+	b.WriteString(fitDisplay("状态", commandsColStatus) + historyGap)
+	b.WriteString(fitDisplay("结果", commandsColResult) + "\n")
+	for i := len(cmds) - 1; i >= 0; i-- {
+		b.WriteString(commandsRow(cmds[i], now))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// commandsRow 渲染一行指令（不含换行）。
+func commandsRow(cmd DeviceCommand, now time.Time) string {
+	abs, rel := FormatVersionTime(cmd.CreatedAt, now)
+	timeCell := rel
+	switch {
+	case abs == "":
+	case rel == "":
+		timeCell = abs
+	default:
+		timeCell = abs + "·" + rel
+	}
+	var b strings.Builder
+	b.WriteString(fitDisplay(timeCell, commandsColTime))
+	b.WriteString(historyGap)
+	b.WriteString(fitDisplay(ShortDeviceID(cmd.SourceDeviceID), commandsColDevice))
+	b.WriteString(historyGap)
+	b.WriteString(fitDisplay(CommandStatusLabel(cmd.Status), commandsColStatus))
+	b.WriteString(historyGap)
+	b.WriteString(fitDisplay(commandResultText(cmd), commandsColResult))
+	return b.String()
+}
+
+// commandResultText 计算结果列：done 带可撤销提示（恢复前版本短 ID），
+// failed / 联动取消带人话原因，其余显示 -。
+func commandResultText(cmd DeviceCommand) string {
+	switch cmd.Status {
+	case commandStatusDone:
+		if cmd.Result != nil && cmd.Result.PreviousVersionID != "" {
+			return "已恢复 · 可撤销 " + cmd.Result.PreviousVersionID
+		}
+		return "已恢复"
+	case commandStatusFailed:
+		return CommandFailureLabel(cmd.ErrorCode)
+	case commandStatusCanceled:
+		if cmd.ErrorCode != "" {
+			return CommandFailureLabel(cmd.ErrorCode)
+		}
+	}
+	return "-"
 }

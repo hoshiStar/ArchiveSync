@@ -1430,3 +1430,132 @@ func mustRead(t *testing.T, path string) string {
 	}
 	return string(raw)
 }
+
+// ---------------------------------------------------------------------------
+// commands 子命令的人话化列表（提交 5，风格对齐 P0-3.3 history）
+// ---------------------------------------------------------------------------
+
+func TestCommandStatusLabel(t *testing.T) {
+	tests := []struct {
+		status string
+		want   string
+	}{
+		{commandStatusQueued, "等待 PC 上线"},
+		{commandStatusRunning, "PC 执行中"},
+		{commandStatusDone, "已完成"},
+		{commandStatusFailed, "失败"},
+		{commandStatusCanceled, "已取消"},
+		{commandStatusExpired, "已过期"},
+		{"weird", "未知状态"},
+	}
+	for _, tt := range tests {
+		if got := CommandStatusLabel(tt.status); got != tt.want {
+			t.Errorf("CommandStatusLabel(%q) = %q，期望 %q", tt.status, got, tt.want)
+		}
+	}
+}
+
+func TestCommandFailureLabel(t *testing.T) {
+	tests := []struct {
+		code string
+		want string
+	}{
+		{commandFailGameRunning, "PC 正在运行游戏"},
+		{commandFailFileLocked, "本地文件被占用"},
+		{commandFailDiskFull, "磁盘空间不足"},
+		{commandFailDownloadFailed, "云端下载失败"},
+		{commandFailVersionPruned, "版本已超出保留范围"},
+		{commandFailUnknown, "恢复失败"},
+		{"some_future_code", "恢复失败"}, // 未知码不亮内部枚举
+		{"target_revoked", "本机已被移除配对"},
+		{"source_revoked", "发起设备已被移除配对"},
+	}
+	for _, tt := range tests {
+		if got := CommandFailureLabel(tt.code); got != tt.want {
+			t.Errorf("CommandFailureLabel(%q) = %q，期望 %q", tt.code, got, tt.want)
+		}
+	}
+}
+
+func cmdSample(status string, mutate func(*DeviceCommand)) DeviceCommand {
+	cmd := DeviceCommand{
+		Seq:            7,
+		ID:             "cmd_0123456789abcdef01234567",
+		SourceDeviceID: "dev_phone1234567890abcdef",
+		TargetDeviceID: "dev_B1234567890abcdef",
+		Type:           "restore_request",
+		Status:         status,
+		Payload:        CommandPayload{ObjectID: "obj_0123456789abcdef", VersionID: "ver_0123456789abcdef"},
+		CreatedAt:      "2026-11-28T15:04:05Z",
+		ExpiresAt:      "2026-11-29T15:04:05Z",
+	}
+	if mutate != nil {
+		mutate(&cmd)
+	}
+	return cmd
+}
+
+func TestFormatCommandsEmpty(t *testing.T) {
+	got := FormatCommands(nil, time.Date(2026, 11, 28, 16, 0, 0, 0, time.UTC))
+	if got != "没有恢复指令记录\n" {
+		t.Fatalf("空列表输出 = %q", got)
+	}
+}
+
+func TestFormatCommandsNewestFirstAndResult(t *testing.T) {
+	now := time.Date(2026, 11, 28, 16, 0, 0, 0, time.UTC)
+	cmds := []DeviceCommand{
+		cmdSample(commandStatusQueued, nil),
+		cmdSample(commandStatusDone, func(c *DeviceCommand) {
+			c.Result = &CommandResult{PreviousVersionID: "ver_prev0123456789abcdef"}
+		}),
+		cmdSample(commandStatusFailed, func(c *DeviceCommand) {
+			c.ErrorCode = commandFailGameRunning
+		}),
+	}
+	out := FormatCommands(cmds, now)
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	// 最新在前：第一行数据（跳过标题、空行、表头）是 seq 最大的 failed 那条。
+	if !strings.Contains(lines[3], "失败") {
+		t.Fatalf("第一行数据应是最新指令（failed），实际 %q", lines[3])
+	}
+	if !strings.Contains(out, "PC 正在运行游戏") {
+		t.Fatalf("失败原因应人话化: %q", out)
+	}
+	if !strings.Contains(out, "已恢复") || !strings.Contains(out, "ver_prev") {
+		t.Fatalf("done 的结果列应带可撤销提示: %q", out)
+	}
+	if !strings.Contains(out, "等待 PC 上线") {
+		t.Fatalf("排队指令应显示「等待 PC 上线」: %q", out)
+	}
+}
+
+func TestFormatCommandsFits80Columns(t *testing.T) {
+	now := time.Date(2026, 11, 28, 16, 0, 0, 0, time.UTC)
+	cmds := []DeviceCommand{
+		cmdSample(commandStatusQueued, nil),
+		cmdSample(commandStatusDone, func(c *DeviceCommand) {
+			c.Result = &CommandResult{PreviousVersionID: "ver_0123456789abcdef012345"}
+			c.CreatedAt = "2026-11-01T08:00:00Z"
+		}),
+		cmdSample(commandStatusFailed, func(c *DeviceCommand) {
+			c.ErrorCode = commandFailUnknown
+		}),
+		cmdSample(commandStatusCanceled, func(c *DeviceCommand) {
+			c.ErrorCode = "source_revoked"
+		}),
+		cmdSample(commandStatusExpired, nil),
+		cmdSample(commandStatusRunning, nil),
+		cmdSample("weird_status", func(c *DeviceCommand) {
+			c.ErrorCode = "weird_code"
+		}),
+	}
+	for _, line := range strings.Split(FormatCommands(cmds, now), "\n") {
+		if line == "" {
+			continue
+		}
+		if w := displayWidth(line); w > 80 {
+			t.Fatalf("输出超 80 列（%d）：%q", w, line)
+		}
+	}
+}
