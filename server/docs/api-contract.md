@@ -874,9 +874,10 @@ source 发起一条指令。source 就是令牌所属设备，不接受在请求
 - 空文件夹（有目录行、没有活跃对象）**不出现**在 `by_folder`。
 - 回收站对象计入 `recycle_bytes` / `recycle_objects`，**不计入** `by_folder`。
 - `folder_id` 为空（不属于任何已登记目录）的对象计入 `total_bytes`（若已墓碑则计入
-  `recycle_bytes`），**不出现**在 `by_folder`；目录行缺失（`folder_id` 有值但 `folders`
-  表无对应行或属于他人）同理。因此恒有 `total_bytes ≥ Σ by_folder.bytes + recycle_bytes`，
-  差额即「无目录对象」——客户端明细页不单独展示它，对账按上式理解。
+  `recycle_bytes`），**不出现**在 `by_folder`；`folder_id` 指向**他人目录**的对象同理
+  （外键只约束目录 ID 存在，跨用户引用能落库，聚合时按「目录行缺失」口径排除）。
+  因此恒有 `total_bytes ≥ Σ by_folder.bytes + recycle_bytes`，差额即「无目录对象」——
+  客户端明细页不单独展示它，对账按上式理解。
 
 本端点的错误（**无新增错误码**，全部复用既有码）：
 
