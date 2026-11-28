@@ -556,8 +556,8 @@ Content-Length: 262144
 发起一条指令，目标 PC 拉取、执行并回执；**target 离线时指令排队，上线后执行**。v1 只有一种
 指令类型 `restore_request`（远程恢复到历史版本），执行动作本身等价于 4.4.2 的回滚。
 
-> **契约先行**：本节已评审定稿，**实现待 P1-2.1 落地**——迁移 `server/migrations/0007_device_commands.sql`、
-> `internal/metadata` 指令 store、`internal/api` handler + 路由、`internal/api/auth.go` 的撤销设备联动。
+> **契约先行 → 已落地**：本节已随 P1-2.1 实现合入——迁移 `server/migrations/0007_device_commands.sql`、
+> `internal/metadata` 指令 store、`internal/api/commands.go` handler + 路由、`internal/api/auth.go` 的撤销设备联动。
 > 本节全部是**新增端点与新增表**，不改既有路由的任何语义，旧客户端无感知。
 >
 > **2026-11-28 契约评审修订 2 已对齐**（起草时标出的待拍板项按仓内既有口径收口）：墓碑对象统一
@@ -828,8 +828,9 @@ source 发起一条指令。source 就是令牌所属设备，不接受在请求
 **已知取舍**：指令表 v1 不做清理任务；`done` / `failed` / `expired` 行保留 90 天后清理列入 P2 backlog，
 在此之前客户端不应假设它们永远可查。
 
-对应：待 P1-2.1 实现（规划：`server/migrations/0007_device_commands.sql`、`internal/metadata` 指令 store、
-`internal/api` 指令 handler + `routes()`、`internal/api/auth.go` 的 `handleRevokeDevice` 联动）。
+对应：已随 P1-2.1 实现合入（迁移 `server/migrations/0007_device_commands.sql`、`internal/metadata` 指令 store
+（`command_store.go`）、`internal/api` 指令 handler（`commands.go`）+ `routes()`、`internal/api/auth.go` 的
+`handleRevokeDevice` 同事务联动 `RevokeDeviceAndCancelCommands`）。
 
 ---
 
@@ -838,11 +839,11 @@ source 发起一条指令。source 就是令牌所属设备，不接受在请求
 本表由脚本扫描 `internal/api/*.go` 中全部 `errCode` 常量与 `writeJSON` 调用生成，与代码逐条对应。改代码必须同步改本表。
 
 > **扫描时间：** 2026-11-24（新增 4.4 节的两个端点后重扫）。
-> **2026-11-28 契约先行登记：** 末尾 5 个码（4.5 设备指令队列）来自已评审的契约章节，**尚未落代码**，
-> 不是脚本扫描的产物；P1-2.1 实现合入时须核对并补「定义位置」。
+> **2026-11-28 回填：** 末尾 5 个码（4.5 设备指令队列）随 P1-2.1 实现落代码，
+> 已逐条核对 `internal/api/commands.go` 中的常量定义与 `writeJSON` 调用。
 
 **范围说明**：第 1–4 节描述已冻结的端点（认证、上传、下载、元数据、回收站恢复、历史版本与回滚）；
-4.5 为契约先行、待实现。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
+4.5 已随 P1-2.1 实现合入。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
 
 | 错误码 | HTTP 状态 | 触发场景 | 定义位置 |
 |---|---|---|---|
@@ -876,11 +877,11 @@ source 发起一条指令。source 就是令牌所属设备，不接受在请求
 | `invalid_pin_request` | `400` | pin 请求缺 `pinned`、或 `expires_at` 不是 RFC 3339 | `versions.go`（`errCodeInvalidPinRequest`） |
 | `method_not_allowed` | `405` | 该端点不接受此 HTTP 方法；响应带 `Allow` 头 | `auth.go:199`（字面量，非常量） |
 | `too_many_requests` | `429` | 配对端点每 IP 60 秒滑动窗口超限（`verify` 10 次 / `request` 5 次）；响应带 `Retry-After` 头 | `ratelimit.go:40` |
-| `target_device_revoked` | `400` | （4.5，待实现）发起指令时 target 设备已被撤销 | 待 P1-2.1 实现（`internal/api` 指令 handler） |
-| `target_not_capable` | `400` | （4.5，待实现）发起指令时 target 不具备执行能力（v1：`platform` 为 iOS） | 待 P1-2.1 实现（`internal/api` 指令 handler） |
-| `invalid_payload` | `400` | （4.5，待实现）发起指令时 target 就是 source 自己，或 payload 结构错误 | 待 P1-2.1 实现（`internal/api` 指令 handler） |
-| `forbidden_device` | `403` | （4.5，待实现）同用户的其他设备读指令详情；非 target 调 accept / complete / fail；非 source 调 cancel | 待 P1-2.1 实现（`internal/api` 指令 handler） |
-| `command_not_actionable` | `409` | （4.5，待实现）角色正确但状态不允许该动作：cancel 非 `queued`、accept 非 `queued` / `running`、complete / fail 非 `running` | 待 P1-2.1 实现（`internal/api` 指令 handler） |
+| `target_device_revoked` | `400` | 发起指令时 target 设备已被撤销 | `commands.go:34` |
+| `target_not_capable` | `400` | 发起指令时 target 不具备执行能力（v1：`platform` 为 iOS） | `commands.go:35` |
+| `invalid_payload` | `400` | 发起指令时 target 就是 source 自己，或 payload 结构错误 | `commands.go:36` |
+| `forbidden_device` | `403` | 同用户的其他设备读指令详情；非 target 调 accept / complete / fail；非 source 调 cancel | `commands.go:37` |
+| `command_not_actionable` | `409` | 角色正确但状态不允许该动作：cancel 非 `queued`、accept 非 `queued` / `running`、complete / fail 非 `running` | `commands.go:38` |
 
 补充说明：
 
@@ -950,6 +951,6 @@ source 发起一条指令。source 就是令牌所属设备，不接受在请求
 | 4.1 元数据（含 `GET /objects/{id}`） | `internal/api/metadata.go` |
 | 4.2 回收站恢复 | `internal/api/lifecycle_handlers.go`、`internal/api/lifecycle.go`、`internal/metadata/lifecycle.go` |
 | 4.3 自动清理 | `internal/versioning/versioning.go`、`internal/metadata/lifecycle.go`、`internal/api/lifecycle.go` |
-| 4.5 设备指令队列 | **待 P1-2.1 实现**（规划：`server/migrations/0007_device_commands.sql`、`internal/metadata` 指令 store、`internal/api` 指令 handler + `routes()`、`internal/api/auth.go` 的撤销设备联动）；契约先行，尚未落代码 |
-| 5 错误码表 | `internal/api/{auth,metadata,uploads,download,lifecycle,ratelimit}.go` |
+| 4.5 设备指令队列 | `internal/api/commands.go`（handler + 路由）、`internal/metadata/command_store.go`（store）、`server/migrations/0007_device_commands.sql`（表）、`internal/api/auth.go`（撤销联动） |
+| 5 错误码表 | `internal/api/{auth,metadata,uploads,download,lifecycle,ratelimit,commands}.go` |
 | 6 临时文件回收 | `internal/storage/reclaim.go` |

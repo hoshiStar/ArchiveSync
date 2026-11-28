@@ -16,10 +16,13 @@ package metadata
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"archivesync/server/internal/device"
 )
 
 // 指令测试固定设备 ID。platform 用客户端实际上报的取值（iOS 端上报 "iOS"）。
@@ -804,5 +807,95 @@ func TestCancelCommandsForDevice(t *testing.T) {
 		if got.ErrorCode != tc.wantCode {
 			t.Errorf("%s error_code = %q，期望 %q", tc.id, got.ErrorCode, tc.wantCode)
 		}
+	}
+}
+
+// --- 撤销设备与指令取消同一事务（P1-2.1 第二步）---
+
+// TestRevokeDeviceAndCancelCommands 锁定「撤销设备」与「指令联动取消」的原子性：
+// devices.revoked_at、credentials 吊销、queued 指令置 canceled 必须在一个事务里
+// 完成；重复撤销幂等（ErrAlreadyRevoked），不存在返回 device.ErrNotFound。
+func TestRevokeDeviceAndCancelCommands(t *testing.T) {
+	db := newCommandTestDB(t)
+	objID, curVer, _, _, _ := seedCommandObject(t, db)
+	ctx := context.Background()
+
+	// cmdDevTarget 名下塞一条未撤销的会话令牌凭据，验证它随撤销一起被吊销。
+	_, err := db.Exec(`INSERT INTO credentials
+	                    (id, user_id, device_id, kind, secret_hash, expires_at, revoked_at, created_at)
+	                    VALUES ('cred_cmd_revoke', ?, ?, 'session_token', 'hash_cmd_revoke', ?, NULL, ?)`,
+		DefaultUserID, cmdDevTarget,
+		cmdTestBase.Add(24*time.Hour).UnixMilli(), cmdTestBase.Add(-time.Hour).UnixMilli())
+	if err != nil {
+		t.Fatalf("插入令牌凭据失败: %v", err)
+	}
+
+	asTargetQueued := mustCreateCommand(t, db, cmdDevSource, cmdDevTarget, CommandPayload{ObjectID: objID, VersionID: curVer}, cmdTestBase)
+	asSourceQueued := mustCreateCommand(t, db, cmdDevTarget, cmdDevTarget2, CommandPayload{ObjectID: objID, VersionID: curVer}, cmdTestBase)
+	asTargetRunning := mustCreateCommand(t, db, cmdDevSource, cmdDevTarget, CommandPayload{ObjectID: objID, VersionID: curVer}, cmdTestBase)
+	if _, err := db.AcceptCommand(ctx, asTargetRunning.ID, cmdDevTarget, cmdTestBase); err != nil {
+		t.Fatalf("accept 失败: %v", err)
+	}
+
+	n, err := db.RevokeDeviceAndCancelCommands(ctx, DefaultUserID, cmdDevTarget, cmdTestBase)
+	if err != nil {
+		t.Fatalf("RevokeDeviceAndCancelCommands 失败: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("联动取消条数 = %d，期望 2（target 侧 + source 侧各一条 queued）", n)
+	}
+
+	// 设备已撤销、令牌已吊销。
+	var revokedAt sql.NullInt64
+	if err := db.QueryRow(`SELECT revoked_at FROM devices WHERE id = ?`, cmdDevTarget).Scan(&revokedAt); err != nil {
+		t.Fatalf("查询设备撤销状态失败: %v", err)
+	}
+	if !revokedAt.Valid {
+		t.Errorf("设备 %s 未被撤销", cmdDevTarget)
+	}
+	if err := db.QueryRow(`SELECT revoked_at FROM credentials WHERE id = 'cred_cmd_revoke'`).Scan(&revokedAt); err != nil {
+		t.Fatalf("查询凭据吊销状态失败: %v", err)
+	}
+	if !revokedAt.Valid {
+		t.Error("撤销设备后名下会话令牌未被吊销")
+	}
+
+	// 指令侧：queued 全部 canceled，running 不动。
+	cases := []struct {
+		id       string
+		viewer   string
+		wantSt   string
+		wantCode string
+	}{
+		{asTargetQueued.ID, cmdDevSource, CommandStatusCanceled, "target_revoked"},
+		{asSourceQueued.ID, cmdDevTarget2, CommandStatusCanceled, "source_revoked"},
+		{asTargetRunning.ID, cmdDevSource, CommandStatusRunning, ""},
+	}
+	for _, tc := range cases {
+		got, err := db.GetCommand(ctx, tc.id, tc.viewer, cmdTestBase)
+		if err != nil {
+			t.Fatalf("GetCommand(%s) 失败: %v", tc.id, err)
+		}
+		if got.Status != tc.wantSt {
+			t.Errorf("%s status = %q，期望 %q", tc.id, got.Status, tc.wantSt)
+		}
+		if got.ErrorCode != tc.wantCode {
+			t.Errorf("%s error_code = %q，期望 %q", tc.id, got.ErrorCode, tc.wantCode)
+		}
+	}
+
+	// 重复撤销：幂等，ErrAlreadyRevoked，不再动指令。
+	mustCreateCommand(t, db, cmdDevSource, cmdDevTarget2, CommandPayload{ObjectID: objID, VersionID: curVer}, cmdTestBase.Add(time.Minute))
+	n, err = db.RevokeDeviceAndCancelCommands(ctx, DefaultUserID, cmdDevTarget, cmdTestBase.Add(time.Minute))
+	if !errors.Is(err, device.ErrAlreadyRevoked) {
+		t.Fatalf("重复撤销 err = %v，期望 device.ErrAlreadyRevoked", err)
+	}
+	if n != 0 {
+		t.Errorf("重复撤销联动条数 = %d，期望 0", n)
+	}
+
+	// 不存在（或不属于该用户）的设备：device.ErrNotFound。
+	if _, err := db.RevokeDeviceAndCancelCommands(ctx, DefaultUserID, "dev_nope", cmdTestBase); !errors.Is(err, device.ErrNotFound) {
+		t.Fatalf("撤销不存在设备 err = %v，期望 device.ErrNotFound", err)
 	}
 }

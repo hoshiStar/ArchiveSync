@@ -369,7 +369,7 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, errorBody(errCodeUnauthorized, "令牌无效或已失效"))
 		return
 	}
-	if s.devSvc == nil {
+	if s.cmdSvc == nil && s.devSvc == nil {
 		writeJSON(w, http.StatusInternalServerError, errorBody(errCodeInternal, "设备服务未初始化"))
 		return
 	}
@@ -380,7 +380,21 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := s.devSvc.Revoke(r.Context(), id.Principal, deviceID, time.Now())
+	// 撤销与指令联动取消（契约 4.5.2）：指令服务装配时走同事务的
+	// RevokeDeviceAndCancelCommands——设备撤销、名下会话令牌吊销、queued 指令
+	// 置 canceled 在一个事务里完成，不会暴露「设备已撤销但指令还在排队」的
+	// 中间状态；未装配指令服务的旧装配形态仍走 devSvc.Revoke，行为不变。
+	var err error
+	switch {
+	case s.cmdSvc != nil:
+		_, err = s.cmdSvc.RevokeDeviceAndCancelCommands(r.Context(), id.Principal, deviceID, time.Now())
+	case s.devSvc != nil:
+		err = s.devSvc.Revoke(r.Context(), id.Principal, deviceID, time.Now())
+	default:
+		writeJSON(w, http.StatusInternalServerError, errorBody(errCodeInternal, "设备服务未初始化"))
+		return
+	}
+
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, revokeResponse{DeviceID: deviceID, Revoked: true})

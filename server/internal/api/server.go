@@ -50,6 +50,10 @@ type Server struct {
 	upSvc     UploadsService
 	downSvc   DownloadService
 	lifeSvc   LifecycleService
+	// cmdSvc 是指令队列服务（P1-2.1）。为 nil 时七个指令端点不注册，
+	// 旧客户端与其他装配形态完全无感知；非 nil 时 handleRevokeDevice 也改走
+	// 同事务的 RevokeDeviceAndCancelCommands（4.5.2 撤销联动）。
+	cmdSvc CommandService
 	// pairingLimits 是两个匿名配对端点的限流器。
 	//
 	// 默认由 newServer 装上生产阈值（见 ratelimit.go）；测试要放宽或关闭
@@ -77,6 +81,20 @@ func (s *Server) WithPairingRateLimit(verifyLimit, requestLimit int) *Server {
 	}
 	// 路由里存的是绑定在具体 receiver 上的方法值，换了副本必须重新注册，
 	// 否则请求仍然进原来那个 Server（用的是旧限流器）。
+	cp.routes()
+	return &cp
+}
+
+// WithCommands 返回一个装配了指令队列服务的副本（P1-2.1）。
+//
+// 与 WithPairingRateLimit 同款手法：路由里存的是绑定在具体 receiver 上的
+// 方法值，换副本必须重建 mux 重断注册。生产启动路径在 NewWithLifecycle
+// 之后链式调用（见 cmd/archivesync/main.go）；不链式调用则指令端点整体
+// 不存在，不会出现「路由在了但服务没装配」的 500 半开状态。
+func (s *Server) WithCommands(cmdSvc CommandService) *Server {
+	cp := *s
+	cp.cmdSvc = cmdSvc
+	cp.mux = http.NewServeMux()
 	cp.routes()
 	return &cp
 }
@@ -232,6 +250,17 @@ func (s *Server) routes() {
 
 	// 回收站恢复（任务 #11）：受认证保护。
 	s.mux.HandleFunc("/api/v1/objects/{id}/restore", s.requireAuth(s.handleRestoreObject))
+
+	// 设备指令队列（P1-2.1，契约 4.5）：七个端点。只在指令服务装配后才注册，
+	// 未装配的部署形态（现有 20 条路由）完全无感知。上面 20 条既有路由一律不动。
+	if s.cmdSvc != nil {
+		s.mux.HandleFunc("/api/v1/commands", s.requireAuth(s.handleCommands))
+		s.mux.HandleFunc("/api/v1/commands/{id}", s.requireAuth(s.handleGetCommand))
+		s.mux.HandleFunc("/api/v1/commands/{id}/accept", s.requireAuth(s.handleAcceptCommand))
+		s.mux.HandleFunc("/api/v1/commands/{id}/complete", s.requireAuth(s.handleCompleteCommand))
+		s.mux.HandleFunc("/api/v1/commands/{id}/fail", s.requireAuth(s.handleFailCommand))
+		s.mux.HandleFunc("/api/v1/commands/{id}/cancel", s.requireAuth(s.handleCancelCommand))
+	}
 }
 
 // Handler 返回可直接交给 http.Server 的 handler。

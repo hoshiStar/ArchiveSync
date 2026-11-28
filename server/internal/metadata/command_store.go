@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"archivesync/server/internal/device"
 )
 
 // 指令类型与状态。type 的 CHECK 单值起步；新增类型先改契约再改迁移。
@@ -476,6 +478,69 @@ func (d *DB) ExpireQueuedCommands(ctx context.Context, now time.Time) (int64, er
 		return 0, fmt.Errorf("metadata: 提交指令过期事务失败: %w", err)
 	}
 	return n, nil
+}
+
+// RevokeDeviceAndCancelCommands 是 P1-2.1 第二步的撤销联动入口：把
+// auth_store.Revoke 的设备撤销（devices.revoked_at + 名下会话令牌吊销）与
+// cancelCommandsForDeviceTx 的指令取消放进**同一个事务**，返回联动取消的指令条数。
+//
+// 契约 4.5.2「撤销设备联动」要求同一事务；拆开会在中间状态暴露「设备已撤销但
+// 指令还在排队」。错误口径与 Revoke 完全一致：设备不存在或不属于该用户返回
+// device.ErrNotFound，已撤销返回 device.ErrAlreadyRevoked（幂等，不再动指令），
+// 由 device.Service 透传、api 层的 handleRevokeDevice 调用。
+func (d *DB) RevokeDeviceAndCancelCommands(ctx context.Context, userID, id string, at time.Time) (int, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("metadata: 开启撤销联动事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE devices SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL`,
+		at.UnixMilli(), id, userID,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("metadata: 撤销设备失败: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("metadata: 读取撤销结果失败: %w", err)
+	}
+	if n == 0 {
+		// 与 Revoke 同款判定：区分「不存在/不属于该用户」与「早已撤销」。
+		var revokedAt sql.NullInt64
+		err := tx.QueryRowContext(ctx,
+			`SELECT revoked_at FROM devices WHERE id = ? AND user_id = ?`, id, userID,
+		).Scan(&revokedAt)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return 0, device.ErrNotFound
+		case err != nil:
+			return 0, fmt.Errorf("metadata: 确认设备状态失败: %w", err)
+		}
+		if revokedAt.Valid {
+			return 0, device.ErrAlreadyRevoked
+		}
+		return 0, device.ErrNotFound
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE credentials SET revoked_at = ?
+		 WHERE device_id = ? AND kind = 'session_token' AND revoked_at IS NULL`,
+		at.UnixMilli(), id,
+	); err != nil {
+		return 0, fmt.Errorf("metadata: 吊销设备令牌失败: %w", err)
+	}
+
+	canceled, err := cancelCommandsForDeviceTx(ctx, tx, id, at)
+	if err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("metadata: 提交撤销联动事务失败: %w", err)
+	}
+	return canceled, nil
 }
 
 // CancelCommandsForDevice 是设备撤销的指令联动：把该设备**作为 target** 的

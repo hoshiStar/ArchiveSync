@@ -260,8 +260,9 @@ func serve(ctx context.Context) error {
 	defer stopPurge()
 
 	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           api.NewWithLifecycle(db, dataDir, version, authSvc, devSvc, db, upSvc, downSvc, lifeSvc).Handler(),
+		Addr: cfg.ListenAddr,
+		Handler: api.NewWithLifecycle(db, dataDir, version, authSvc, devSvc, db, upSvc, downSvc, lifeSvc).
+			WithCommands(db).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// 不设 WriteTimeout：后续里程碑的大文件下载是长连接流式传输，
