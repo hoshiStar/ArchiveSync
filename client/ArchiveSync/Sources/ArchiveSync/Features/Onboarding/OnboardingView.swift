@@ -92,6 +92,7 @@ private struct WelcomePage: View {
 
 private struct AddressPage: View {
     @ObservedObject var vm: OnboardingViewModel
+    @State private var showScanner = false
 
     var body: some View {
         Form {
@@ -105,11 +106,20 @@ private struct AddressPage: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .font(.body.monospaced())
+                    // P1-1.2：扫码填地址（快赢 6）。只接受 https:// 的服务器地址
+                    // 二维码；拒绝相机权限时页内给指引，手动输入不受影响。
+                    Button {
+                        showScanner = true
+                    } label: {
+                        Image(systemName: "qrcode.viewfinder")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("扫码")
                 }
             } header: {
                 Text("服务器地址")
             } footer: {
-                Text("只填主机与端口。服务端安装完成时，Windows 控制台会打印一次地址与配对码入口。")
+                Text("只填主机与端口。可以点右侧「扫码」扫服务器设置页的连接二维码；也可以手动输入（Windows 控制台会打印一次地址与配对码入口）。")
             }
 
             Section {
@@ -145,6 +155,18 @@ private struct AddressPage: View {
         }
         .navigationTitle("服务器地址")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showScanner) {
+            QRScannerView { raw in
+                guard let host = ScannedAddress.hostFromQRCode(raw) else {
+                    // 扫码页内已提示；返回 false 让扫码继续，用户可关闭后手输。
+                    return false
+                }
+                vm.addressHost = host
+                showScanner = false
+                vm.continueFromAddress()
+                return true
+            }
+        }
     }
 }
 

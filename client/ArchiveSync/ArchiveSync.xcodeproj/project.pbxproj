@@ -25,6 +25,8 @@
 		BBBBBBBB000000000000000D /* FileDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000000D /* FileDetailView.swift */; };
 		BBBBBBBB0000000000000026 /* VersionLabels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000026 /* VersionLabels.swift */; };
 		BBBBBBBB0000000000000027 /* VersionTimelineText.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000027 /* VersionTimelineText.swift */; };
+		BBBBBBBB0000000000000028 /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000028 /* QRScannerView.swift */; };
+		BBBBBBBB0000000000000029 /* ScannedAddress.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000029 /* ScannedAddress.swift */; };
 		BBBBBBBB000000000000000E /* FilesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000000E /* FilesView.swift */; };
 		BBBBBBBB000000000000000F /* FilesViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA000000000000000F /* FilesViewModel.swift */; };
 		BBBBBBBB0000000000000010 /* FolderSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000010 /* FolderSettingsView.swift */; };
@@ -71,6 +73,8 @@
 		AAAAAAAA000000000000000D /* FileDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileDetailView.swift; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000026 /* VersionLabels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VersionLabels.swift; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000027 /* VersionTimelineText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VersionTimelineText.swift; sourceTree = "<group>"; };
+		AAAAAAAA0000000000000028 /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerView.swift; sourceTree = "<group>"; };
+		AAAAAAAA0000000000000029 /* ScannedAddress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScannedAddress.swift; sourceTree = "<group>"; };
 		AAAAAAAA000000000000000E /* FilesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesView.swift; sourceTree = "<group>"; };
 		AAAAAAAA000000000000000F /* FilesViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesViewModel.swift; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000010 /* FolderSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderSettingsView.swift; sourceTree = "<group>"; };
@@ -230,6 +234,8 @@
 			children = (
 				AAAAAAAA0000000000000012 /* OnboardingView.swift */,
 				AAAAAAAA0000000000000013 /* OnboardingViewModel.swift */,
+				AAAAAAAA0000000000000028 /* QRScannerView.swift */,
+				AAAAAAAA0000000000000029 /* ScannedAddress.swift */,
 			);
 			path = Onboarding;
 			sourceTree = "<group>";
@@ -401,6 +407,8 @@
 				BBBBBBBB0000000000000011 /* ImportSheetView.swift in Sources */,
 				BBBBBBBB0000000000000012 /* OnboardingView.swift in Sources */,
 				BBBBBBBB0000000000000013 /* OnboardingViewModel.swift in Sources */,
+				BBBBBBBB0000000000000028 /* QRScannerView.swift in Sources */,
+				BBBBBBBB0000000000000029 /* ScannedAddress.swift in Sources */,
 				BBBBBBBB0000000000000014 /* SettingsView.swift in Sources */,
 				BBBBBBBB0000000000000015 /* SettingsViewModel.swift in Sources */,
 				BBBBBBBB0000000000000016 /* ErrorBanner.swift in Sources */,

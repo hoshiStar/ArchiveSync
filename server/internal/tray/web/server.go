@@ -45,6 +45,13 @@ type Options struct {
 	// Autostart 是开机自启同步器（P0-1.4）：向导提交后把勾选同步到系统，
 	// /api/state 回显当前注册状态（已注册 / 未注册 / 失败原因）。nil 时页面不回显。
 	Autostart AutostartSyncer
+	// RemoteDetect 跑一次 Tailscale 检测（P1-1.2）；参数是当前 base_url 的端口。
+	// nil 用 tailscale.Detect（真实 CLI + 探活，只读）。nil 时检测也安全：
+	// 包内不登录、不改状态、不写 config。
+	RemoteDetect RemoteDetector
+	// QRGenerator 把内容编码为 PNG（P1-1.2 二维码）；nil 用 skip2/go-qrcode。
+	// 注入点供测试捕获内容做逐字符一致性断言。
+	QRGenerator QRGenerator
 }
 
 // wizardSession 是一次「打开设置」的会话：入口 token 兑换后建立，
@@ -89,6 +96,11 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("POST /api/scan", s.handleScan)
 	s.mux.HandleFunc("POST /api/connect", s.handleConnect)
 	s.mux.HandleFunc("POST /api/submit", s.handleSubmit)
+	s.mux.HandleFunc("GET /remote", s.handleRemotePage)
+	s.mux.HandleFunc("GET /api/remote/status", s.handleRemoteStatus)
+	s.mux.HandleFunc("GET /api/remote/qr", s.handleRemoteQR)
+	s.mux.HandleFunc("POST /api/remote/apply", s.handleRemoteApply)
+	s.mux.HandleFunc("POST /api/remote/revert", s.handleRemoteRevert)
 	return s
 }
 
