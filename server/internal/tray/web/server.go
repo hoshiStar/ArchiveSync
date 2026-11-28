@@ -161,36 +161,39 @@ func sessionFrom(r *http.Request) *wizardSession {
 }
 
 // auth 校验并返回会话；失败时已写好 403。入口 ?token= 只能用一次：
-// 兑换成功即清空并种会话 cookie，之后靠 cookie 继续访问。
+// 兑换成功即清空并种会话 cookie，之后靠 cookie 继续访问。浏览器刷新/历史
+// 书签会重发已被消费的入口 token，此时只要会话 cookie 仍有效就放行，
+// 两者都无效才拒绝。
 func (s *Server) auth(w http.ResponseWriter, r *http.Request) *wizardSession {
 	if !isLoopbackRequest(r) {
 		writeErr(w, http.StatusForbidden, "只允许本机访问设置页")
 		return nil
 	}
+	hadEntryToken := false
 	if tok := r.URL.Query().Get("token"); tok != "" {
+		hadEntryToken = true
 		s.mu.Lock()
 		matched := s.token != "" && tok == s.token
 		if matched {
 			s.token = ""
 		}
 		s.mu.Unlock()
-		if !matched {
-			writeErr(w, http.StatusForbidden, "设置链接已失效，请从托盘菜单重新打开设置")
-			return nil
+		if matched {
+			sess := &wizardSession{CreatedAt: time.Now()}
+			cookie := randomToken()
+			s.mu.Lock()
+			s.sessions[cookie] = sess
+			s.mu.Unlock()
+			http.SetCookie(w, &http.Cookie{
+				Name:     sessionCookie,
+				Value:    cookie,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteLaxMode,
+			})
+			return sess
 		}
-		sess := &wizardSession{CreatedAt: time.Now()}
-		cookie := randomToken()
-		s.mu.Lock()
-		s.sessions[cookie] = sess
-		s.mu.Unlock()
-		http.SetCookie(w, &http.Cookie{
-			Name:     sessionCookie,
-			Value:    cookie,
-			Path:     "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-		})
-		return sess
+		// token 无效：不立即拒绝，回退查会话 cookie。
 	}
 	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
 		s.mu.Lock()
@@ -199,6 +202,10 @@ func (s *Server) auth(w http.ResponseWriter, r *http.Request) *wizardSession {
 		if sess != nil {
 			return sess
 		}
+	}
+	if hadEntryToken {
+		writeErr(w, http.StatusForbidden, "设置链接已失效，请从托盘菜单重新打开设置")
+		return nil
 	}
 	writeErr(w, http.StatusForbidden, "请从托盘菜单的「打开设置」进入")
 	return nil
