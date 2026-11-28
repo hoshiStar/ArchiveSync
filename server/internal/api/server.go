@@ -261,6 +261,11 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("/api/v1/commands/{id}/fail", s.requireAuth(s.handleFailCommand))
 		s.mux.HandleFunc("/api/v1/commands/{id}/cancel", s.requireAuth(s.handleCancelCommand))
 	}
+
+	// 服务端余量端点（P1-2.5，契约 4.6）：只读统计。与指令端点不同，它依赖的
+	// metaSvc 在生产构造路径里恒已装配，故无条件注册；服务未装配时按元数据
+	// 端点同一口径回 500（metadataContext 防御分支）。
+	s.mux.HandleFunc("/api/v1/server/storage", s.requireAuth(s.handleServerStorage))
 }
 
 // Handler 返回可直接交给 http.Server 的 handler。

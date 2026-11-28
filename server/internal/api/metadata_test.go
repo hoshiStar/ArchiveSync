@@ -60,6 +60,8 @@ func TestMetadataEndpointsRequireToken(t *testing.T) {
 		{http.MethodPut, "/api/v1/objects/obj_x"},
 		{http.MethodDelete, "/api/v1/objects/obj_x"},
 		{http.MethodGet, "/api/v1/changelog"},
+		// P1-2.5：服务端余量端点同口径受认证保护（契约 §4.6）。
+		{http.MethodGet, "/api/v1/server/storage"},
 	}
 	for _, c := range cases {
 		code, body, raw := ts.doJSON(t, c.method, c.path, nil, "")

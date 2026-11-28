@@ -70,6 +70,10 @@ type MetadataService interface {
 	// current_version_device_id，供 agent 的接力分级判定。版本 ID 来自
 	// 已认证对象自身的 current_version_id，不构成越权通道。
 	GetVersion(ctx context.Context, versionID string) (metadata.ObjectVersion, error)
+	// SummarizeStorage 聚合本用户的版本占用（P1-2.5，契约 §4.6）：
+	// 全部版本字节 / 回收站占用 / 按目录分组明细。磁盘余量不在这取——
+	// 它是平台相关统计，handler 用 diskUsage()（diskusage_*.go）另取。
+	SummarizeStorage(ctx context.Context, userID string) (metadata.StorageSummary, error)
 }
 
 // folderView 是对外的文件夹表示。
