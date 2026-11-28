@@ -9,8 +9,11 @@
 //    （断开=注销会话，本地数据全保留——设计文档 P2 冻结原则）。
 //  - 数据来源：SessionStore（会话状态）+ SyncEngine.fetchSyncSummary()（游标）+ LocalStorageManager.rootDirectory。
 //  - 撤销设备在 E2 设置页做（阻断确认），本页只做断开（可重新配对，不撤销服务端设备）。
+//  - P1-2.5（ui-spec §13 G-4 闭合）：已连接的 D1 云卡片增加「已用 / 剩余」一行
+//    （GET /api/v1/server/storage，契约 §4.6），点击进占用明细页（StorageDetailView）；
+//    余量取不到时退回原「已连接」态、不可进明细——不做虚假展示。
 //
-//  ⚠️ 本源码未经 Mac 编译验证（Task #19）。
+//  ⚠️ 本源码未经 Mac 编译验证（Task #19）；P1-2.5 已过 xcodebuild 模拟器编译。
 //
 
 import SwiftUI
@@ -61,6 +64,36 @@ struct StorageLocationsView: View {
         .refreshable { await vm.reload() }
     }
 
+    /// 已连接态的 D1 私有云卡片（P1-2.5）：余量数据在手时显示「已用 / 剩余」
+    /// 并可点击进占用明细页（StorageDetailView）；取不到时退回原基础态，
+    /// 不给一个会开出空页面的假入口（ui-spec G-4 收口口径）。
+    @ViewBuilder
+    private var pairedCard: some View {
+        if vm.usageLine != nil {
+            NavigationLink(destination: StorageDetailView(vm: vm)) {
+                HStack {
+                    Image(systemName: "checkmark.icloud").foregroundColor(.green)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("已连接").font(.callout.weight(.medium))
+                        Text(vm.usageLine ?? "")
+                            .font(.caption2).foregroundColor(.secondary)
+                        Text("已同步到第 \(vm.lastSeq) 条变更（服务器最新 \(vm.latestSeq)）")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                }
+            }
+        } else {
+            HStack {
+                Image(systemName: "checkmark.icloud").foregroundColor(.green)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("已连接").font(.callout.weight(.medium))
+                    Text("已同步到第 \(vm.lastSeq) 条变更（服务器最新 \(vm.latestSeq)）")
+                        .font(.caption2).foregroundColor(.secondary)
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var cloudCard: some View {
         switch vm.cloudState {
@@ -78,14 +111,7 @@ struct StorageLocationsView: View {
                     .font(.callout)
             }
         case .paired:
-            HStack {
-                Image(systemName: "checkmark.icloud").foregroundColor(.green)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("已连接").font(.callout.weight(.medium))
-                    Text("已同步到第 \(vm.lastSeq) 条变更（服务器最新 \(vm.latestSeq)）")
-                        .font(.caption2).foregroundColor(.secondary)
-                }
-            }
+            pairedCard
         case .needsReauthentication:
             HStack {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
@@ -189,8 +215,17 @@ final class StorageLocationsViewModel: ObservableObject {
     @Published var cloudState: CloudState = .notConfigured
     @Published var showDisconnectConfirm = false
     @Published var serverVersion: String?
+    // P1-2.5：服务器余量（契约 §4.6）。nil = 尚未取到（未连接或拉取失败），
+    // 卡片退回「已连接」基础态；storageError 只在明细页展示。
+    @Published var serverStorage: ServerStorageResponse?
+    @Published var storageError: String?
 
     private let engine = SyncEngine.shared
+
+    /// D1 云卡片「已用 X · 剩余 Y」一行（无数据时 nil，文案经 StorageUsageText）。
+    var usageLine: String? {
+        StorageUsageText.usedRemainingLine(serverStorage)
+    }
 
     func reload() async {
         let paired = SessionStore.isPaired()
@@ -212,8 +247,31 @@ final class StorageLocationsViewModel: ObservableObject {
             } else {
                 cloudState = .paired
             }
+            // P1-2.5：余量在五态判定之后拉（只有 paired 态卡片会显示/点击它）。
+            // 失败不阻塞本页：serverStorage 保持 nil，卡片无余量行、明细页见错误。
+            await reloadStorage()
         } else {
             cloudState = .notConfigured
+            serverStorage = nil
+            storageError = nil
+        }
+    }
+
+    /// 拉取服务器余量（P1-2.5）。只在已连接时调；非 paired 态一律清空，
+    /// 避免断开后残留上一次的数字（不做虚假展示）。
+    func reloadStorage() async {
+        guard isPaired, cloudState == .paired else {
+            serverStorage = nil
+            storageError = nil
+            return
+        }
+        switch await engine.fetchServerStorage() {
+        case .loaded(let resp):
+            serverStorage = resp
+            storageError = nil
+        case .failed(let message):
+            serverStorage = nil
+            storageError = message
         }
     }
 
