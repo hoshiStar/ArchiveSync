@@ -306,12 +306,21 @@ type commandServer struct {
 
 	completeErrStatus int // 注入：complete 返回该状态码（回执丢失场景）
 
-	accepts   int
-	rollbacks int
-	completes int
-	fails     map[string]int
-	downloads int
-	pulls     []string
+	accepts       int
+	rollbacks     int
+	commandCompl  int // 指令 complete 次数
+	uploadCompl   int // 上传 complete 次数（模拟另一台机器上传）
+	fails         map[string]int
+	downloads     int
+	uploadCreates int
+	pulls         []string
+
+	// acceptAttempts 在 accept 门（acceptGate）之前计数：门阻塞期间也能观察到
+	// 「请求已到达」，幂等测试据此等待，避免等一个永远不会增长的计数。
+	acceptAttempts int
+	// sessions 记录开会话请求体（complete 端点不带 content_hash / size，
+	// 服务端语义是从会话取，见契约 2.2 / 2.3）。
+	sessions map[string]map[string]any
 }
 
 func newCommandServer(t *testing.T) *commandServer {
@@ -320,6 +329,7 @@ func newCommandServer(t *testing.T) *commandServer {
 		base:     time.Date(2026, 11, 28, 15, 0, 0, 0, time.UTC),
 		versions: map[string]stubVersion{},
 		commands: map[string]*stubCommand{},
+		sessions: map[string]map[string]any{},
 		fails:    map[string]int{},
 	}
 	mux := http.NewServeMux()
@@ -428,6 +438,9 @@ func newCommandServer(t *testing.T) *commandServer {
 
 	// POST /api/v1/commands/{id}/accept（4.5.6）：queued → running，租约内幂等。
 	mux.HandleFunc("POST /api/v1/commands/{id}/accept", func(w http.ResponseWriter, r *http.Request) {
+		cs.mu.Lock()
+		cs.acceptAttempts++
+		cs.mu.Unlock()
 		if cs.acceptGate != nil {
 			<-cs.acceptGate
 		}
@@ -479,7 +492,7 @@ func newCommandServer(t *testing.T) *commandServer {
 			writeCommandError(w, http.StatusConflict, "command_not_actionable")
 			return
 		}
-		cs.completes++
+		cs.commandCompl++
 		c.view.Status = "done"
 		c.view.Result = &body.Result
 		c.view.FinishedAt = cs.now().UTC().Format(time.RFC3339)
@@ -595,27 +608,42 @@ func newCommandServer(t *testing.T) *commandServer {
 
 	// 上传三步（模拟另一台机器 A 上传新版本，双 state 用）。
 	mux.HandleFunc("POST /api/v1/uploads", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		cs.mu.Lock()
+		cs.uploadCreates++
+		cs.sessions["up1"] = body
+		cs.mu.Unlock()
 		writeJSONRaw(w, `{"upload_id":"up1","object_id":"obj_1","chunk_size":8388608,"byte_offset":0,"total_size":0,"created":true}`)
 	})
-	mux.HandleFunc("/api/v1/uploads/up1", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut {
+	mux.HandleFunc("/api/v1/uploads/", func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/uploads/"), "/")
+		if len(parts) == 1 && r.Method == http.MethodPut {
 			writeJSONRaw(w, `{"upload_id":"up1","byte_offset":1,"total_size":1,"chunk_size":8388608}`)
 			return
 		}
-		// POST .../complete：A 的新版本成为 current。
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		hash, _ := body["content_hash"].(string)
-		size, _ := body["size"].(float64)
-		cs.mu.Lock()
-		defer cs.mu.Unlock()
-		cs.completes++
-		verID := fmt.Sprintf("ver_A%d", cs.completes)
-		cs.versions[verID] = stubVersion{id: verID, hash: hash, size: int64(size), device: cs.uploadDevice,
-			created: cs.now().UTC().Format(time.RFC3339), content: []byte{}}
-		cs.current = verID
-		writeJSONRaw(w, fmt.Sprintf(`{"object":{"id":%q,"folder_id":%q,"logical_path":%q,"name":%q,"current_version_id":%q,"size":%d,"content_hash":%q},"version":{"id":%q,"size":%d,"content_hash":%q,"device_id":%q,"created_at":%q,"is_current":true},"created":true}`,
-			cmdObjID, cmdFolder, cmdPath, cmdFile, verID, int64(size), hash, verID, int64(size), hash, cs.uploadDevice, cs.versions[verID].created))
+		if len(parts) == 2 && parts[1] == "complete" && r.Method == http.MethodPost {
+			// POST .../complete：A 的新版本成为 current。content_hash / size
+			// 从开会话请求体取（complete 的 body 为空，契约 2.3）。
+			cs.mu.Lock()
+			sess := cs.sessions["up1"]
+			cs.uploadCompl++
+			hash, _ := sess["content_hash"].(string)
+			size, _ := sess["size"].(float64)
+			verID := fmt.Sprintf("ver_A%d", cs.uploadCompl)
+			cs.versions[verID] = stubVersion{id: verID, hash: hash, size: int64(size), device: cs.uploadDevice,
+				created: cs.now().UTC().Format(time.RFC3339), content: []byte{}}
+			cs.current = verID
+			created := cs.versions[verID].created
+			dev := cs.uploadDevice
+			cs.mu.Unlock()
+			writeJSONRaw(w, fmt.Sprintf(`{"object":{"id":%q,"folder_id":%q,"logical_path":%q,"name":%q,"current_version_id":%q,"size":%d,"content_hash":%q},"version":{"id":%q,"size":%d,"content_hash":%q,"device_id":%q,"created_at":%q,"is_current":true},"created":true}`,
+				cmdObjID, cmdFolder, cmdPath, cmdFile, verID, int64(size), hash, verID, int64(size), hash, dev, created))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"not_found","message":"upload path"}`))
 	})
 
 	// PUT /api/v1/folders/{id}：Run 主循环启动轮的 EnsureFolder 用。
@@ -778,16 +806,52 @@ func (cs *commandServer) rollbackCount() int {
 	return cs.rollbacks
 }
 
-func (cs *commandServer) completeCount() int {
+// commandCompleteCount 返回指令 complete 回执次数（区别于上传 complete）。
+func (cs *commandServer) commandCompleteCount() int {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	return cs.completes
+	return cs.commandCompl
+}
+
+// uploadCompleteCount 返回上传 complete 次数（另一台机器上传新版本用）。
+func (cs *commandServer) uploadCompleteCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.uploadCompl
 }
 
 func (cs *commandServer) failCount(code string) int {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	return cs.fails[code]
+}
+
+func (cs *commandServer) pullCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return len(cs.pulls)
+}
+
+func (cs *commandServer) acceptAttemptCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.acceptAttempts
+}
+
+func (cs *commandServer) uploadCreateCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.uploadCreates
+}
+
+// forceAccept 不走 accept 端点、直接把指令置为 running（模拟上一进程执行中
+// 崩溃的残留），acceptedAt 回退 acceptedAgo。
+func (cs *commandServer) forceAccept(id string, acceptedAgo time.Duration) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	c := cs.commands[id]
+	c.view.Status = "running"
+	c.view.AcceptedAt = cs.now().Add(-acceptedAgo).UTC().Format(time.RFC3339)
 }
 
 // ---------------------------------------------------------------------------
@@ -801,6 +865,7 @@ type commandFixture struct {
 	s      *Syncer
 	target Target
 	path   string
+	stDir  string
 	buf    *bytes.Buffer
 }
 
@@ -818,7 +883,8 @@ func newCommandFixture(t *testing.T) *commandFixture {
 	if err := os.WriteFile(path, []byte(saveV2), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	st, err := LoadState(t.TempDir())
+	stDir := t.TempDir()
+	st, err := LoadState(stDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -840,7 +906,10 @@ func newCommandFixture(t *testing.T) *commandFixture {
 	}}
 	buf := &bytes.Buffer{}
 	s := NewSyncer(cfg, NewClient(cs.srv.URL, "tok"), st, log.New(buf, "", 0))
-	return &commandFixture{cs: cs, s: s, target: cfg.Targets[0], path: path, buf: buf}
+	// 进程检测统一注入为「没在跑」：单测不打真实 ps/tasklist，
+	// 游戏运行场景由各用例显式覆盖。
+	s.gameProcessCheck = func([]string) bool { return false }
+	return &commandFixture{cs: cs, s: s, target: cfg.Targets[0], path: path, stDir: stDir, buf: buf}
 }
 
 // runCommand 同步驱动一次指令执行：启动执行协程并等回执事件，交给主循环处理。
@@ -888,9 +957,9 @@ func TestExecuteCommandEndToEnd(t *testing.T) {
 	}
 
 	// 回执链路：accept / rollback / complete 各一次，previous_version_id 是恢复前版本。
-	if f.cs.acceptCount() != 1 || f.cs.rollbackCount() != 1 || f.cs.completeCount() != 1 {
+	if f.cs.acceptCount() != 1 || f.cs.rollbackCount() != 1 || f.cs.commandCompleteCount() != 1 {
 		t.Fatalf("回执次数 accept=%d rollback=%d complete=%d，期望各 1",
-			f.cs.acceptCount(), f.cs.rollbackCount(), f.cs.completeCount())
+			f.cs.acceptCount(), f.cs.rollbackCount(), f.cs.commandCompleteCount())
 	}
 	view := f.cs.commandView(t, cmd.ID)
 	if view.Status != "done" || view.Result == nil || view.Result.PreviousVersionID != "ver_B2" {
@@ -913,9 +982,9 @@ func TestExecuteCommandFailsWhenGameRunning(t *testing.T) {
 		t.Fatalf("本地文件被改动: %q", raw)
 	}
 	// 守卫在回滚之前：rollback / complete 都没发生。
-	if f.cs.rollbackCount() != 0 || f.cs.completeCount() != 0 || f.cs.failCount("game_running") != 1 {
+	if f.cs.rollbackCount() != 0 || f.cs.commandCompleteCount() != 0 || f.cs.failCount("game_running") != 1 {
 		t.Fatalf("回执次数 rollback=%d complete=%d fail(game_running)=%d",
-			f.cs.rollbackCount(), f.cs.completeCount(), f.cs.failCount("game_running"))
+			f.cs.rollbackCount(), f.cs.commandCompleteCount(), f.cs.failCount("game_running"))
 	}
 	view := f.cs.commandView(t, cmd.ID)
 	if view.Status != "failed" || view.ErrorCode != "game_running" {
@@ -938,8 +1007,8 @@ func TestExecuteCommandRollbackFailure(t *testing.T) {
 	if string(raw) != saveV2 {
 		t.Fatalf("本地文件被改动: %q", raw)
 	}
-	if f.cs.completeCount() != 0 || f.cs.failCount("version_pruned") != 1 {
-		t.Fatalf("回执次数 complete=%d fail=%d", f.cs.completeCount(), f.cs.failCount("version_pruned"))
+	if f.cs.commandCompleteCount() != 0 || f.cs.failCount("version_pruned") != 1 {
+		t.Fatalf("回执次数 complete=%d fail=%d", f.cs.commandCompleteCount(), f.cs.failCount("version_pruned"))
 	}
 }
 
@@ -967,8 +1036,8 @@ func TestExecuteCommandHashMismatchKeepsLocalIntact(t *testing.T) {
 	if _, err := os.Stat(f.path + ".archivesync-part"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("临时文件应清理干净: %v", err)
 	}
-	if f.cs.completeCount() != 0 || f.cs.failCount("download_failed") != 1 {
-		t.Fatalf("回执次数 complete=%d fail=%d", f.cs.completeCount(), f.cs.failCount("download_failed"))
+	if f.cs.commandCompleteCount() != 0 || f.cs.failCount("download_failed") != 1 {
+		t.Fatalf("回执次数 complete=%d fail=%d", f.cs.commandCompleteCount(), f.cs.failCount("download_failed"))
 	}
 }
 
@@ -981,7 +1050,7 @@ func TestExecuteCommandAcceptConflictSkips(t *testing.T) {
 	if ev.OK || ev.Code != "" {
 		t.Fatalf("被取消的指令不应执行也不应回执失败，实际 %+v", ev)
 	}
-	if f.cs.rollbackCount() != 0 || f.cs.completeCount() != 0 {
+	if f.cs.rollbackCount() != 0 || f.cs.commandCompleteCount() != 0 {
 		t.Fatalf("取消后不应有任何执行动作")
 	}
 	if view := f.cs.commandView(t, cmd.ID); view.Status != "canceled" {
@@ -1009,4 +1078,355 @@ func TestExecuteCommandCompleteReceiptLostKeepsLocal(t *testing.T) {
 	if view := f.cs.commandView(t, cmd.ID); view.Status != "running" {
 		t.Fatalf("回执失败时指令应停在 running，实际 %s", view.Status)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// 集成测试（提交 4）：tick 挂拉取、游标推进、跳过同步轮、租约接手。
+// ---------------------------------------------------------------------------
+
+// waitEvent 等执行协程的回执事件并交给主循环处理（真实 HTTP，毫秒级）。
+func waitEvent(t *testing.T, f *commandFixture) commandEvent {
+	t.Helper()
+	select {
+	case ev := <-f.s.cmdEvents:
+		f.s.handleCommandEvent(ev)
+		return ev
+	case <-time.After(5 * time.Second):
+		t.Fatal("执行协程未在 5 秒内回执事件")
+		return commandEvent{}
+	}
+}
+
+// waitFor 轮询等待条件成立（执行协程异步推进时用）。
+func waitFor(t *testing.T, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("等待超时：%s", desc)
+}
+
+// TestCommandEndToEndViaTick 双 state 集成：另一台设备 A 上传新版本后，手机
+// 发起「恢复到 PC」，B 的 tick 拉取执行，本地文件哈希 == 目标版本哈希；
+// 恢复后的内容不回弹（不再上传），游标落盘。
+func TestCommandEndToEndViaTick(t *testing.T) {
+	f := newCommandFixture(t)
+
+	// 双 state：A 机（另一套 state + client）经同一服务端上传 v3 成为当前版本。
+	f.cs.mu.Lock()
+	f.cs.uploadDevice = "dev_A"
+	f.cs.mu.Unlock()
+	aDir := t.TempDir()
+	aPath := filepath.Join(aDir, cmdFile)
+	const saveV3 = "save v3 from device A"
+	if err := os.WriteFile(aPath, []byte(saveV3), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	aClient := NewClient(f.cs.srv.URL, "tokA")
+	_, _, _, err := aClient.UploadFile(context.Background(), aPath, UploadInput{
+		ObjectID:       cmdObjID,
+		FolderID:       cmdFolder,
+		LogicalPath:    cmdPath,
+		Name:           cmdFile,
+		Size:           int64(len(saveV3)),
+		ContentHash:    hashFileHex(saveV3),
+		IdempotencyKey: "agent-a-key",
+		BaseVersionID:  "ver_B2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := f.cs.versionHash(t, "ver_A1"); h != hashFileHex(saveV3) {
+		t.Fatalf("A 上传后的版本哈希异常: %s", h)
+	}
+
+	// 手机发起：把 B 的存档恢复到 ver_B1（此刻云端 current 是 A 的 ver_A1）。
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+
+	scanners := map[string]*Scanner{"er": NewScanner(f.target, 0)}
+	f.s.tick(context.Background(), scanners, time.Now())
+	ev := waitEvent(t, f)
+	if !ev.OK {
+		t.Fatalf("恢复应成功，实际 %+v（%s：%s）", ev, ev.Code, ev.Summary)
+	}
+
+	// 本地文件哈希 == 目标版本哈希。
+	raw, err := os.ReadFile(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != saveV1 {
+		t.Fatalf("本地文件内容 = %q，期望 %q", raw, saveV1)
+	}
+	if h, _, err := hashFile(f.path); err != nil || h != f.cs.versionHash(t, "ver_B1") {
+		t.Fatalf("本地哈希 %s != 目标版本哈希 %s（err=%v）", h, f.cs.versionHash(t, "ver_B1"), err)
+	}
+
+	// 撤销链路：previous_version_id 是恢复前的版本（A 的 ver_A1）。
+	view := f.cs.commandView(t, cmd.ID)
+	if view.Status != "done" || view.Result == nil || view.Result.PreviousVersionID != "ver_A1" {
+		t.Fatalf("指令终态 = %+v，期望 done + previous_version_id=ver_A1", view)
+	}
+
+	// 恢复后的内容不回弹：再跑一轮同步不产生任何上传（A 的上传算 1 次 complete）。
+	f.s.tick(context.Background(), scanners, time.Now())
+	if got := f.cs.uploadCompleteCount(); got != 1 {
+		t.Fatalf("恢复后同步轮回弹上传：上传 complete 次数 = %d，期望仍为 1（A 的上传）\nagent 日志:\n%s\n文件记录: %+v\n本地内容: %q",
+			got, f.buf.String(), f.s.state.Target("er").Files[cmdFile], mustRead(t, f.path))
+	}
+
+	// 游标推进到已终态指令并落盘。
+	if f.s.state.CommandsSeq != cmd.Seq {
+		t.Fatalf("commands_seq = %d，期望 %d", f.s.state.CommandsSeq, cmd.Seq)
+	}
+	diskRaw, err := os.ReadFile(filepath.Join(f.stDir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diskState State
+	if err := json.Unmarshal(diskRaw, &diskState); err != nil {
+		t.Fatal(err)
+	}
+	if diskState.CommandsSeq != cmd.Seq {
+		t.Fatalf("state.json 落盘的 commands_seq = %d，期望 %d", diskState.CommandsSeq, cmd.Seq)
+	}
+}
+
+// TestCommandWaitsOfflineThenRunsWithin60Seconds PC「离线」期间指令保持排队，
+// 恢复拉取后 60 秒内执行完成（可控时钟断言）。
+func TestCommandWaitsOfflineThenRunsWithin60Seconds(t *testing.T) {
+	f := newCommandFixture(t)
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+
+	// PC 离线：不拉取。指令在服务端保持排队（等待 PC 上线）。
+	if view := f.cs.commandView(t, cmd.ID); view.Status != "queued" {
+		t.Fatalf("离线期间指令状态 = %s，期望 queued", view.Status)
+	}
+
+	// PC 上线：可控时钟从 16:00 起按 1 秒一轮拉取，断言 60 秒内完成。
+	start := time.Date(2026, 11, 28, 16, 0, 0, 0, time.UTC)
+	now := start
+	f.s.now = func() time.Time { return now }
+	completed := false
+	for !completed && !now.After(start.Add(60*time.Second)) {
+		f.s.pollCommands(context.Background())
+		select {
+		case ev := <-f.s.cmdEvents:
+			f.s.handleCommandEvent(ev)
+			completed = ev.OK
+		default:
+		}
+		now = now.Add(time.Second)
+	}
+	if !completed {
+		t.Fatalf("恢复拉取后 60 秒内未执行完成（时钟已到 %s）", now)
+	}
+	raw, _ := os.ReadFile(f.path)
+	if string(raw) != saveV1 {
+		t.Fatalf("本地文件未恢复: %q", raw)
+	}
+}
+
+// TestCommandNotExecutedWhilePaused 手动暂停期间不拉不执行、指令保持排队，
+// 解除后下一轮自然执行。
+func TestCommandNotExecutedWhilePaused(t *testing.T) {
+	f := newCommandFixture(t)
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+
+	paused := true
+	f.s.SetPauseCheck(func() (bool, string) { return paused, "已手动暂停" })
+	scanners := map[string]*Scanner{"er": NewScanner(f.target, 0)}
+	f.s.tick(context.Background(), scanners, time.Now())
+
+	if got := f.cs.pullCount(); got != 0 {
+		t.Fatalf("暂停期间不应拉取指令，实际拉取 %d 次", got)
+	}
+	if f.cs.acceptCount() != 0 {
+		t.Fatalf("暂停期间不应 accept")
+	}
+	if view := f.cs.commandView(t, cmd.ID); view.Status != "queued" {
+		t.Fatalf("暂停期间指令状态 = %s，期望保持 queued", view.Status)
+	}
+
+	// 解除暂停：下一轮拉取并执行。
+	paused = false
+	f.s.tick(context.Background(), scanners, time.Now())
+	ev := waitEvent(t, f)
+	if !ev.OK {
+		t.Fatalf("解除暂停后应执行成功，实际 %+v（%s）", ev, ev.Code)
+	}
+	raw, _ := os.ReadFile(f.path)
+	if string(raw) != saveV1 {
+		t.Fatalf("解除暂停后本地未恢复: %q", raw)
+	}
+}
+
+// openGate 建一个 accept 门，并注册幂等关闭的清理：即便用例中途失败，
+// 阻塞中的 accept 也能放行，httptest.Server.Close 不会永久等在途请求。
+func openGate(t *testing.T, f *commandFixture) (blocked chan struct{}, release func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	f.cs.mu.Lock()
+	f.cs.acceptGate = gate
+	f.cs.mu.Unlock()
+	var once sync.Once
+	return gate, func() { once.Do(func() { close(gate) }) }
+}
+
+// TestAcceptIdempotentDuringExecution 执行期间重复拉取不产生第二次 accept、
+// 不产生第二次执行（契约 4.5.6 租约内幂等 + 本卡「重复 accept 不产生第二次执行」）。
+func TestAcceptIdempotentDuringExecution(t *testing.T) {
+	f := newCommandFixture(t)
+	f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+
+	_, release := openGate(t, f)
+
+	scanners := map[string]*Scanner{"er": NewScanner(f.target, 0)}
+	f.s.tick(context.Background(), scanners, time.Now()) // 启动执行，accept 阻塞在门上
+	waitFor(t, "第一次 accept 到达", func() bool { return f.cs.acceptAttemptCount() == 1 })
+
+	// 执行期间再跑一轮：cmdExec 占位 → 不再启动执行、不再 accept。
+	f.s.tick(context.Background(), scanners, time.Now())
+	if got := f.cs.acceptAttemptCount(); got != 1 {
+		t.Fatalf("执行期间重复拉取产生了第二次 accept（%d 次）", got)
+	}
+
+	release()
+	ev := waitEvent(t, f)
+	if !ev.OK {
+		t.Fatalf("执行应成功，实际 %+v（%s）", ev, ev.Code)
+	}
+	if f.cs.acceptCount() != 1 || f.cs.commandCompleteCount() != 1 {
+		t.Fatalf("accept=%d complete=%d，期望各 1（不重复执行）", f.cs.acceptCount(), f.cs.commandCompleteCount())
+	}
+	raw, _ := os.ReadFile(f.path)
+	if string(raw) != saveV1 {
+		t.Fatalf("本地应只恢复一次: %q", raw)
+	}
+}
+
+// TestRunningCommandLeaseRecovery 上一进程崩溃残留的 running 指令：租约未超时
+// 等待（游标不越过），超时后重新 accept 并重新执行（至少一次语义）。
+func TestRunningCommandLeaseRecovery(t *testing.T) {
+	f := newCommandFixture(t)
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+	// 模拟崩溃残留：已被 accept 5 分钟（租约 10 分钟内）。
+	f.cs.forceAccept(cmd.ID, 5*time.Minute)
+
+	f.s.pollCommands(context.Background())
+	if f.cs.commandCompleteCount() != 0 {
+		t.Fatalf("租约未超时不应重新执行")
+	}
+	if f.s.state.CommandsSeq != 0 {
+		t.Fatalf("游标不应越过 running 指令，实际 %d", f.s.state.CommandsSeq)
+	}
+	if view := f.cs.commandView(t, cmd.ID); view.Status != "running" {
+		t.Fatalf("指令应保持 running，实际 %s", view.Status)
+	}
+
+	// 时钟推过租约：重新 accept 刷新租约并重新执行。
+	f.cs.advance(11 * time.Minute)
+	f.s.pollCommands(context.Background())
+	ev := waitEvent(t, f)
+	if !ev.OK {
+		t.Fatalf("租约超时后应重新执行成功，实际 %+v（%s）", ev, ev.Code)
+	}
+	raw, _ := os.ReadFile(f.path)
+	if string(raw) != saveV1 {
+		t.Fatalf("本地未恢复: %q", raw)
+	}
+	// 下一轮拉取把终态指令越过。
+	f.s.pollCommands(context.Background())
+	if f.s.state.CommandsSeq != cmd.Seq {
+		t.Fatalf("commands_seq = %d，期望 %d", f.s.state.CommandsSeq, cmd.Seq)
+	}
+}
+
+// TestTickSkipsTargetSyncWhileRestoring 执行恢复期间跳过该目标的同步轮
+// （P1-2.2 ⑤）：本地文件已变但恢复未完成时，两个 tick 都不上传。
+func TestTickSkipsTargetSyncWhileRestoring(t *testing.T) {
+	f := newCommandFixture(t)
+	f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+
+	_, release := openGate(t, f)
+
+	scanners := map[string]*Scanner{"er": NewScanner(f.target, 0)}
+	f.s.tick(context.Background(), scanners, time.Now()) // 启动执行（accept 阻塞）
+	waitFor(t, "执行已启动", func() bool { return f.cs.acceptAttemptCount() == 1 })
+
+	// 恢复执行中本地文件被写入新内容：两个 tick 都应跳过该目标，不上传。
+	const saveV3 = "local edit during restore"
+	if err := os.WriteFile(f.path, []byte(saveV3), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.s.tick(context.Background(), scanners, time.Now())
+	f.s.tick(context.Background(), scanners, time.Now())
+	if got := f.cs.uploadCreateCount(); got != 0 {
+		t.Fatalf("恢复执行期间该目标应停传，实际发起 %d 次上传", got)
+	}
+
+	// 恢复完成后本地是 ver_B1 内容：正常同步轮不会回弹上传。
+	release()
+	if ev := waitEvent(t, f); !ev.OK {
+		t.Fatalf("恢复应成功，实际 %+v（%s）", ev, ev.Code)
+	}
+	for i := 0; i < 3; i++ {
+		f.s.tick(context.Background(), scanners, time.Now())
+	}
+	if got := f.cs.uploadCreateCount(); got != 0 {
+		t.Fatalf("恢复后的内容不应回弹上传，实际 %d 次", got)
+	}
+	raw, _ := os.ReadFile(f.path)
+	if string(raw) != saveV1 {
+		t.Fatalf("恢复结果应保留: %q", raw)
+	}
+}
+
+// TestCommandsCursorOnlyCrossesTerminalPrefix 游标只越过连续终态前缀：
+// done 之后跟着 queued 时游标停在 queued 之前；queued 终态后一并越过。
+func TestCommandsCursorOnlyCrossesTerminalPrefix(t *testing.T) {
+	f := newCommandFixture(t)
+	cmdA := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+	f.s.pollCommands(context.Background())
+	if ev := waitEvent(t, f); !ev.OK {
+		t.Fatalf("第一条应执行成功: %+v", ev)
+	}
+
+	_ = f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+	cmdC := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+	f.cs.cancelCommand(t, cmdC.ID) // 终态，但排在 queued 之后，游标暂不能越过
+
+	f.s.pollCommands(context.Background())
+	if f.s.state.CommandsSeq != cmdA.Seq {
+		t.Fatalf("游标应停在最后一条终态（%d），实际 %d", cmdA.Seq, f.s.state.CommandsSeq)
+	}
+	if ev := waitEvent(t, f); !ev.OK {
+		t.Fatalf("排队指令应被执行: %+v", ev)
+	}
+
+	// 第二轮：全部终态，游标越过到最后一条（含 canceled）。
+	f.s.pollCommands(context.Background())
+	if f.s.state.CommandsSeq != cmdC.Seq {
+		t.Fatalf("游标应越过全部终态（%d），实际 %d", cmdC.Seq, f.s.state.CommandsSeq)
+	}
+	if got := f.cs.acceptCount(); got != 2 {
+		t.Fatalf("被取消的指令不应被 accept，实际 accept %d 次（期望 2：cmdA+cmdB）", got)
+	}
+	raw, _ := os.ReadFile(f.path)
+	if string(raw) != saveV1 {
+		t.Fatalf("本地内容 = %q，期望恢复结果 %q", raw, saveV1)
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }

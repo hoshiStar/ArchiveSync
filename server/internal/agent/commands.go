@@ -247,3 +247,87 @@ func classifyRestoreStepError(err error) string {
 		return commandFailDownloadFailed
 	}
 }
+
+// pollCommands 每轮 tick 顺带拉取发给本机的指令并逐条处置（P1-2.2 ②，
+// 契约 §4.5.4：role=target、since=已处置游标，只执行 status=queued）。
+//
+// 游标推进规则（state.json.commands_seq）：只越过**连续的终态前缀**——遇到
+// queued / running 就停住，中间态指令始终留在游标之后，本机重启后才能通过
+// 重新拉取接手（服务端租约超时后允许重新 accept 并重新执行，至少一次语义）。
+//
+// 每轮最多启动一条指令的执行：大档恢复可能持续数分钟，串行执行避免两个恢复
+// 互相踩；执行期间该目标的同步轮由 tick 跳过（⑤），其余目标照常同步。
+func (s *Syncer) pollCommands(ctx context.Context) {
+	cmds, _, err := s.client.PullCommands(ctx, CommandRoleTarget, s.state.CommandsSeq, 0)
+	if err != nil {
+		s.log.Printf("指令拉取失败，下轮重试: %v", err)
+		return
+	}
+	cursor := s.state.CommandsSeq
+	prefixTerminal := true
+	var start *DeviceCommand
+	for i := range cmds {
+		cmd := cmds[i]
+		switch {
+		case isTerminalCommandStatus(cmd.Status):
+			// 终态：游标可越过，但只越过连续终态前缀（有中间态挡着就不动）。
+			if prefixTerminal && cmd.Seq > cursor {
+				cursor = cmd.Seq
+			}
+		case cmd.Status == commandStatusQueued:
+			prefixTerminal = false
+			if start == nil && s.cmdExec == nil {
+				start = &cmds[i]
+			}
+		case cmd.Status == commandStatusRunning:
+			prefixTerminal = false
+			if s.cmdExec != nil && s.cmdExec.id == cmd.ID {
+				// 本机正在执行：租约内不重复 accept（4.5.6），等回执。
+				continue
+			}
+			if start == nil && s.cmdExec == nil {
+				start = s.reacceptRunning(ctx, cmd)
+			}
+		default:
+			// 未知状态按中间态处理：游标不越过，留待下轮观察。
+			prefixTerminal = false
+		}
+	}
+	if cursor > s.state.CommandsSeq {
+		s.state.CommandsSeq = cursor
+		if err := s.state.Save(); err != nil {
+			s.log.Printf("警告：指令游标写盘失败，重启后可能重复拉取: %v", err)
+		}
+	}
+	if start == nil {
+		return
+	}
+	// 启动执行前先定位本地文件：定位不到（对象不是本机同步的，或状态丢失）
+	// 直接回执失败，不占执行位。
+	t, rel, ok := s.locateObject(start.Payload.ObjectID)
+	if !ok {
+		ev := commandEvent{CmdID: start.ID}
+		s.log.Printf("恢复指令在本机没有对应的同步记录，回执失败")
+		s.failCommandReceipt(ctx, start.ID, &ev, commandFailUnknown, "本机没有该存档的同步记录")
+		return
+	}
+	s.cmdExec = &runningCommand{id: start.ID, targetID: t.ID}
+	go s.executeCommand(ctx, *start, t, rel)
+}
+
+// reacceptRunning 处理「本机没有在执行的 running 指令」——上一进程执行中
+// 崩溃的残留。服务端租约（accepted_at + 10 分钟）内重复 accept 原样返回
+// （不动，等租约到期）；超时后刷新 accepted_at 并允许重新执行（至少一次），
+// 只有租约被刷新时才重新执行。
+func (s *Syncer) reacceptRunning(ctx context.Context, cmd DeviceCommand) *DeviceCommand {
+	fresh, err := s.client.AcceptCommand(ctx, cmd.ID)
+	if err != nil {
+		s.log.Printf("重新接手恢复指令失败，下轮重试: %v", err)
+		return nil
+	}
+	if fresh.Status != commandStatusRunning || fresh.AcceptedAt == cmd.AcceptedAt {
+		// 租约未超时（或拉取与接手之间已到终态）：等待，游标不越过。
+		return nil
+	}
+	return &fresh
+}
