@@ -429,10 +429,14 @@ func anyGameRunning(cfg *agent.Config) bool {
 func processRunning(name string) bool {
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("pgrep", "-x", name).Run() == nil
+		cmd := exec.Command("pgrep", "-x", name)
+		hideConsoleWindow(cmd)
+		return cmd.Run() == nil
 	case "windows":
 		image := strings.TrimSuffix(strings.ToLower(name), ".exe")
-		out, err := exec.Command("tasklist", "/FI", "IMAGENAME eq "+image+".exe", "/NH", "/FO", "CSV").Output()
+		cmd := exec.Command("tasklist", "/FI", "IMAGENAME eq "+image+".exe", "/NH", "/FO", "CSV")
+		hideConsoleWindow(cmd)
+		out, err := cmd.Output()
 		if err != nil {
 			return false
 		}

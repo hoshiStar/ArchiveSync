@@ -399,9 +399,13 @@ func TestMapStatus_HandoffPending(t *testing.T) {
 			wantTip: "接力",
 		},
 		{
-			name: "同步中优先于接力（图标先反映正在进行的事）",
-			st:   agent.Status{HandoffPending: true, CurrentTarget: "er"},
-			want: StateSyncing,
+			// 接力优先于同步中：轮次开始回调每秒都会置 CurrentTarget，若 syncing
+			// 优先，接力待处置在稳态下每秒只存在几毫秒，四态机永远显示「同步中」，
+			// 用户看不到需要处置的接力（2026-11-28 实机验证发现）。
+			name:    "接力优先于同步中（接力需要用户处置，不能被轮次开始回调顶掉）",
+			st:      agent.Status{HandoffPending: true, CurrentTarget: "er"},
+			want:    StateError,
+			wantTip: "接力",
 		},
 		{
 			name:    "接力优先于普通错误",

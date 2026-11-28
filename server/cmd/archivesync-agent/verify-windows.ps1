@@ -1,7 +1,8 @@
-# ArchiveSync agent - Windows real-machine self check (diagnostic edition).
+﻿# ArchiveSync agent - Windows real-machine self check (diagnostic edition).
 # Runs against http://127.0.0.1:8080, uses %TEMP%\archivesync-verify as work dir.
 
 $ErrorActionPreference = "Continue"
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 $BaseUrl = "http://127.0.0.1:8080"
 $ExeUrl  = "https://aka.doubaocdn.com/s/qULzYPjvdO"
 # 本机 build 目录里的 exe 优先（验证刚编译出来的二进制，而不是 CDN 上的旧包）
@@ -120,7 +121,7 @@ function RunAgent($sub, $argsList, $show) {
 function GetObjects() {
     $folder = (Get-Content -LiteralPath (Join-Path $Work "folder_id") -Raw).Trim()
     $r = Api "GET" ("/api/v1/objects?folder=" + $folder) $null $null
-    return @($r.objects)
+    return ,@($r.objects)
 }
 
 function GetVersions($objectId) { return Api "GET" ("/api/v1/objects/" + $objectId + "/versions?limit=50") $null $null }
@@ -231,7 +232,7 @@ Check "T3 server hash current" ((@($vl.versions)[0].content_hash) -eq (LocalHash
 Say "== T3 history cli =="
 $hist = RunAgent "history" @("-target", "win", "-path", "slot1.sav") $false
 Check "T3 history lists v1" ($hist.Contains($v1)) "history contains v1"
-Check "T3 history marks current" ($hist.Contains("current")) "current marker"
+Check "T3 history marks current" ($hist.Contains("当前")) "current marker(当前)"
 
 Say "== T4 rollback to v1 =="
 $before = VersionCount $objId
@@ -276,7 +277,7 @@ $beforeCount = VersionCount $objId
 [IO.File]::WriteAllText($save, ("win-save-v3-" + (Get-Date -Format "HHmmss") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 $out = RunAgent "once" @() $true
 Check "T7 paused while notepad runs" ((VersionCount $objId) -eq $beforeCount) ("versions=" + (VersionCount $objId))
-Check "T7 pause is logged" ($out.Contains("pause")) "log contains pause"
+Check "T7 pause is logged" ($out.Contains("pause_when_running")) "log contains pause_when_running"
 Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
 WriteConfig "lww" @()

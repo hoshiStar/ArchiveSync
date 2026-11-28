@@ -174,6 +174,51 @@ func TestEntryTokenOneTime(t *testing.T) {
 	}
 }
 
+// TestRefreshWithConsumedTokenKeepsSession 覆盖浏览器刷新场景：首次 ?token=
+// 兑换出会话后，浏览器刷新仍会带着已被消费的入口 token 重发原 URL。此时只要
+// 会话 cookie 仍有效就应放行（「之后靠 cookie 继续访问」），而不是 403。
+func TestRefreshWithConsumedTokenKeepsSession(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	srv := newTestWebServer(t, cfgPath, func() ([]discover.Candidate, error) { return nil, nil }, nil, nil)
+
+	// 先捕获入口 URL（SettingsURL 每次调用都会作废上一个 token，不能经 login 辅助）。
+	entry := srv.SettingsURL()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Jar: jar}
+	resp1, err := client.Get(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("首次带 token 访问应 200，got %d", resp1.StatusCode)
+	}
+
+	// 浏览器刷新：同一 URL（含已消费的 token）+ 有效会话 cookie → 应 200。
+	resp2, err := client.Get(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp2.Body)
+		t.Fatalf("刷新（旧 token + 有效会话）应 200，got %d: %s", resp2.StatusCode, body)
+	}
+
+	// 对照：无会话的第三方拿旧 token 刷新，仍必须拒绝。
+	resp3, err := http.Get(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("旧 token 无会话应 403，got %d", resp3.StatusCode)
+	}
+}
+
 // TestGuardBlocksNonLoopback 非本机来源（伪造 RemoteAddr）一律拒绝。
 func TestGuardBlocksNonLoopback(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
