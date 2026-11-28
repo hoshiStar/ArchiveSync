@@ -399,7 +399,166 @@ Get-Content C:\ArchiveSync\logs\caddy-access.log -Tail 20 -Encoding UTF8
 - 证书自动分发到客户端（仍需人工装描述文件 + 开信任）。
 - 防火墙规则自动配置（需管理员，未写进脚本；局域网访问要放行 8443/TCP）。
 
-## 8. 当前未覆盖（整体）
+## 8. 远程访问（Tailscale）
+
+出门在外用手机连回家里的 ArchiveSync：PC 与手机加入同一个 Tailscale 虚拟网络（tailnet），
+同步地址从「局域网 IP」换成「魔术域名」（Tailscale MagicDNS 名称，如
+`game-pc.tail4567.ts.net`），流量走 Tailscale 加密覆盖层，**公网侧不开任何入口**。
+托盘设置页的「远程访问」页负责检测与一键切换（见 8.5）；本章负责把前置条件配好。
+
+前置顺序不能颠倒：**装 Tailscale → 登录 → 开 MagicDNS → 证书覆盖魔术域名（8.4，最常卡住的一步）→ 托盘验证**。
+
+### 8.0 安全红线（先读这段再动手）
+
+**不要把 8080 / 服务端口做端口映射、DDNS 或防火墙映射直接暴露公网；远程访问只走 Tailscale / ZeroTier 覆盖层。**
+
+理由（与路线图 P1-1 风险一致）：
+
+1. **明文攻击面**：Go 服务只监听 `127.0.0.1:8080` 明文 HTTP（§4 的有意设计，TLS 一律由
+   Caddy 终结）。把 8080 映射公网等于无 TLS 裸奔；即使是 Caddy 的 8443，把它映射公网
+   也等于绕过覆盖层，把整套接口直接交给全网扫描。
+2. **无推送鉴权边界**：服务端不做推送，一切靠客户端轮询拉取；接口按「覆盖层内单用户
+   自建」设计，没有针对公网滥用的防护边界（限流只覆盖配对端点）。
+
+这条红线同样适用于 ZeroTier 备选（8.6）。任何卡不得引入端口映射类配置。
+
+### 8.1 安装 Tailscale（服务器 + 手机）
+
+服务器（PC）与手机**都要装**，并且登录**同一个账号**（同一个 tailnet）：
+
+- **Windows**：从 <https://tailscale.com/download> 下载安装包安装。安装后 CLI
+  `tailscale.exe` 在 PATH 上即可——远程访问页按 PATH 查找它，不需要额外配置。
+- **macOS**：装 Tailscale.app（Mac App Store 或官网下载）。CLI 固定在
+  `/Applications/Tailscale.app/Contents/MacOS/Tailscale`，不在 PATH 上；
+  远程访问页会先查这个路径、再查 PATH 上的 `tailscale`，两处任一命中即可。
+- **手机**：iOS 在 App Store 装 Tailscale，登录同一账号，并允许 VPN 配置。
+
+检测要求 Tailscale 版本不低于 1.34（依赖 `tailscale status --json`）。
+
+### 8.2 登录
+
+在服务器上打开 Tailscale 并登录（Windows 系统托盘 / macOS 菜单栏图标 → Log in），
+浏览器完成认证后节点接入 tailnet。手机端同样登录完成。
+
+### 8.3 开启 MagicDNS（魔术域名）
+
+1. 登录 [Tailscale 管理后台](https://login.tailscale.com) → **DNS** 页 → 打开
+   **MagicDNS** 开关。
+2. 开启后等待 10–30 秒生效。服务器节点的魔术域名即机器名 + tailnet 后缀
+   （如 `game-pc.tail4567.ts.net`），在管理后台 Machines 列表可以看到。
+3. 验证（Windows PowerShell）：`tailscale status --json` 输出里 `BackendState` 应为
+   `Running`，`Self.DNSName` 应为魔术域名（带一个尾点，属正常格式）。
+
+远程访问页检测到「Tailscale 已运行，但 MagicDNS 名尚未生效」时，做的就是这一步。
+
+### 8.4 关键前提：证书 SAN 必须覆盖魔术域名
+
+**这是远程访问最容易卡住的一步。** Caddy 内部 CA 只给「Caddyfile 站点地址里写过的
+主机名/IP」签证书：局域网部署的站点地址是 `https://<局域网IP>:8443`（情形 A），
+签出的叶子证书 SAN 只含那一个 IP（§7.5 的已知事实）——魔术域名不在里面，
+Tailscale 场景下手机连 `https://<魔术域名>:8443` 会直接 TLS 握手失败，远程访问页
+报「证书错误：服务端证书未覆盖 MagicDNS 名，或自建 CA 未被本机信任」。
+
+做法：在 Caddyfile 情形 A 的站点地址**把魔术域名加进去**（多个地址逗号分隔，端口不变）：
+
+```caddyfile
+https://172.20.10.3:8443, https://game-pc.tail4567.ts.net:8443 {
+	tls internal
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080
+	# log { ... } 段原样保留
+}
+```
+
+把 `game-pc.tail4567.ts.net` 换成 8.3 里查到的本机魔术域名。然后照 §7.3 校验并重启
+Caddy（`caddy validate ... && caddy run ...`，或重启服务）。Caddy 会用同一个内部 CA
+给魔术域名签发叶子证书，**根证书不变**——已在 §7.5 做过两步信任的设备不需要重做
+（根证书被重新生成时才要重做，见 §7.5）。
+
+**客户端信任（沿 §7.5 两步，缺一不可）**：手机上把服务器根证书
+`C:\ascaddy\data\caddy\pki\authorities\local\root.crt` 安装描述文件 + 打开完全信任。
+叶子证书 12 小时有效期的说明对魔术域名证书同样适用（§7.5）。
+
+### 8.5 在托盘设置页验证与切换
+
+前置配好后，剩下的都在托盘里完成：托盘菜单「打开设置」→ 设置首页
+「出门在外想连回来？**设置远程访问**」进入远程访问页（`GET /remote`，与设置页同一套
+会话，只监听本机回环）。
+
+**第 1 步 · 检测**（进页自动跑一次，可点「重新检测」）。页面按四态展示，每态给下一步
+动作；四态来自 `internal/tailscale` 的检测：定位 CLI → `tailscale status --json`
+（3 秒超时）→ 解析 `BackendState` 与 `Self.DNSName`（去尾点得魔术域名）→ 就绪时对
+`https://<魔术域名>:<端口>/healthz` 探活一次。
+
+| 页面显示 | 检测含义 | 下一步 |
+|---|---|---|
+| 未安装 | 没找到 Tailscale CLI | 按 8.1 安装 |
+| 未登录 | `BackendState` 为 `NeedsLogin` / `NeedsMachineAuth` | 按 8.2 登录（后者还需在管理后台批准机器） |
+| 节点离线 | 节点未接入 tailnet（`Stopped` / `Starting` 等） | 打开 Tailscale 并连接（Connect） |
+| 就绪中 | 已运行但魔术域名还没生效 | 按 8.3 开启 MagicDNS，等 10–30 秒 |
+| 已就绪 | 拿到魔术域名且探活通过 | 进入第 2 步 |
+
+就绪但探活失败时，页面在「已就绪」下细分两种原因并给出下一步：**证书**（SAN 未覆盖
+魔术域名或 CA 未信任 → 回 8.4）与**防火墙/解析**（服务未监听、MagicDNS 解析未生效 →
+确认服务端已启动、不要把端口映射公网）。
+
+**第 2 步 · 一键切换**：探活通过后「切换到远程地址」按钮可用。点击后（
+`POST /api/remote/apply`）：旧 `base_url` 存入 config.json 的
+`server.previous_base_url` 字段 → `base_url` 覆写为 `https://<魔术域名>:<端口>`
+（端口沿用当前地址的端口）→ 原子写盘 → 同步循环自动重载。任一步失败配置不动；
+探活不通过（含证书 SAN 不匹配）一律拒绝切换，不会降级为明文 http。
+
+**手机扫码连接**：切换完成后页面给出「手机扫码连接」二维码（`GET /api/remote/qr`），
+内容就是远程地址 `https://<魔术域名>:<端口>`；iPhone 在连接引导的服务器地址页点
+「扫码」即可填入（见 `client/docs/ui-spec.md` §3.1）。**二维码只含服务器地址，
+配对码不进二维码**（一次性、10 分钟过期，App 扫到地址后自行请求新码）。
+
+**切回局域网地址**：远程访问页底部「切回局域网地址」（`POST /api/remote/revert`），
+把 `previous_base_url` 还原为 `base_url` 后清空该字段；不需要 Tailscale 检测，随时可逆。
+agent 侧的 `server.previous_base_url` 字段说明见 `server/docs/agent.md` §8。
+
+相关路由：`GET /remote`（页面）、`GET /api/remote/status`（检测）、
+`GET /api/remote/qr`（二维码 PNG）、`POST /api/remote/apply`（切换）、
+`POST /api/remote/revert`（切回）。
+
+### 8.6 ZeroTier 备选
+
+Tailscale 不可用时的备选方案。**注明：ZeroTier 不进向导**——远程访问页只检测
+Tailscale，「一键切换 / 切回」不适用于 ZeroTier 场景，地址需要手动处理
+（首次配对在向导地址框直接粘贴 ZeroTier 地址；已配对的机器手改 config.json 的
+`server.base_url`，改前把原值记下来）。组网后的接入方式与 Tailscale 完全同构：
+
+1. **组网**：注册 ZeroTier（my.zerotier.com）→ Create A Network，记下 16 位
+   Network ID。
+2. **两端加入**：服务器与手机都装 ZeroTier 并加入该网络（Windows 客户端
+   `zerotier-cli join <Network ID>`；iOS 装 ZeroTier One 输入 Network ID）；
+   管理台 Members 列表勾选授权两台设备。
+3. **拿到服务器的受管 IP**：管理台给服务器节点分配的受管 IP（网段由你的网络配置
+   决定，本文不写死）。
+4. **证书 SAN 覆盖受管 IP**：Caddyfile 情形 A 的站点地址把该受管 IP 加进去
+   （做法同 8.4，只是主机名换成 ZeroTier 受管 IP），校验并重启 Caddy。
+5. **手机接入**：手机连上 ZeroTier 后，连接引导服务器地址页**手动输入**
+   `https://<zerotier-ip>:<端口>`（不扫码）；证书信任沿 §7.5 两步（同一个内部 CA
+   根证书）。
+6. **agent 地址**：config.json 的 `server.base_url` 改为
+   `https://<zerotier-ip>:<端口>`。注意配置只在 agent/托盘启动或设置页写盘时加载
+   （设置页写盘才会触发同步循环重载），手改后重启 agent 生效。
+
+红线照旧（8.0）：ZeroTier 也只是覆盖层，**同样不要把服务端口映射到公网**。
+自建公网中继（ngrok 长期化、frp 等）不在 v1 范围（路线图列 P2），本文档不提供任何
+端口映射类指导；ngrok 仅作为临时调试手段见 `server/docs/agent.md` §8。
+
+### 8.7 待实机验证项
+
+本章安装 / 管理台 / 组网步骤按 Tailscale 与 ZeroTier 官方流程编写，以下项需要实机
+回写（路线图 P1-1 验收：异网设备按向导 5 分钟内连通）：
+
+- [ ] Windows / macOS 服务器实机按 8.1–8.5 走通，异网（蜂窝）手机 5 分钟内连通。
+- [ ] 真机扫码：iPhone 扫远程访问页二维码 → A1 填入 → 预检 → 配对成功。
+- [ ] 证书 SAN 增补魔术域名后，已信任根证书的设备无需重做两步信任。
+- [ ] ZeroTier 备选在至少一台真机上走通 8.6 全步骤。
+
+## 9. 当前未覆盖（整体）
 
 - 上传下载内容传输、分块续传、双向同步、版本清理、回收站：只有接口骨架。
 - 配额与存储告警：MVP 不设配额（第 134 行），磁盘写满时任务失败并给可读错误。
