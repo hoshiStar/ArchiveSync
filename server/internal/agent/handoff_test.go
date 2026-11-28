@@ -675,6 +675,42 @@ func TestHandoffNotifyDedup(t *testing.T) {
 	}
 }
 
+// TestSyncFileRedetectKeepsNotifyDedup 走完整重检测路径：pending 已存在且提示过，
+// 本轮 once 再次撞到同一远端版本时不得重复提示——修复前冲突处理每轮用全新
+// PendingConflict 覆盖 pending，LastNotifiedAt 归零导致 24 小时去重失效。
+func TestSyncFileRedetectKeepsNotifyDedup(t *testing.T) {
+	hs := newHandoffServer(t)
+	hs.uploadDevice = "dev_B"
+	hs.setState(verA1, "dev_A", contentA, timeA)
+	dir, st := handoffStateDir(t, "dev_B")
+	base := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
+	prev := base.Add(-2 * time.Hour)
+	rec := st.Target("er")
+	rec.Pending = map[string]PendingConflict{
+		"ER0000.sl2": {
+			ObjectID: "obj_1", RemoteVersionID: verA1, RemoteDevice: "dev_A",
+			DetectedAt: NowMillis(prev), LastNotifiedAt: NowMillis(prev),
+		},
+	}
+	st.PutTarget("er", *rec)
+	var buf bytes.Buffer
+	s := handoffSyncer(t, hs, st, &buf)
+	s.now = func() time.Time { return base }
+	path := handoffLocalFile(t, dir)
+	target := Target{ID: "er", RemoteFolderID: "f1", RemoteLogicalPath: "/GameSaves/ER/ER0000.sl2", Mode: ModeSingleFile, ConflictPolicy: PolicyHandoff}
+
+	out := s.SyncFile(context.Background(), target, "ER0000.sl2", path)
+	if out.Action != "handoff" {
+		t.Fatalf("Action = %s，期望 handoff", out.Action)
+	}
+	if got := strings.Count(buf.String(), "接力："); got != 0 {
+		t.Errorf("同一接力 24h 内不应重复提示，实际提示 %d 次（日志 %q）", got, buf.String())
+	}
+	if got := st.Target("er").Pending["ER0000.sl2"].LastNotifiedAt; got != NowMillis(prev) {
+		t.Errorf("LastNotifiedAt 被抹掉: got %d, want %d", got, NowMillis(prev))
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 6. changelog 拉取与游标。
 // ---------------------------------------------------------------------------

@@ -417,6 +417,13 @@ func (s *Syncer) gradeConflict(ctx context.Context, t Target, rel string, meta O
 			break
 		}
 	}
+	// 重新检测到同一远端版本时不抹掉上一轮的提示去重时间戳：pending 每轮
+	// 都会重写，若全量覆盖，LastNotifiedAt 归零会让 24 小时去重（第 6 条）
+	// 失效、每轮 once 重复提示。远端版本变化视为新接力，提示时间重置。
+	lastNotified := int64(0)
+	if prev, ok := s.state.Target(t.ID).Pending[rel]; ok && prev.RemoteVersionID == meta.CurrentVersionID {
+		lastNotified = prev.LastNotifiedAt
+	}
 	s.state.SetPending(t.ID, rel, PendingConflict{
 		ObjectID:        meta.ID,
 		RemoteVersionID: meta.CurrentVersionID,
@@ -424,6 +431,7 @@ func (s *Syncer) gradeConflict(ctx context.Context, t Target, rel string, meta O
 		RemoteSize:      meta.Size,
 		RemoteCreatedAt: createdAt,
 		DetectedAt:      NowMillis(s.now()),
+		LastNotifiedAt:  lastNotified,
 	})
 	if err := s.state.Save(); err != nil {
 		s.log.Printf("[%s] 警告：接力 pending 写盘失败，重启后需重新发现: %v", t.ID, err)
