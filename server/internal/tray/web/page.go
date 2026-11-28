@@ -80,7 +80,8 @@ td, th { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); 
       </select></div>
     <div class="row"><label>游戏运行时暂停的进程名（逗号分隔，如 eldenring.exe,Stardew Valley.exe）</label>
       <input type="text" id="pauseNames" placeholder="可选"></div>
-    <div class="row"><label><input type="checkbox" id="autostart"> 开机自动启动托盘（默认关闭）</label></div>
+    <div class="row"><label><input type="checkbox" id="autostart"> 开机自动启动托盘（默认关闭）</label>
+      <div id="autostartState" class="sub" style="margin:4px 0 0 24px;"></div></div>
     <button id="btnSubmit">开始备份</button>
     <div id="msg3" class="msg"></div>
   </div>
@@ -107,8 +108,27 @@ function loadState(){
       b.className = 'state ok';
     }
     b.classList.remove('hidden');
+    $('autostart').checked = !!d.autostart;
+    renderAutostart(d.autostart_status);
     renderCurrent(d);
   });
+}
+
+// renderAutostart 回显开机自启的系统注册状态：已注册 / 未注册 / 失败原因。
+// 服务端未注入同步器（autostart_status 缺失）时不显示。
+function renderAutostart(st){
+  var el = $('autostartState');
+  if (!st) { el.textContent = ''; return; }
+  if (!st.supported) { el.textContent = '当前平台不支持开机自启。'; return; }
+  var text;
+  if (st.error) {
+    text = '注册失败：' + st.error + '（只影响开机自启，不影响托盘与备份）';
+  } else if (st.registered) {
+    text = '已注册：登录系统后会自动启动托盘。';
+  } else {
+    text = '未注册：需要手动打开托盘。';
+  }
+  el.textContent = text;
 }
 
 function renderCurrent(d){
@@ -210,6 +230,7 @@ $('btnSubmit').onclick = function(){
     btn.disabled = false;
     if (d.ok) {
       setMsg('msg3', '完成！配置已写入。托盘会在下一轮自动开始备份；可以关闭此页面。', true);
+      renderAutostart(d.autostart_status);
       loadState();
     } else {
       setMsg('msg3', d.message || '提交失败。', false);

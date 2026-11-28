@@ -176,7 +176,7 @@ func TestSubmitSuccessToEnd(t *testing.T) {
 		Token:      "tok-123",
 		Candidates: []discover.Candidate{cand("Game", dir)},
 	}
-	cfg, err := Submit(t.Context(), cfgPath, fk, req)
+	cfg, _, err := Submit(t.Context(), cfgPath, fk, req)
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestSubmitSuccessToEnd(t *testing.T) {
 
 	// 重复提交：同路径复用同一 folder ID（服务端同 ID 幂等）。
 	fk2 := &fakeFolders{}
-	cfg2, err := Submit(t.Context(), cfgPath, fk2, req)
+	cfg2, _, err := Submit(t.Context(), cfgPath, fk2, req)
 	if err != nil {
 		t.Fatalf("重复 Submit: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestSubmitFolderPutFailureNoWrite(t *testing.T) {
 	dir := makeSaveDir(t, "game")
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	fk := &fakeFolders{errOnID: "*"}
-	_, err := Submit(t.Context(), cfgPath, fk, SubmitRequest{
+	_, _, err := Submit(t.Context(), cfgPath, fk, SubmitRequest{
 		BaseURL: "https://x", Token: "t",
 		Candidates: []discover.Candidate{cand("Game", dir)},
 	})
@@ -240,7 +240,7 @@ func TestSubmitFolderPutFailureNoWrite(t *testing.T) {
 func TestSubmitInvalidPathNoWrite(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	fk := &fakeFolders{}
-	_, err := Submit(t.Context(), cfgPath, fk, SubmitRequest{
+	_, _, err := Submit(t.Context(), cfgPath, fk, SubmitRequest{
 		BaseURL: "https://x", Token: "t",
 		Candidates: []discover.Candidate{cand("Ghost", filepath.Join(t.TempDir(), "nope"))},
 	})
@@ -263,7 +263,7 @@ func TestSubmitRepairsBrokenConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	fk := &fakeFolders{}
-	if _, err := Submit(t.Context(), cfgPath, fk, SubmitRequest{
+	if _, _, err := Submit(t.Context(), cfgPath, fk, SubmitRequest{
 		BaseURL: "https://x", Token: "t",
 		Candidates: []discover.Candidate{cand("Game", dir)},
 	}); err != nil {
@@ -279,7 +279,7 @@ func TestSubmitRequiresToken(t *testing.T) {
 	dir := makeSaveDir(t, "game")
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	fk := &fakeFolders{}
-	if _, err := Submit(t.Context(), cfgPath, fk, SubmitRequest{
+	if _, _, err := Submit(t.Context(), cfgPath, fk, SubmitRequest{
 		BaseURL:    "https://x",
 		Candidates: []discover.Candidate{cand("Game", dir)},
 	}); err == nil {
@@ -294,7 +294,7 @@ func TestSubmitRequiresToken(t *testing.T) {
 func TestSubmitNoTargets(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	fk := &fakeFolders{}
-	if _, err := Submit(t.Context(), cfgPath, fk, SubmitRequest{BaseURL: "https://x", Token: "t"}); err == nil {
+	if _, _, err := Submit(t.Context(), cfgPath, fk, SubmitRequest{BaseURL: "https://x", Token: "t"}); err == nil {
 		t.Fatal("零目标应拒绝")
 	}
 }
