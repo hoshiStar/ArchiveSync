@@ -257,9 +257,7 @@ func TestListSteamUserdataAccounts(t *testing.T) {
 	userdata := tmp + "/userdata"
 	mkdirs(t, tmp, "userdata/12345678", "userdata/87654321")
 	writeFile(t, userdata+"/12345678/keep", "x") // 普通文件不是账号目录
-	if err := symlink(userdata, userdata+"/loop"); err != nil {
-		t.Fatalf("创建符号链接失败: %v", err)
-	}
+	symlinkForTest(t, userdata, userdata+"/loop")
 
 	got := listAccounts(userdata)
 	want := []string{"12345678", "87654321"}

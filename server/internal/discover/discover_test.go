@@ -95,12 +95,13 @@ func TestScanSixGamesAllHit(t *testing.T) {
 		path  string
 		pause string
 	}{
-		"elden-ring":     {path: appdata + "/EldenRing", pause: "eldenring.exe"},
-		"stardew-valley": {path: appdata + "/StardewValley/Saves", pause: "Stardew Valley.exe"},
-		"baldurs-gate-3": {path: localappdata + "/Larian Studios/Baldur's Gate 3/PlayerProfiles/Public/Savegames", pause: "bg3.exe"},
-		"cyberpunk-2077": {path: savedgames + "/CD Projekt Red/Cyberpunk 2077", pause: "Cyberpunk2077.exe"},
-		"hollow-knight":  {path: locallow + "/Team Cherry/Hollow Knight", pause: "hollow_knight.exe"},
-		"the-witcher-3":  {path: documents + "/The Witcher 3", pause: "witcher3.exe"},
+		// 期望值用 filepath.Join 构造：扫描器返回平台原生分隔符的路径。
+		"elden-ring":     {path: filepath.Join(appdata, "EldenRing"), pause: "eldenring.exe"},
+		"stardew-valley": {path: filepath.Join(appdata, "StardewValley", "Saves"), pause: "Stardew Valley.exe"},
+		"baldurs-gate-3": {path: filepath.Join(localappdata, "Larian Studios", "Baldur's Gate 3", "PlayerProfiles", "Public", "Savegames"), pause: "bg3.exe"},
+		"cyberpunk-2077": {path: filepath.Join(savedgames, "CD Projekt Red", "Cyberpunk 2077"), pause: "Cyberpunk2077.exe"},
+		"hollow-knight":  {path: filepath.Join(locallow, "Team Cherry", "Hollow Knight"), pause: "hollow_knight.exe"},
+		"the-witcher-3":  {path: filepath.Join(documents, "The Witcher 3"), pause: "witcher3.exe"},
 	}
 	if len(byID) != len(want) {
 		t.Fatalf("候选数 = %d, want %d: %v", len(byID), len(want), got)
@@ -320,9 +321,7 @@ func TestScanSteamUserdataSkipsSymlinkLoop(t *testing.T) {
 	writeFile(t, userdata+"/12345678/413150/remote/Farm_1234", "save")
 
 	// 符号链接环：loop → userdata 自己。
-	if err := symlink(userdata, filepath.Join(userdata, "loop")); err != nil {
-		t.Fatalf("创建符号链接失败: %v", err)
-	}
+	symlinkForTest(t, userdata, filepath.Join(userdata, "loop"))
 
 	got, err := Scan(Options{
 		Platform: PlatformDarwin,
