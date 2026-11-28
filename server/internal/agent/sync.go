@@ -63,6 +63,12 @@ type Syncer struct {
 	exitPullDue bool
 	// lastPullAt 上次 changelog 拉取时刻（5 分钟预取的节流锚点）。
 	lastPullAt time.Time
+
+	// P1-2.2 指令执行器：cmdEvents 接收执行协程的回执（Run 主循环消费），
+	// cmdExec 记录正在执行的指令（同一时刻最多一条；仅主循环协程读写）。
+	// 执行协程不碰 state，state 的读写只发生在主循环，避免数据竞争。
+	cmdEvents chan commandEvent
+	cmdExec   *runningCommand
 }
 
 // NewSyncer 创建同步器。
@@ -79,6 +85,7 @@ func NewSyncer(cfg *Config, client *Client, state *State, logger *log.Logger) *S
 		now:              time.Now,
 		gameProcessCheck: anyProcessRunning,
 		gameRunning:      map[string][]string{},
+		cmdEvents:        make(chan commandEvent, 8),
 	}
 }
 

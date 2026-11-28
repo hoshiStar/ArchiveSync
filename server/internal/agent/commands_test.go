@@ -18,16 +18,21 @@ package agent
 //     （契约 4.5.6 至少一次语义），游标始终不越过未终态指令。
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -248,5 +253,760 @@ func TestStateCommandsSeqOldFileDefaultsZero(t *testing.T) {
 	}
 	if st.ChangelogSeq != 7 {
 		t.Fatalf("旧 state 的 changelog_seq = %d，期望 7（其他字段不受影响）", st.ChangelogSeq)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 指令桩服务端：契约 §4.5 的最小实现（对象 / 版本 / 回滚 / 下载沿用
+// handoffServer 的形状；指令状态机按 4.5.2 / 4.5.6 实现到本卡测试需要的程度）
+// ---------------------------------------------------------------------------
+
+const (
+	cmdObjID  = "obj_1"
+	cmdFolder = "f1"
+	cmdPath   = "/GameSaves/ER/ER0000.sl2"
+	cmdFile   = "ER0000.sl2"
+
+	saveV1 = "save v1 content" // ver_B1：指令要恢复到的目标版本
+	saveV2 = "save v2 content" // ver_B2：当前版本（B 机本地内容）
+)
+
+type stubVersion struct {
+	id      string
+	hash    string
+	size    int64
+	device  string
+	created string
+	content []byte
+}
+
+// stubCommand 复用 agent.DeviceCommand 作为存储与 JSON 视图（omitempty 语义同）。
+type stubCommand struct {
+	view DeviceCommand
+}
+
+type commandServer struct {
+	mu  sync.Mutex
+	srv *httptest.Server
+
+	// 桩时钟：租约测试用 advance 推进；其余用真实时刻。
+	base   time.Time
+	offset time.Duration
+
+	uploadDevice string // complete 时版本行记录的上传设备（模拟另一台机器）
+	versions     map[string]stubVersion
+	current      string
+
+	commands map[string]*stubCommand
+	nextSeq  int64
+
+	rollbackErr string        // 注入：rollback 返回该错误码（HTTP 404）
+	contentBody []byte        // 注入：content 端点返回该内容（哈希不一致场景）
+	acceptGate  chan struct{} // 非 nil：accept 阻塞直到关闭（幂等测试）
+
+	completeErrStatus int // 注入：complete 返回该状态码（回执丢失场景）
+
+	accepts   int
+	rollbacks int
+	completes int
+	fails     map[string]int
+	downloads int
+	pulls     []string
+}
+
+func newCommandServer(t *testing.T) *commandServer {
+	t.Helper()
+	cs := &commandServer{
+		base:     time.Date(2026, 11, 28, 15, 0, 0, 0, time.UTC),
+		versions: map[string]stubVersion{},
+		commands: map[string]*stubCommand{},
+		fails:    map[string]int{},
+	}
+	mux := http.NewServeMux()
+
+	// POST /api/v1/commands：发起指令（4.5.3）。source 不在请求体里（取令牌），
+	// 桩用固定值 dev_phone 代表发起方。
+	mux.HandleFunc("POST /api/v1/commands", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			TargetDeviceID string         `json:"target_device_id"`
+			Type           string         `json:"type"`
+			Payload        CommandPayload `json:"payload"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.TargetDeviceID == "" ||
+			body.Type != "restore_request" || body.Payload.ObjectID == "" || body.Payload.VersionID == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_payload","message":"bad payload"}`))
+			return
+		}
+		cs.mu.Lock()
+		cs.nextSeq++
+		now := cs.now()
+		cmd := stubCommand{view: DeviceCommand{
+			Seq:            cs.nextSeq,
+			ID:             fmt.Sprintf("cmd_%024x", cs.nextSeq),
+			SourceDeviceID: "dev_phone",
+			TargetDeviceID: body.TargetDeviceID,
+			Type:           body.Type,
+			Status:         "queued",
+			Payload:        body.Payload,
+			CreatedAt:      now.UTC().Format(time.RFC3339),
+			ExpiresAt:      now.Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		}}
+		cs.commands[cmd.view.ID] = &cmd
+		cs.mu.Unlock()
+		writeCommandView(w, http.StatusOK, cmd.view)
+	})
+
+	// GET /api/v1/commands?role=&since=：按角色游标拉取（4.5.4）。
+	mux.HandleFunc("GET /api/v1/commands", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		role := q.Get("role")
+		if role != "target" && role != "source" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_request","message":"role"}`))
+			return
+		}
+		var since int64
+		fmt.Sscanf(q.Get("since"), "%d", &since)
+		cs.mu.Lock()
+		cs.pulls = append(cs.pulls, role+"@"+q.Get("since"))
+		now := cs.now()
+		// 惰性过期：拉取时把已过 expires_at 的 queued 置 expired（4.5.2）。
+		for _, c := range cs.commands {
+			if c.view.Status == "queued" {
+				if exp, err := time.Parse(time.RFC3339, c.view.ExpiresAt); err == nil && exp.Before(now) {
+					c.view.Status = "expired"
+					c.view.FinishedAt = now.UTC().Format(time.RFC3339)
+				}
+			}
+		}
+		out := struct {
+			Since     int64           `json:"since"`
+			LatestSeq int64           `json:"latest_seq"`
+			Limit     int             `json:"limit"`
+			Commands  []DeviceCommand `json:"commands"`
+		}{Since: since, Limit: 100, Commands: []DeviceCommand{}}
+		ids := make([]string, 0, len(cs.commands))
+		for id, c := range cs.commands {
+			own := (role == "target" && c.view.TargetDeviceID == "dev_B") ||
+				(role == "source" && c.view.SourceDeviceID == "dev_phone")
+			if own && c.view.Seq > since {
+				out.Commands = append(out.Commands, c.view)
+			}
+			if own {
+				ids = append(ids, id)
+			}
+		}
+		for _, id := range ids {
+			if c := cs.commands[id]; (role == "target" && c.view.TargetDeviceID == "dev_B") ||
+				(role == "source" && c.view.SourceDeviceID == "dev_phone") {
+				if c.view.Seq > out.LatestSeq {
+					out.LatestSeq = c.view.Seq
+				}
+			}
+		}
+		cs.mu.Unlock()
+		sortCommandViews(out.Commands)
+		writeJSONRaw(w, mustJSON(out))
+	})
+
+	// GET /api/v1/commands/{id}：详情（测试断言用）。
+	mux.HandleFunc("GET /api/v1/commands/{id}", func(w http.ResponseWriter, r *http.Request) {
+		cs.mu.Lock()
+		c := cs.commands[r.PathValue("id")]
+		cs.mu.Unlock()
+		if c == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not_found","message":"no command"}`))
+			return
+		}
+		writeCommandView(w, http.StatusOK, c.view)
+	})
+
+	// POST /api/v1/commands/{id}/accept（4.5.6）：queued → running，租约内幂等。
+	mux.HandleFunc("POST /api/v1/commands/{id}/accept", func(w http.ResponseWriter, r *http.Request) {
+		if cs.acceptGate != nil {
+			<-cs.acceptGate
+		}
+		cs.mu.Lock()
+		defer cs.mu.Unlock()
+		cs.accepts++
+		c := cs.commands[r.PathValue("id")]
+		if c == nil {
+			writeCommandError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		now := cs.now()
+		switch c.view.Status {
+		case "queued":
+			c.view.Status = "running"
+			c.view.AcceptedAt = now.UTC().Format(time.RFC3339)
+		case "running":
+			acc, _ := time.Parse(time.RFC3339, c.view.AcceptedAt)
+			if now.Sub(acc) >= 10*time.Minute {
+				// 租约超时：重新接手，刷新 accepted_at（至少一次语义）。
+				c.view.AcceptedAt = now.UTC().Format(time.RFC3339)
+			}
+			// 租约内：幂等返回当前视图，不刷新。
+		default:
+			writeCommandError(w, http.StatusConflict, "command_not_actionable")
+			return
+		}
+		writeCommandView(w, http.StatusOK, c.view)
+	})
+
+	// POST /api/v1/commands/{id}/complete（4.5.7）。
+	mux.HandleFunc("POST /api/v1/commands/{id}/complete", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Result CommandResult `json:"result"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		cs.mu.Lock()
+		defer cs.mu.Unlock()
+		if cs.completeErrStatus != 0 {
+			writeCommandError(w, cs.completeErrStatus, "internal")
+			return
+		}
+		c := cs.commands[r.PathValue("id")]
+		if c == nil {
+			writeCommandError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		if c.view.Status != "running" {
+			writeCommandError(w, http.StatusConflict, "command_not_actionable")
+			return
+		}
+		cs.completes++
+		c.view.Status = "done"
+		c.view.Result = &body.Result
+		c.view.FinishedAt = cs.now().UTC().Format(time.RFC3339)
+		writeCommandView(w, http.StatusOK, c.view)
+	})
+
+	// POST /api/v1/commands/{id}/fail（4.5.8）：error_code 枚举校验同服务端。
+	mux.HandleFunc("POST /api/v1/commands/{id}/fail", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ErrorCode string `json:"error_code"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		cs.mu.Lock()
+		defer cs.mu.Unlock()
+		c := cs.commands[r.PathValue("id")]
+		if c == nil {
+			writeCommandError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		if c.view.Status != "running" {
+			writeCommandError(w, http.StatusConflict, "command_not_actionable")
+			return
+		}
+		switch body.ErrorCode {
+		case "game_running", "file_locked", "disk_full", "download_failed", "version_pruned", "unknown":
+		default:
+			writeCommandError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		cs.fails[body.ErrorCode]++
+		c.view.Status = "failed"
+		c.view.ErrorCode = body.ErrorCode
+		c.view.FinishedAt = cs.now().UTC().Format(time.RFC3339)
+		writeCommandView(w, http.StatusOK, c.view)
+	})
+
+	// POST /api/v1/commands/{id}/cancel（4.5.9）：仅 queued 可取消。
+	mux.HandleFunc("POST /api/v1/commands/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		cs.mu.Lock()
+		defer cs.mu.Unlock()
+		c := cs.commands[r.PathValue("id")]
+		if c == nil {
+			writeCommandError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		if c.view.Status != "queued" {
+			writeCommandError(w, http.StatusConflict, "command_not_actionable")
+			return
+		}
+		c.view.Status = "canceled"
+		c.view.FinishedAt = cs.now().UTC().Format(time.RFC3339)
+		writeCommandView(w, http.StatusOK, c.view)
+	})
+
+	// POST /api/v1/objects/obj_1/rollback（4.4.2）：previous_version_id 回显。
+	mux.HandleFunc("POST /api/v1/objects/"+cmdObjID+"/rollback", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			VersionID string `json:"version_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		cs.mu.Lock()
+		defer cs.mu.Unlock()
+		cs.rollbacks++
+		if cs.rollbackErr != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"error":%q,"message":"rollback injected"}`, cs.rollbackErr)))
+			return
+		}
+		if _, ok := cs.versions[body.VersionID]; !ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"version_pruned","message":"gone"}`))
+			return
+		}
+		previous := cs.current
+		cs.current = body.VersionID
+		writeJSONRaw(w, fmt.Sprintf(`{"object":%s,"previous_version_id":%q}`, cs.objectJSONLocked(), previous))
+	})
+
+	// GET /api/v1/objects/obj_1：对象元数据。
+	mux.HandleFunc("GET /api/v1/objects/"+cmdObjID, func(w http.ResponseWriter, r *http.Request) {
+		cs.mu.Lock()
+		defer cs.mu.Unlock()
+		writeJSONRaw(w, fmt.Sprintf(`{"object":%s}`, cs.objectJSONLocked()))
+	})
+
+	// GET /api/v1/objects/obj_1/versions：版本列表（含 is_current）。
+	mux.HandleFunc("GET /api/v1/objects/"+cmdObjID+"/versions", func(w http.ResponseWriter, r *http.Request) {
+		cs.mu.Lock()
+		defer cs.mu.Unlock()
+		var rows []string
+		for _, v := range cs.sortedVersionsLocked() {
+			rows = append(rows, fmt.Sprintf(`{"id":%q,"size":%d,"content_hash":%q,"device_id":%q,"created_at":%q,"is_current":%t}`,
+				v.id, v.size, v.hash, v.device, v.created, v.id == cs.current))
+		}
+		writeJSONRaw(w, fmt.Sprintf(`{"object_id":%q,"current_version_id":%q,"retained_limit":5,"versions":[%s]}`,
+			cmdObjID, cs.current, strings.Join(rows, ",")))
+	})
+
+	// GET /api/v1/objects/obj_1/content：当前版本内容。
+	mux.HandleFunc("GET /api/v1/objects/"+cmdObjID+"/content", func(w http.ResponseWriter, r *http.Request) {
+		cs.mu.Lock()
+		body := cs.contentBody
+		if body == nil {
+			body = cs.versions[cs.current].content
+		}
+		cs.downloads++
+		cs.mu.Unlock()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(body)
+	})
+
+	// 上传三步（模拟另一台机器 A 上传新版本，双 state 用）。
+	mux.HandleFunc("POST /api/v1/uploads", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONRaw(w, `{"upload_id":"up1","object_id":"obj_1","chunk_size":8388608,"byte_offset":0,"total_size":0,"created":true}`)
+	})
+	mux.HandleFunc("/api/v1/uploads/up1", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			writeJSONRaw(w, `{"upload_id":"up1","byte_offset":1,"total_size":1,"chunk_size":8388608}`)
+			return
+		}
+		// POST .../complete：A 的新版本成为 current。
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		hash, _ := body["content_hash"].(string)
+		size, _ := body["size"].(float64)
+		cs.mu.Lock()
+		defer cs.mu.Unlock()
+		cs.completes++
+		verID := fmt.Sprintf("ver_A%d", cs.completes)
+		cs.versions[verID] = stubVersion{id: verID, hash: hash, size: int64(size), device: cs.uploadDevice,
+			created: cs.now().UTC().Format(time.RFC3339), content: []byte{}}
+		cs.current = verID
+		writeJSONRaw(w, fmt.Sprintf(`{"object":{"id":%q,"folder_id":%q,"logical_path":%q,"name":%q,"current_version_id":%q,"size":%d,"content_hash":%q},"version":{"id":%q,"size":%d,"content_hash":%q,"device_id":%q,"created_at":%q,"is_current":true},"created":true}`,
+			cmdObjID, cmdFolder, cmdPath, cmdFile, verID, int64(size), hash, verID, int64(size), hash, cs.uploadDevice, cs.versions[verID].created))
+	})
+
+	// PUT /api/v1/folders/{id}：Run 主循环启动轮的 EnsureFolder 用。
+	mux.HandleFunc("/api/v1/folders/"+cmdFolder, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_, _ = w.Write([]byte(`{"error":"method_not_allowed","message":"method"}`))
+			return
+		}
+		writeJSONRaw(w, fmt.Sprintf(`{"folder":{"id":%q,"logical_path":%q,"name":"ER","sync_mode":"sync","version_retention":"tiered","conflict_policy":"handoff"},"created":true}`, cmdFolder, cmdPath))
+	})
+
+	cs.srv = httptest.NewServer(mux)
+	t.Cleanup(cs.srv.Close)
+	return cs
+}
+
+// now 返回桩当前时刻（base + offset，offset 由 advance 推进）。
+func (cs *commandServer) now() time.Time { return cs.base.Add(cs.offset) }
+
+// advance 推进桩时钟（租约测试用）。
+func (cs *commandServer) advance(d time.Duration) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.offset += d
+}
+
+// addVersion 预置一个版本（不经上传路径，测试布置用）。
+func (cs *commandServer) addVersion(id, device, content string) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.versions[id] = stubVersion{
+		id: id, hash: hashFileHex(content), size: int64(len(content)), device: device,
+		created: cs.now().UTC().Format(time.RFC3339), content: []byte(content),
+	}
+}
+
+// sortedVersionsLocked 按 id 排序输出（versions map 遍历序不稳定）。
+func (cs *commandServer) sortedVersionsLocked() []stubVersion {
+	out := make([]stubVersion, 0, len(cs.versions))
+	for _, v := range cs.versions {
+		out = append(out, v)
+	}
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j].id < out[j-1].id; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
+// objectJSONLocked 构造对象视图（调用方须持锁）。
+func (cs *commandServer) objectJSONLocked() string {
+	v := cs.versions[cs.current]
+	return fmt.Sprintf(`{"id":%q,"folder_id":%q,"logical_path":%q,"name":%q,"current_version_id":%q,"current_version_device_id":%q,"size":%d,"content_hash":%q}`,
+		cmdObjID, cmdFolder, cmdPath, cmdFile, cs.current, v.device, v.size, v.hash)
+}
+
+// versionHash 返回指定版本的哈希（本地断言用）。
+func (cs *commandServer) versionHash(t *testing.T, id string) string {
+	t.Helper()
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	v, ok := cs.versions[id]
+	if !ok {
+		t.Fatalf("桩上没有版本 %s", id)
+	}
+	return v.hash
+}
+
+func writeCommandView(w http.ResponseWriter, status int, view DeviceCommand) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(view)
+}
+
+func writeCommandError(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(fmt.Sprintf(`{"error":%q,"message":"stub"}`, code)))
+}
+
+func sortCommandViews(cmds []DeviceCommand) {
+	for i := 1; i < len(cmds); i++ {
+		for j := i; j > 0 && cmds[j].Seq < cmds[j-1].Seq; j-- {
+			cmds[j], cmds[j-1] = cmds[j-1], cmds[j]
+		}
+	}
+}
+
+func mustJSON(v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
+// --- 桩的测试侧动作（走真实 HTTP，保持与客户端同一条链路）---
+
+func (cs *commandServer) createCommand(t *testing.T, source, target, objectID, versionID string) DeviceCommand {
+	t.Helper()
+	body := map[string]any{
+		"target_device_id": target,
+		"type":             "restore_request",
+		"payload":          map[string]string{"object_id": objectID, "version_id": versionID},
+	}
+	resp, err := http.Post(cs.srv.URL+"/api/v1/commands", "application/json", strings.NewReader(mustJSON(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var view DeviceCommand
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if view.ID == "" || view.Status != "queued" {
+		t.Fatalf("发起指令结果异常: %+v", view)
+	}
+	return view
+}
+
+func (cs *commandServer) cancelCommand(t *testing.T, id string) {
+	t.Helper()
+	resp, err := http.Post(cs.srv.URL+"/api/v1/commands/"+id+"/cancel", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("取消指令失败: HTTP %d", resp.StatusCode)
+	}
+}
+
+// commandView 读单条指令视图（断言状态 / result / error_code）。
+func (cs *commandServer) commandView(t *testing.T, id string) DeviceCommand {
+	t.Helper()
+	resp, err := http.Get(cs.srv.URL + "/api/v1/commands/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var view DeviceCommand
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
+
+func (cs *commandServer) acceptCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.accepts
+}
+
+func (cs *commandServer) rollbackCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.rollbacks
+}
+
+func (cs *commandServer) completeCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.completes
+}
+
+func (cs *commandServer) failCount(code string) int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.fails[code]
+}
+
+// ---------------------------------------------------------------------------
+// 执行器测试（提交 3）：单条指令的执行与回执，同步驱动
+// ---------------------------------------------------------------------------
+
+// commandFixture 建好 B 机环境：桩服务端、B 的 state（obj_1 → ver_B2）与
+// 本地文件（v2 内容）。
+type commandFixture struct {
+	cs     *commandServer
+	s      *Syncer
+	target Target
+	path   string
+	buf    *bytes.Buffer
+}
+
+func newCommandFixture(t *testing.T) *commandFixture {
+	t.Helper()
+	cs := newCommandServer(t)
+	cs.addVersion("ver_B1", "dev_B", saveV1)
+	cs.addVersion("ver_B2", "dev_B", saveV2)
+	cs.mu.Lock()
+	cs.current = "ver_B2"
+	cs.mu.Unlock()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, cmdFile)
+	if err := os.WriteFile(path, []byte(saveV2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadState(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := st.Target("er")
+	rec.Files[cmdFile] = FileRecord{ObjectID: cmdObjID, VersionID: "ver_B2", Hash: hashFileHex(saveV2), Size: int64(len(saveV2))}
+	st.PutTarget("er", *rec)
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{}
+	cfg.Targets = []Target{{
+		ID:                "er",
+		LocalPath:         path,
+		RemoteFolderID:    cmdFolder,
+		RemoteLogicalPath: cmdPath,
+		Mode:              ModeSingleFile,
+		ConflictPolicy:    PolicyHandoff,
+		PauseWhenRunning:  []string{"game.exe"},
+	}}
+	buf := &bytes.Buffer{}
+	s := NewSyncer(cfg, NewClient(cs.srv.URL, "tok"), st, log.New(buf, "", 0))
+	return &commandFixture{cs: cs, s: s, target: cfg.Targets[0], path: path, buf: buf}
+}
+
+// runCommand 同步驱动一次指令执行：启动执行协程并等回执事件，交给主循环处理。
+func runCommand(t *testing.T, f *commandFixture, cmd DeviceCommand) commandEvent {
+	t.Helper()
+	go f.s.executeCommand(context.Background(), cmd, f.target, cmdFile)
+	select {
+	case ev := <-f.s.cmdEvents:
+		f.s.handleCommandEvent(ev)
+		return ev
+	case <-time.After(5 * time.Second):
+		t.Fatal("执行协程未在 5 秒内回执事件")
+		return commandEvent{}
+	}
+}
+
+func TestExecuteCommandEndToEnd(t *testing.T) {
+	f := newCommandFixture(t)
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+
+	ev := runCommand(t, f, cmd)
+	if !ev.OK {
+		t.Fatalf("应执行成功，实际 %+v（code=%s summary=%s）", ev, ev.Code, ev.Summary)
+	}
+	if ev.TargetID != "er" || ev.VersionID != "ver_B1" || ev.ObjectID != cmdObjID {
+		t.Fatalf("回执事件字段错误: %+v", ev)
+	}
+
+	// 本地文件哈希 == 目标版本哈希。
+	raw, err := os.ReadFile(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != saveV1 {
+		t.Fatalf("本地文件内容 = %q，期望目标版本内容 %q", raw, saveV1)
+	}
+	if h, _, err := hashFile(f.path); err != nil || h != f.cs.versionHash(t, "ver_B1") {
+		t.Fatalf("本地哈希 = %s（err=%v），期望 %s", h, err, f.cs.versionHash(t, "ver_B1"))
+	}
+
+	// 本地状态对齐到 ver_B1，否则下轮会把恢复后的内容再传一遍。
+	rec := f.s.state.Target("er").Files[cmdFile]
+	if rec.VersionID != "ver_B1" || rec.Hash != hashFileHex(saveV1) || rec.Size != int64(len(saveV1)) {
+		t.Fatalf("文件记录 = %+v，期望对齐到 ver_B1", rec)
+	}
+
+	// 回执链路：accept / rollback / complete 各一次，previous_version_id 是恢复前版本。
+	if f.cs.acceptCount() != 1 || f.cs.rollbackCount() != 1 || f.cs.completeCount() != 1 {
+		t.Fatalf("回执次数 accept=%d rollback=%d complete=%d，期望各 1",
+			f.cs.acceptCount(), f.cs.rollbackCount(), f.cs.completeCount())
+	}
+	view := f.cs.commandView(t, cmd.ID)
+	if view.Status != "done" || view.Result == nil || view.Result.PreviousVersionID != "ver_B2" {
+		t.Fatalf("指令终态 = %+v，期望 done 且 previous_version_id=ver_B2", view)
+	}
+}
+
+func TestExecuteCommandFailsWhenGameRunning(t *testing.T) {
+	f := newCommandFixture(t)
+	f.s.gameProcessCheck = func([]string) bool { return true }
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+
+	ev := runCommand(t, f, cmd)
+	if ev.OK || ev.Code != "game_running" {
+		t.Fatalf("应回执 game_running，实际 %+v", ev)
+	}
+	// 本地文件未动。
+	raw, _ := os.ReadFile(f.path)
+	if string(raw) != saveV2 {
+		t.Fatalf("本地文件被改动: %q", raw)
+	}
+	// 守卫在回滚之前：rollback / complete 都没发生。
+	if f.cs.rollbackCount() != 0 || f.cs.completeCount() != 0 || f.cs.failCount("game_running") != 1 {
+		t.Fatalf("回执次数 rollback=%d complete=%d fail(game_running)=%d",
+			f.cs.rollbackCount(), f.cs.completeCount(), f.cs.failCount("game_running"))
+	}
+	view := f.cs.commandView(t, cmd.ID)
+	if view.Status != "failed" || view.ErrorCode != "game_running" {
+		t.Fatalf("指令终态 = %+v，期望 failed/game_running", view)
+	}
+}
+
+func TestExecuteCommandRollbackFailure(t *testing.T) {
+	f := newCommandFixture(t)
+	f.cs.mu.Lock()
+	f.cs.rollbackErr = "version_pruned"
+	f.cs.mu.Unlock()
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+
+	ev := runCommand(t, f, cmd)
+	if ev.OK || ev.Code != "version_pruned" {
+		t.Fatalf("应回执 version_pruned，实际 %+v", ev)
+	}
+	raw, _ := os.ReadFile(f.path)
+	if string(raw) != saveV2 {
+		t.Fatalf("本地文件被改动: %q", raw)
+	}
+	if f.cs.completeCount() != 0 || f.cs.failCount("version_pruned") != 1 {
+		t.Fatalf("回执次数 complete=%d fail=%d", f.cs.completeCount(), f.cs.failCount("version_pruned"))
+	}
+}
+
+func TestExecuteCommandHashMismatchKeepsLocalIntact(t *testing.T) {
+	f := newCommandFixture(t)
+	// 下载内容被篡改：先落临时文件校验，不过则本地保持原内容（原子性）。
+	f.cs.mu.Lock()
+	f.cs.contentBody = []byte("corrupted-download-body")
+	f.cs.mu.Unlock()
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+
+	ev := runCommand(t, f, cmd)
+	if ev.OK || ev.Code != "download_failed" {
+		t.Fatalf("应回执 download_failed，实际 %+v", ev)
+	}
+	raw, _ := os.ReadFile(f.path)
+	if string(raw) != saveV2 {
+		t.Fatalf("本地文件应保持原内容，实际 %q", raw)
+	}
+	rec := f.s.state.Target("er").Files[cmdFile]
+	if rec.VersionID != "ver_B2" {
+		t.Fatalf("文件记录应不变，实际 %+v", rec)
+	}
+	// 下载落盘的临时文件不应残留。
+	if _, err := os.Stat(f.path + ".archivesync-part"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("临时文件应清理干净: %v", err)
+	}
+	if f.cs.completeCount() != 0 || f.cs.failCount("download_failed") != 1 {
+		t.Fatalf("回执次数 complete=%d fail=%d", f.cs.completeCount(), f.cs.failCount("download_failed"))
+	}
+}
+
+func TestExecuteCommandAcceptConflictSkips(t *testing.T) {
+	f := newCommandFixture(t)
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+	f.cs.cancelCommand(t, cmd.ID) // 发起方在执行前取消
+
+	ev := runCommand(t, f, cmd)
+	if ev.OK || ev.Code != "" {
+		t.Fatalf("被取消的指令不应执行也不应回执失败，实际 %+v", ev)
+	}
+	if f.cs.rollbackCount() != 0 || f.cs.completeCount() != 0 {
+		t.Fatalf("取消后不应有任何执行动作")
+	}
+	if view := f.cs.commandView(t, cmd.ID); view.Status != "canceled" {
+		t.Fatalf("指令状态应保持 canceled，实际 %s", view.Status)
+	}
+}
+
+func TestExecuteCommandCompleteReceiptLostKeepsLocal(t *testing.T) {
+	// complete 回执丢失（服务端 500）：恢复本身已成功、本地已替换；
+	// 指令停在 running，由服务端租约超时后的重新接手兜底（至少一次）。
+	f := newCommandFixture(t)
+	f.cs.mu.Lock()
+	f.cs.completeErrStatus = http.StatusInternalServerError
+	f.cs.mu.Unlock()
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+
+	ev := runCommand(t, f, cmd)
+	if !ev.OK {
+		t.Fatalf("恢复本身应算成功，实际 %+v（%s）", ev, ev.Summary)
+	}
+	raw, _ := os.ReadFile(f.path)
+	if string(raw) != saveV1 {
+		t.Fatalf("本地文件应已替换: %q", raw)
+	}
+	if view := f.cs.commandView(t, cmd.ID); view.Status != "running" {
+		t.Fatalf("回执失败时指令应停在 running，实际 %s", view.Status)
 	}
 }
