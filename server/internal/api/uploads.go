@@ -68,6 +68,9 @@ type UploadCreateInput struct {
 	// 空串表示客户端没有基线，提交时不比对（保持旧客户端行为）。
 	// 非空时在提交那一刻与对象当前版本比对，相等才提交，否则报冲突。
 	BaseVersionID string
+	// CheckpointKind 可选的版本检查点标记（P2-A5）：仅空或 session_end，
+	// 其余 400——白名单不静默回落，仿 version_retention 先例。
+	CheckpointKind string
 }
 
 // UploadCreateResult 是开会话的返回。
@@ -144,6 +147,7 @@ func (u *uploadService) Create(ctx context.Context, userID string, in UploadCrea
 		IdempotencyKey: in.IdempotencyKey,
 		DeviceID:       in.DeviceID,
 		BaseVersionID:  in.BaseVersionID,
+		CheckpointKind: in.CheckpointKind,
 	})
 	if err != nil {
 		return UploadCreateResult{}, err
@@ -307,6 +311,9 @@ type uploadCreateRequest struct {
 	// BaseVersionID 是客户端改动所依据的版本 ID，可选。
 	// 留空表示客户端没有基线，服务端提交时不比对。
 	BaseVersionID string `json:"base_version_id"`
+	// CheckpointKind 可选的版本检查点标记（P2-A5）：仅空或 session_end，
+	// 其余 400——白名单不静默回落，仿 version_retention 先例。
+	CheckpointKind string `json:"checkpoint_kind"`
 }
 
 // uploadCreateResponse 是开会话的响应体。
@@ -334,7 +341,14 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 	var req uploadCreateRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidRequest,
-			"请求体必须是 JSON，可含 object_id、folder_id、logical_path、name、size、content_hash、idempotency_key、base_version_id 八个字段"))
+			"请求体必须是 JSON，可含 object_id、folder_id、logical_path、name、size、content_hash、idempotency_key、base_version_id、checkpoint_kind 九个字段"))
+		return
+	}
+	switch strings.TrimSpace(req.CheckpointKind) {
+	case "", metadata.CheckpointKindSessionEnd:
+	default:
+		writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidRequest,
+			"checkpoint_kind 仅接受空或 session_end"))
 		return
 	}
 
@@ -348,6 +362,7 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 		IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
 		DeviceID:       id.Device.ID,
 		BaseVersionID:  strings.TrimSpace(req.BaseVersionID),
+		CheckpointKind: strings.TrimSpace(req.CheckpointKind),
 	})
 	if err != nil {
 		writeUploadError(w, err, "上传会话")

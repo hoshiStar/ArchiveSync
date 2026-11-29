@@ -46,7 +46,7 @@ func TestSwitchBaseURLNoReupload(t *testing.T) {
 	// 第 1 轮：局域网地址，正常上传一次。
 	var buf bytes.Buffer
 	lan := NewSyncer(&Config{}, NewClient(lanSrv.srv.URL, "tok"), st, log.New(&buf, "", 0))
-	out := lan.SyncFile(context.Background(), target, "ER0000.sl2", path)
+	out := lan.SyncFile(context.Background(), target, "ER0000.sl2", path, false)
 	if out.Err != nil || out.Action != "uploaded" {
 		t.Fatalf("第 1 轮应 uploaded，实际 %+v", out)
 	}
@@ -57,7 +57,7 @@ func TestSwitchBaseURLNoReupload(t *testing.T) {
 	// 第 2 轮：换到「远程」服务端（另一个 base_url），同一份 state。
 	// 对应 OnConfigSaved 重载后的新同步循环。
 	remote := NewSyncer(&Config{}, NewClient(remoteSrv.srv.URL, "tok"), st, log.New(&buf, "", 0))
-	out2 := remote.SyncFile(context.Background(), target, "ER0000.sl2", path)
+	out2 := remote.SyncFile(context.Background(), target, "ER0000.sl2", path, false)
 	if out2.Err != nil {
 		t.Fatalf("第 2 轮不应报错: %v", out2.Err)
 	}

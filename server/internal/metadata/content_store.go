@@ -400,6 +400,20 @@ func (d *DB) ListFolders(ctx context.Context, userID string) ([]Folder, error) {
 //     而客户端对墓碑对象重新上传内容是最自然的「还原」动作
 //
 // 第三个返回值表示是否本次新建。
+// CheckpointKindSessionEnd 是「游戏退出后补传轮次」的版本检查点标记（P2-A5）。
+// 该 kind 由 agent 在补传轮次的上传里携带、随会话透传落库；pin/pre_restore 等
+// 其余 kind 由 rollback/pin 路径在版本行创建之后单独写，不经此处。
+const CheckpointKindSessionEnd = "session_end"
+
+// versionKindOrDefault 把空 kind 归一成版本行 DDL 默认 'recent'；非空原样返回。
+// 白名单（只放行空 / session_end）在 API 层与 StartUpload 各挡一次。
+func versionKindOrDefault(kind string) string {
+	if kind == "" {
+		return "recent"
+	}
+	return kind
+}
+
 func (d *DB) UpsertObject(ctx context.Context, userID string, in ObjectInput) (Object, ObjectVersion, bool, error) {
 	if strings.TrimSpace(userID) == "" {
 		return Object{}, ObjectVersion{}, false, fmt.Errorf("%w: 用户 ID 不能为空", ErrInvalidInput)

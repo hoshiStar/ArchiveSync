@@ -299,7 +299,7 @@ func TestSyncFileRetentionCapped(t *testing.T) {
 			s := newTestSyncer(t, cs, nil, &buf)
 			target := Target{ID: "er", RemoteFolderID: "f1", RemoteLogicalPath: "/GameSaves/ER/ER0000.sl2", Mode: ModeSingleFile}
 
-			out := s.SyncFile(context.Background(), target, "ER0000.sl2", path)
+			out := s.SyncFile(context.Background(), target, "ER0000.sl2", path, false)
 			if out.Err != nil {
 				t.Fatalf("retention_capped 不应报错，实际 %v", out.Err)
 			}

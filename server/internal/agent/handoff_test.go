@@ -332,7 +332,7 @@ func TestSyncFileConflictGradingByDeviceID(t *testing.T) {
 			hs, s, path := newCase(t, c.policy, c.serverDevice, c.ownDevice, c.stateDevice)
 			target := Target{ID: "er", RemoteFolderID: "f1", RemoteLogicalPath: "/GameSaves/ER/ER0000.sl2", Mode: ModeSingleFile, ConflictPolicy: c.policy}
 
-			out := s.SyncFile(context.Background(), target, "ER0000.sl2", path)
+			out := s.SyncFile(context.Background(), target, "ER0000.sl2", path, false)
 
 			if out.Action != c.wantAction {
 				t.Errorf("Action = %s，期望 %s（err=%v）", out.Action, c.wantAction, out.Err)
@@ -699,7 +699,7 @@ func TestSyncFileRedetectKeepsNotifyDedup(t *testing.T) {
 	path := handoffLocalFile(t, dir)
 	target := Target{ID: "er", RemoteFolderID: "f1", RemoteLogicalPath: "/GameSaves/ER/ER0000.sl2", Mode: ModeSingleFile, ConflictPolicy: PolicyHandoff}
 
-	out := s.SyncFile(context.Background(), target, "ER0000.sl2", path)
+	out := s.SyncFile(context.Background(), target, "ER0000.sl2", path, false)
 	if out.Action != "handoff" {
 		t.Fatalf("Action = %s，期望 handoff", out.Action)
 	}
@@ -864,7 +864,7 @@ func TestSameDeviceTenWritesNoPending(t *testing.T) {
 		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		out := s.SyncFile(context.Background(), target, "ER0000.sl2", path)
+		out := s.SyncFile(context.Background(), target, "ER0000.sl2", path, false)
 		if out.Action != "uploaded" {
 			t.Fatalf("第 %d 轮 Action = %s（err=%v），期望 uploaded", i+1, out.Action, out.Err)
 		}
