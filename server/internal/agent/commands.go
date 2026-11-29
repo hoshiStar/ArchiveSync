@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -104,6 +105,46 @@ func (s *Syncer) locateObject(objectID string) (Target, string, bool) {
 		}
 	}
 	return Target{}, "", false
+}
+
+// locateObjectViaServer 服务端反查回退：本机 state 没有对象记录时（新机被指恢复、
+// 换机续玩场景），按对象元数据的 folder_id 匹配已配置目标并推导 rel；推导不出
+// （对象不在任何目标前缀下）视为不可执行。上传侧同思路先例见 sync.go 的
+// adoptExistingObject（P0-4.1）。验收发现②（2026-11-29 实机联调）。
+func (s *Syncer) locateObjectViaServer(ctx context.Context, objectID string) (Target, string, bool) {
+	meta, err := s.client.GetObject(ctx, objectID)
+	if err != nil {
+		s.log.Printf("对象 %s 服务端反查失败: %v", shortObjectID(objectID), err)
+		return Target{}, "", false
+	}
+	for _, t := range s.cfg.Targets {
+		if t.RemoteFolderID != meta.FolderID {
+			continue
+		}
+		if t.NormalizedMode() == ModeSingleFile {
+			// 单文件目标：RemoteLogicalPath 即远端文件全路径；rel 与 state
+			// 记录同取文件名。
+			if meta.LogicalPath != t.RemoteLogicalPath {
+				continue
+			}
+			return t, filepath.Base(meta.LogicalPath), true
+		}
+		prefix := strings.TrimSuffix(t.RemoteLogicalPath, "/") + "/"
+		if !strings.HasPrefix(meta.LogicalPath, prefix) {
+			continue
+		}
+		if rel := strings.TrimPrefix(meta.LogicalPath, prefix); rel != "" {
+			return t, rel, true
+		}
+	}
+	return Target{}, "", false
+}
+
+func shortObjectID(id string) string {
+	if len(id) > 16 {
+		return id[:16]
+	}
+	return id
 }
 
 // executeCommand 执行一条恢复指令并逐段回执（时序见文件头注释）。
@@ -304,13 +345,28 @@ func (s *Syncer) pollCommands(ctx context.Context) {
 	if start == nil {
 		return
 	}
-	// 启动执行前先定位本地文件：定位不到（对象不是本机同步的，或状态丢失）
-	// 直接回执失败，不占执行位。
+	// 启动执行前先定位目标：本地 state 无记录时（新机被指恢复、换机续玩场景）
+	// 走服务端元数据反查回退；两者都失败则 accept 后再回执失败——契约没有
+	// queued → failed 迁移，未 accept 直发 fail 会被 409 command_not_actionable
+	// 拒绝、指令永久卡 queued 并每轮重复（验收发现②，2026-11-29 实机联调）。
 	t, rel, ok := s.locateObject(start.Payload.ObjectID)
 	if !ok {
+		t, rel, ok = s.locateObjectViaServer(ctx, start.Payload.ObjectID)
+	}
+	if !ok {
+		if _, err := s.client.AcceptCommand(ctx, start.ID); err != nil {
+			s.log.Printf("恢复指令 %s accept 失败，下一轮重试: %v", start.ID, err)
+			return
+		}
 		ev := commandEvent{CmdID: start.ID}
-		s.log.Printf("恢复指令在本机没有对应的同步记录，回执失败")
-		s.failCommandReceipt(ctx, start.ID, &ev, commandFailUnknown, "本机没有该存档的同步记录")
+		s.log.Printf("恢复指令的对象不属于本机任何已配置同步目标，回执失败")
+		s.failCommandReceipt(ctx, start.ID, &ev, commandFailUnknown, "本机没有该存档对应的同步目标")
+		// 事件投递给主循环（与 executeCommand 的 defer 同一口径）；本路径未占
+		// 执行位，handleCommandEvent 清理是幂等的。
+		select {
+		case s.cmdEvents <- ev:
+		case <-ctx.Done():
+		}
 		return
 	}
 	s.cmdExec = &runningCommand{id: start.ID, targetID: t.ID}
