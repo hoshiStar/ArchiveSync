@@ -24,6 +24,10 @@ struct ArchiveSyncApp: App {
                     // 注入 APIClient（SessionStore.wireUpAPIClient），
                     // 使后台同步与 UI 查询都走已配置的引擎。
                     SessionStore.wireUpAPIClient()
+                    // P1-2.4 组合根接线：引擎事件（轮次结束 / 本机恢复撤销结束）
+                    // → 通知协调器。判定、开关与文案都在协调器内（诚实边界：
+                    // 全部为本地通知，仅前台或后台刷新窗口内可触发）。
+                    SyncEngine.shared.eventSink = { NotificationCoordinator.shared.handleEngineEvent($0) }
                 }
         }
         // 设计文档 §14.10：前台激活是自动同步触发时机之一（机会式触发，§12 P5）。
@@ -32,6 +36,9 @@ struct ArchiveSyncApp: App {
                 // Task #19 接线：恢复会话后触发一轮同步（引擎内部判断未配置/未登录静默跳过）。
                 // syncIfNeeded 是 async 函数，onChange 闭包不支持并发调用，用 Task 包裹。
                 Task { await SyncEngine.shared.syncIfNeeded() }
+                // P1-2.4：前台激活时评估签名到期提醒（到期前 1 天一条本地通知，
+                // 只发一次、仅已授权；首次激活顺带落首次启动时间，一次写入）。
+                NotificationCoordinator.shared.evaluateExpiryNotice()
             }
         }
     }

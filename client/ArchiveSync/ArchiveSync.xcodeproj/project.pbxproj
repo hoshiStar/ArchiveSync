@@ -57,6 +57,7 @@
 		BBBBBBBB0000000000000023 /* PersistenceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000023 /* PersistenceModel.swift */; };
 		BBBBBBBB0000000000000024 /* SyncStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000024 /* SyncStore.swift */; };
 		BBBBBBBB0000000000000025 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000025 /* KeychainStore.swift */; };
+		BBBBBBBB0000000000000030 /* NotificationCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAA0000000000000030 /* NotificationCoordinator.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -111,6 +112,7 @@
 		AAAAAAAA0000000000000023 /* PersistenceModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersistenceModel.swift; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000024 /* SyncStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStore.swift; sourceTree = "<group>"; };
 		AAAAAAAA0000000000000025 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
+		AAAAAAAA0000000000000030 /* NotificationCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationCoordinator.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -176,10 +178,19 @@
 			isa = PBXGroup;
 			children = (
 				CCCCCCCC0000000000000002 /* Models */,
+				CCCCCCCC0000000000000010 /* Notifications */,
 				CCCCCCCC0000000000000003 /* Storage */,
 				CCCCCCCC0000000000000004 /* Sync */,
 			);
 			path = Domain;
+			sourceTree = "<group>";
+		};
+		CCCCCCCC0000000000000010 /* Notifications */ = {
+			isa = PBXGroup;
+			children = (
+				AAAAAAAA0000000000000030 /* NotificationCoordinator.swift */,
+			);
+			path = Notifications;
 			sourceTree = "<group>";
 		};
 		CCCCCCCC0000000000000002 /* Models */ = {
@@ -451,6 +462,7 @@
 				BBBBBBBB0000000000000023 /* PersistenceModel.swift in Sources */,
 				BBBBBBBB0000000000000024 /* SyncStore.swift in Sources */,
 				BBBBBBBB0000000000000025 /* KeychainStore.swift in Sources */,
+				BBBBBBBB0000000000000030 /* NotificationCoordinator.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

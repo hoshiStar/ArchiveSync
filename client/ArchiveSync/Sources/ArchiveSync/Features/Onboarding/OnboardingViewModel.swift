@@ -173,6 +173,9 @@ final class OnboardingViewModel: ObservableObject {
             verifiedDeviceName = resp.device.displayName
             pairingPhase = .idle
             step = .done
+            // P1-2.4：通知授权请求放在首次配对成功后（不在冷启动弹）；
+            // 已请求过（含被拒绝）不再弹，拒绝路径静默降级、设置页给指引。
+            NotificationCoordinator.shared.requestAuthorizationIfNeededAfterPairing()
             // 配对成功立刻拉一轮增量（首同步；失败静默，同步中心可见）。
             Task { await SyncEngine.shared.syncIfNeeded() }
         } catch let error as APIClientError {

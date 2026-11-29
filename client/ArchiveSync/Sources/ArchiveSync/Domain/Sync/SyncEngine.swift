@@ -80,6 +80,21 @@ final class SyncEngine {
         self.store = store
     }
 
+    // MARK: - 引擎事件出口（P1-2.4 最小回调）
+    //
+    // SyncEngine 只负责发射事件；通知判定、开关、文案全部在
+    // NotificationCoordinator（组合根 ArchiveSyncApp 把 sink 接到协调器）。
+    // sink 为 nil（未接线 / 测试环境）时零开销。
+
+    /// 事件出口：一轮同步结束 / 本机恢复与撤销结束。
+    var eventSink: ((SyncEngineEvent) -> Void)?
+
+    /// 本轮成功传输的对象数（上传 / 下载分别计数；备份证明的「已验证」口径）。
+    /// 传输并发执行，经 counterLock 串行累加。
+    private var cycleUploadedObjects = 0
+    private var cycleDownloadedObjects = 0
+    private let counterLock = NSLock()
+
     // MARK: - 入口
 
     /// 同步触发时机：前台激活 / 手动「立即同步」/ 后台调度窗口（设计文档 §14.10）。
@@ -103,10 +118,16 @@ final class SyncEngine {
         }
 
         lastSkipReason = nil
+        counterLock.lock()
+        cycleUploadedObjects = 0
+        cycleDownloadedObjects = 0
+        counterLock.unlock()
+        var cycleSuccessful = false
         do {
             try await runSyncCycle()
             lastSyncError = nil
             needsReauthentication = false // 本轮通得过授权：解除失效标记
+            cycleSuccessful = true
         } catch let APIClientError.http(err, code) {
             if code == 401 {
                 // 契约 §0：令牌失效不区分原因，处置统一为重新配对。
@@ -118,6 +139,16 @@ final class SyncEngine {
         } catch {
             lastSyncError = describe(error: error, statusCode: nil)
         }
+        // P1-2.4 最小回调：本轮结果交给通知协调器（连续失败 / 首次备份成功 /
+        // 备份证明的判定都在协调器内；未配置 / 令牌缺失的路径不发事件）。
+        counterLock.lock()
+        let uploaded = cycleUploadedObjects
+        let downloaded = cycleDownloadedObjects
+        counterLock.unlock()
+        eventSink?(.cycleFinished(successful: cycleSuccessful,
+                                  uploadedObjects: uploaded,
+                                  downloadedObjects: downloaded,
+                                  errorText: lastSyncError))
         notifySyncCycleFinished()
     }
 
@@ -391,6 +422,10 @@ final class SyncEngine {
                                                   contentHash: resp.object.contentHash,
                                                   in: $0)
             }
+            // P1-2.4：本轮上传成功 +1（服务端已按 content_hash 校验通过）。
+            counterLock.lock()
+            cycleUploadedObjects += 1
+            counterLock.unlock()
         } catch TransferError.baseVersionConflict {
             // 409 base_version_conflict：不覆盖服务端，转冲突五步（tech-spec §3.2）。
             try await resolveUploadConflict(candidate: candidate, fileURL: fileURL, contentHash: contentHash, ctx: ctx)
@@ -561,6 +596,10 @@ final class SyncEngine {
                                                                 size: result.size,
                                                                 in: $0)
                         }
+                        // P1-2.4：本轮下载成功 +1（X-Content-SHA256 校验已通过）。
+                        self.counterLock.lock()
+                        self.cycleDownloadedObjects += 1
+                        self.counterLock.unlock()
                     } catch {
                         try? await SyncStore.perform(ctx) {
                             try SyncStore.markDownloadFailed(fileID: d.fileID,
@@ -1040,7 +1079,32 @@ final class SyncEngine {
     /// 恢复到指定历史版本（UI 统一「恢复」；术语表：回滚仅 CLI 用）。
     /// 顺序对齐 agent CLI：先改云端指针 → 立刻下载该版本覆盖本地 → 哈希/大小校验 → 回填基线；
     /// 否则下一轮同步会把本地旧内容当成新更新重传，把刚恢复掉的时间点顶回去。
-    func rollbackVersion(fileID: UUID, versionID: String) async -> RollbackOutcome {
+    /// P1-2.4：结果经 eventSink 发出（恢复完成 / 恢复失败通知判定在协调器）；
+    /// isUndo=true 表示这是「撤销一次恢复」的内部委托（undoRollback → 这里）。
+    func rollbackVersion(fileID: UUID, versionID: String, isUndo: Bool = false) async -> RollbackOutcome {
+        let outcome = await performRollback(fileID: fileID, versionID: versionID)
+        // 撤销路径内部也走本方法：同一事件出口，文案由 isUndo 区分（已恢复 / 已撤销）。
+        let fileHint: String? = (try? await SyncStore.perform(store.newBackgroundContext()) { ctx in
+            try SyncStore.fileItem(id: fileID, in: ctx)?.name
+        }) ?? nil
+        switch outcome {
+        case .ok:
+            eventSink?(.restoreFinished(successful: true, isUndo: isUndo,
+                                        fileHint: fileHint, errorText: nil))
+        case .versionMissing(let e):
+            eventSink?(.restoreFinished(successful: false, isUndo: isUndo,
+                                        fileHint: fileHint,
+                                        errorText: "\(e.what)。\(e.next)"))
+        case .failed(let e):
+            eventSink?(.restoreFinished(successful: false, isUndo: isUndo,
+                                        fileHint: fileHint,
+                                        errorText: "\(e.what)。\(e.next)"))
+        }
+        return outcome
+    }
+
+    /// rollbackVersion 的原有主体（P1-2.4 拆出：外层包一层事件发射，逻辑不变）。
+    private func performRollback(fileID: UUID, versionID: String) async -> RollbackOutcome {
         guard api.config != nil, api.tokenProvider?() != nil else {
             return .failed(RestoreError(what: "尚未连接服务器",
                                         impact: "版本没有变化，本地文件不受影响",
@@ -1114,7 +1178,7 @@ final class SyncEngine {
                 return .newWrites
             }
         }
-        let result = await rollbackVersion(fileID: fileID, versionID: previousVersionID)
+        let result = await rollbackVersion(fileID: fileID, versionID: previousVersionID, isUndo: true)
         switch result {
         case .ok: return .ok
         case .versionMissing(let e): return .versionMissing(e)
