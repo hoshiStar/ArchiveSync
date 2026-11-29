@@ -730,6 +730,44 @@ func TestEngineOptionsDefaults(t *testing.T) {
 	}
 }
 
+// TestEngineRetentionCleanup 保留策略接线：keep_runs/keep_db 生效，
+// 且清理后至少保留最新一份成功 DB 与对应记录（恢复可用性下限）。
+func TestEngineRetentionCleanup(t *testing.T) {
+	env := newTestEnv(t)
+	env.eng.keepRuns = 2
+	env.eng.keepDB = 1
+	ctx := context.Background()
+
+	env.upload(t, "obj_a", "/saves/a.dat", "content-v1")
+	for i := 0; i < 3; i++ {
+		if _, err := env.eng.Run(ctx, "schedule"); err != nil {
+			t.Fatalf("第 %d 轮 Run 失败: %v", i+1, err)
+		}
+		env.upload(t, "obj_a", "/saves/a.dat", fmt.Sprintf("content-v%d", i+2))
+	}
+	if runs := env.runRecordFiles(t); len(runs) > 2 {
+		t.Errorf("runs 记录数 = %d，期望不超过 keep_runs=2", len(runs))
+	}
+	if dbs := env.dbFiles(t); len(dbs) != 1 {
+		t.Errorf("db/ 文件数 = %d，期望恰好 keep_db=1", len(dbs))
+	}
+	// 保留下来的 DB 必须是最新成功轮的（恢复语义），且 quick_check 通过。
+	recs, err := readRunRecords(env.destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) == 0 || recs[len(recs)-1].Status != statusSuccess {
+		t.Fatalf("应保留最新成功记录: %+v", recs)
+	}
+	dbPath := filepath.Join(env.destDir, "db", recs[len(recs)-1].DBFile)
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatalf("最新成功记录引用的 DB 不在: %v", err)
+	}
+	if res := quickCheckResult(t, dbPath); res != "ok" {
+		t.Errorf("保留的 DB quick_check = %s", res)
+	}
+}
+
 // TestEngineSourceFileMissing 主存储缺文件（版本行在、文件被外部删掉）时
 // 该文件记 failed，不崩溃、不写 manifest，下一轮仍按同样方式失败直到修复。
 func TestEngineSourceFileMissing(t *testing.T) {
