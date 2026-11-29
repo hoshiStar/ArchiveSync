@@ -475,6 +475,13 @@ Caddy（`caddy validate ... && caddy run ...`，或重启服务）。Caddy 会�
 给魔术域名签发叶子证书，**根证书不变**——已在 §7.5 做过两步信任的设备不需要重做
 （根证书被重新生成时才要重做，见 §7.5）。
 
+**已知坑（2026-11-29 实测）：重部署复用旧 data 目录时叶子证书会被钳到过期。**
+旧 intermediate 过期后重用同一 data 目录启动，Caddy 2.10.2 给新站点名签出的叶子证书
+`notAfter` 被钳到旧 intermediate 的过期时刻（早于自身 `notBefore`），现象为客户端一律
+报证书无效/「不安全」（openssl 链校验 code 10），与信任无关。处理：停 Caddy → 备份并
+清空 `data/caddy/pki` 与 `data/caddy/certificates` → 重启重新生成全套，然后按 §7.5
+重装新根（根变了，所有已信任设备都要重做两步信任）。
+
 **客户端信任（沿 §7.5 两步，缺一不可）**：手机上把服务器根证书
 `C:\ascaddy\data\caddy\pki\authorities\local\root.crt` 安装描述文件 + 打开完全信任。
 叶子证书 12 小时有效期的说明对魔术域名证书同样适用（§7.5）。
