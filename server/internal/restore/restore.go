@@ -21,10 +21,12 @@ const targetDBName = "archivesync.db"
 // 清掉三件套：残留的 -wal/-shm 会让 SQLite 拿旧旁路去「恢复」新库，直接损坏。
 var targetDBTrio = []string{targetDBName, targetDBName + "-wal", targetDBName + "-shm"}
 
-// DB 快照来源标记（Result.DBSource）。
+// DB 快照来源标记（Result.DBSource）。导出供 CLI 摘要区分展示。
 const (
-	dbSourceRunRecord = "run_record" // 来自最近一次成功 run 记录引用的 db_file
-	dbSourceDir       = "db_dir"     // runs 记录缺失，按 db/ 目录最新兜底
+	// DBSourceRunRecord 表示元数据库取自最近一次成功 run 记录引用的 db_file（常规口径）。
+	DBSourceRunRecord = "run_record"
+	// DBSourceDir 表示 runs 记录缺失，按第二副本 db/ 目录最新快照兜底。
+	DBSourceDir = "db_dir"
 )
 
 // Options 是恢复工具的输入。
@@ -121,9 +123,9 @@ func Run(opts Options) (*Result, error) {
 	if err := quickCheckDBFile(dbSrc); err != nil {
 		return nil, err
 	}
-	dbSource := dbSourceRunRecord
+	dbSource := DBSourceRunRecord
 	if !dbFromRun {
-		dbSource = dbSourceDir
+		dbSource = DBSourceDir
 	}
 
 	m, err := loadManifestForRestore(absDest)
