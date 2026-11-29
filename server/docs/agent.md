@@ -260,7 +260,7 @@ Windows 上文件被游戏独占打开时，`openForRead` 会失败，这一轮�
 
 换机器时把 config.json 带过去、把 `state_dir` 置空即可：agent 会按 `logical_path`
 在服务端反查已有对象，第一次上传走「无 object_id」的新建路径，内容相同则由服务端秒传去重
-（当前实现仍会走一遍上传，秒传端点 `commit_content` 属 P1）。
+（当前实现仍会走一遍上传，秒传端点 `commit_content` 属 P2 backlog——P2 评审 2026-11-29 统一口径）。
 
 ## 7. 已验证（2026-11-24，真实服务端 127.0.0.1:8080）
 
@@ -366,7 +366,7 @@ agent 侧不需要任何新配置——§3 的 config.json 只有 `server` 段�
 ## 9. 已知边界（P1 及以后）
 
 - 本地删除不同步（服务端版本保留，日志提示）；
-- 无秒传（`commit_content` 未实现），换机重跑会实际传一遍；
+- 无秒传（`commit_content` 未实现，P2 backlog），换机重跑会实际传一遍；
 - 保留/冲突策略已随首次 PUT /folders 下发（P0-2.3），但策略变化只更新 folder 行、
   不重传文件；`handoff` 的停住等用户选择行为在 P0-4.1 落地；
 - 单文件上限 4 GiB、分块 8 MB，与服务端契约一致。
