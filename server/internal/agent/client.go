@@ -281,6 +281,13 @@ type UploadInput struct {
 	CheckpointKind string
 }
 
+// PostTelemetryEvents 批量上报遥测事件（P2-A1，契约 §4.8）。服务端 202 即成功。
+func (c *Client) PostTelemetryEvents(ctx context.Context, events []telemetryEventOut) error {
+	body := map[string]any{"events": events}
+	_, _, err := c.do(ctx, http.MethodPost, "/api/v1/telemetry/events", body, nil)
+	return err
+}
+
 // CreateUpload 开上传会话。
 func (c *Client) CreateUpload(ctx context.Context, in UploadInput) (UploadCreate, error) {
 	body := map[string]any{

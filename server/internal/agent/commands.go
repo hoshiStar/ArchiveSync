@@ -70,6 +70,8 @@ func isTerminalCommandStatus(status string) bool {
 type runningCommand struct {
 	id       string
 	targetID string
+	// started 用于 restore_result 的耗时字段（P2-A1）；accept 成功时刻。
+	started time.Time
 }
 
 // commandEvent 是执行协程送回主循环的回执事件：主循环据此清执行标记、
@@ -261,6 +263,10 @@ func (s *Syncer) handleCommandEvent(ev commandEvent) {
 	if s.cmdExec != nil && s.cmdExec.id == ev.CmdID {
 		s.cmdExec = nil
 	}
+	var restoreDur int64
+	if s.cmdExec != nil && s.cmdExec.id == ev.CmdID && !s.cmdExec.started.IsZero() {
+		restoreDur = time.Since(s.cmdExec.started).Milliseconds()
+	}
 	switch {
 	case ev.OK:
 		if t := s.targetConfig(ev.TargetID); t != nil {
@@ -271,8 +277,14 @@ func (s *Syncer) handleCommandEvent(ev commandEvent) {
 		} else {
 			s.log.Printf("警告：恢复完成但目标配置已移除，文件记录未更新")
 		}
+		s.telemetry.Event("restore_result", map[string]any{
+			"ok": true, "target_id": ev.TargetID, "duration_ms": restoreDur,
+		})
 	case ev.Code != "":
 		s.log.Printf("恢复指令执行失败（%s）：%s", ev.Code, ev.Summary)
+		s.telemetry.Event("restore_result", map[string]any{
+			"ok": false, "error_code": ev.Code, "target_id": ev.TargetID, "duration_ms": restoreDur,
+		})
 	default:
 		s.log.Printf("恢复指令本轮未执行，等待下轮处理")
 	}
@@ -369,7 +381,7 @@ func (s *Syncer) pollCommands(ctx context.Context) {
 		}
 		return
 	}
-	s.cmdExec = &runningCommand{id: start.ID, targetID: t.ID}
+	s.cmdExec = &runningCommand{id: start.ID, targetID: t.ID, started: time.Now()}
 	go s.executeCommand(ctx, *start, t, rel)
 }
 

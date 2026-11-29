@@ -39,6 +39,9 @@ const (
 	// checkpointKindSessionEnd 与服务端 metadata.CheckpointKindSessionEnd 对齐
 	// （P2-A5）。agent 走 HTTP 不引 metadata 包，字面量两边各写一份，契约 §4.2 锚定。
 	checkpointKindSessionEnd = "session_end"
+
+	// agentAppVersion 是遥测 app_version 取值；构建时可用 -ldflags -X 覆盖。
+	agentAppVersion = "dev"
 )
 
 // Syncer 把扫描结果翻译成上传，并维护本地状态。
@@ -65,6 +68,8 @@ type Syncer struct {
 	// 该轮产生的上传带 checkpoint_kind=session_end，iOS 时间线由此标出会话末档。
 	// 标记在本轮消费后即清空——只有紧随退出的那一轮才算会话末档。
 	sessionEndDue map[string]bool
+	// telemetry 是本地统计上报器（P2-A1）；未启用时为 nil，所有调用点 nil 安全。
+	telemetry *telemetryReporter
 	// exitPullDue 表示刚发生游戏退出，下一轮 tick 结束后强制拉一次 changelog。
 	exitPullDue bool
 	// lastPullAt 上次 changelog 拉取时刻（5 分钟预取的节流锚点）。
@@ -82,7 +87,7 @@ func NewSyncer(cfg *Config, client *Client, state *State, logger *log.Logger) *S
 	if logger == nil {
 		logger = log.New(os.Stdout, "", log.LstdFlags)
 	}
-	return &Syncer{
+	s := &Syncer{
 		cfg:              cfg,
 		client:           client,
 		state:            state,
@@ -94,6 +99,15 @@ func NewSyncer(cfg *Config, client *Client, state *State, logger *log.Logger) *S
 		sessionEndDue:    map[string]bool{},
 		cmdEvents:        make(chan commandEvent, 8),
 	}
+	if cfg != nil && cfg.Telemetry.Enabled {
+		s.telemetry = &telemetryReporter{
+			client:  client,
+			device:  state.DeviceID,
+			version: agentAppVersion,
+			logger:  logger,
+		}
+	}
+	return s
 }
 
 // SetStatusListener 注册轮次状态回调（任务卡 P0-1.1：托盘由该回调驱动状态机）。
@@ -585,6 +599,7 @@ func (s *Syncer) Run(ctx context.Context) error {
 		scanners[t.ID] = NewScanner(t, debounce)
 	}
 	s.log.Printf("agent 启动：%d 个目标，轮询 %s，静默期 %s", len(s.cfg.Targets), poll, debounce)
+	s.telemetry.Event("app_launch", map[string]any{"paired": len(s.cfg.Targets) > 0})
 
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
@@ -616,6 +631,12 @@ func (s *Syncer) Run(ctx context.Context) error {
 }
 
 func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now time.Time) {
+	start := time.Now()
+	// P2-A1：backup_result 只报真实执行的轮次——暂停早退（attempted=false）不报，
+	// 没发生备份就没有结果；ok = 全目标无错；firstErr 取首个错误。
+	var attempted, ok bool = false, true
+	var firstErr string
+	defer func() { s.reportBackupResult(start, attempted, ok, firstErr) }()
 	if s.pauseCheck != nil {
 		if paused, reason := s.pauseCheck(); paused {
 			s.hub.update(func(st *Status) {
@@ -624,6 +645,7 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 			return
 		}
 	}
+	attempted = true
 	s.hub.update(func(st *Status) { st.Paused, st.PauseReason = false, "" })
 	anyUpload := false
 	for _, t := range s.cfg.Targets {
@@ -640,6 +662,9 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 			for _, o := range outs {
 				if o.Err != nil {
 					s.log.Printf("[%s] %s 失败: %v", t.ID, o.Rel, o.Err)
+					if firstErr == "" {
+						firstErr = o.Err.Error()
+					}
 				}
 				if o.Action == "uploaded" {
 					anyUpload = true
@@ -647,6 +672,12 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 			}
 			return err
 		}()
+		if roundErr != nil && firstErr == "" {
+			firstErr = roundErr.Error()
+		}
+		if firstErr != "" {
+			ok = false
+		}
 		s.hub.update(func(st *Status) {
 			st.CurrentTarget = ""
 			if roundErr != nil {

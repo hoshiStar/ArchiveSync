@@ -361,7 +361,7 @@ func serve(ctx context.Context) error {
 	srv := &http.Server{
 		Addr: cfg.ListenAddr,
 		Handler: api.NewWithLifecycle(db, dataDir, version, authSvc, devSvc, db, upSvc, downSvc, lifeSvc).
-			WithCommands(db).WithSnapshots(snapSvc).Handler(),
+			WithCommands(db).WithSnapshots(snapSvc).WithTelemetry(api.NewTelemetryService(db)).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// 不设 WriteTimeout：后续里程碑的大文件下载是长连接流式传输，
