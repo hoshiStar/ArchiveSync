@@ -33,6 +33,7 @@ import (
 	"archivesync/server/internal/auth"
 	"archivesync/server/internal/device"
 	"archivesync/server/internal/metadata"
+	"archivesync/server/internal/snapshot"
 	"archivesync/server/internal/storage"
 )
 
@@ -79,7 +80,30 @@ const (
 	// 优雅关闭的最长等待时间。超过就强制退出，避免 Windows 服务停止卡住。
 	// 必须小于 SCM 默认的 30 秒停止超时，否则服务管理器会先报「停止失败」。
 	shutdownTimeout = 10 * time.Second
+
+	// 第二副本快照的默认值（设计 §4.1：每日一次，runs 留 30 份、DB 留 3 份）。
+	// 三个数改动等于改产品默认行为，需同步设计文档 §4.1。
+	defaultSnapshotIntervalHours = 24
+	defaultSnapshotKeepRuns      = snapshot.DefaultKeepRuns
+	defaultSnapshotKeepDB        = snapshot.DefaultKeepDB
 )
+
+// snapshotConfig 是配置文件 snapshot 段（设计 §4.1）。
+//
+// 默认整体关闭（enabled=false）：不构造引擎、不起后台任务、不创建任何
+// 目录文件——对既有部署零行为变化。
+type snapshotConfig struct {
+	// Enabled 总开关。默认 false。
+	Enabled bool `json:"enabled"`
+	// DestDir 是第二副本根目录。enabled=true 时必填，缺失拒绝启动。
+	DestDir string `json:"dest_dir"`
+	// IntervalHours 是快照间隔（小时）。<=0 取默认 24。
+	IntervalHours int `json:"interval_hours"`
+	// KeepRuns 是 runs 记录保留份数。<=0 取默认 30。
+	KeepRuns int `json:"keep_runs"`
+	// KeepDB 是 DB 快照保留份数。<=0 取默认 3。
+	KeepDB int `json:"keep_db"`
+}
 
 // config 是服务端的运行配置。
 //
@@ -106,6 +130,9 @@ type config struct {
 	// 默认 30 天（auth.DefaultTokenTTL）；非法或 <= 0 拒绝启动——令牌有效期
 	// 配错会让所有设备在不可预期的时刻集体掉线，或者永不过期，两种都不能静默接受。
 	TokenTTL durationSetting `json:"token_ttl"`
+	// Snapshot 是第二副本快照段（设计 §4.1）。enabled=false（默认）时
+	// 功能整体关闭，其余字段不校验、不生效。
+	Snapshot snapshotConfig `json:"snapshot"`
 }
 
 func main() {
@@ -259,6 +286,30 @@ func serve(ctx context.Context) error {
 	stopPurge := startPeriodicPurge(ctx, lifeSvc, purgeInterval(cfg.RetentionDays))
 	defer stopPurge()
 
+	// 第二副本快照（P1-3.1，设计 §3.3/§3.4）。
+	//
+	// enabled=false（默认）时完全不构造引擎、不起后台任务——这是「零行为
+	// 变化」的实现方式：不创建 dest_dir、不读 runs、不碰主存储。
+	// 引擎对主存储只读（Open + VACUUM INTO 源），写入全部落在 dest_dir。
+	stopSnapshots := func() {}
+	if cfg.Snapshot.Enabled {
+		eng, err := snapshot.NewEngine(db.DB, store, snapshot.Options{
+			UserID:        metadata.DefaultUserID,
+			ServerVersion: version,
+			DestDir:       cfg.Snapshot.DestDir,
+			KeepRuns:      cfg.Snapshot.KeepRuns,
+			KeepDB:        cfg.Snapshot.KeepDB,
+		})
+		if err != nil {
+			return fmt.Errorf("初始化第二副本快照失败: %w", err)
+		}
+		log.Printf("第二副本快照已启用: 目标 %s，间隔 %d 小时（runs 留 %d 份，DB 留 %d 份）",
+			cfg.Snapshot.DestDir, cfg.Snapshot.IntervalHours, cfg.Snapshot.KeepRuns, cfg.Snapshot.KeepDB)
+		stopSnapshots = startPeriodicSnapshots(ctx, eng,
+			time.Duration(cfg.Snapshot.IntervalHours)*time.Hour)
+	}
+	defer stopSnapshots()
+
 	srv := &http.Server{
 		Addr: cfg.ListenAddr,
 		Handler: api.NewWithLifecycle(db, dataDir, version, authSvc, devSvc, db, upSvc, downSvc, lifeSvc).
@@ -355,6 +406,82 @@ func startPeriodicPurge(ctx context.Context, svc *api.Lifecycle, interval time.D
 		}
 	}()
 	return func() { stopOnce.Do(func() { close(done) }) }
+}
+
+// startPeriodicSnapshots 起一个定时快照 goroutine（仿 startPeriodicPurge 模式：
+// goroutine + ticker + ctx 取消），返回幂等的停止函数。
+//
+// 与 startPeriodicPurge 的三点差异：
+//   - 启动时先做「补跑判定」：距上次成功快照（读 runs/manifest）超过间隔，
+//     或从未成功过 → 立即跑一次。否则每日快照在进程每天重启的部署形态下
+//     （计划任务/服务每天重启）可能永远等不到 ticker 到点。
+//   - 失败只记日志不退出：外接盘未挂载等故障靠下轮自动重试（最终一致），
+//     recent 结果可在 runs 记录里查看（P1-3.2 出状态端点）。
+//   - 停止函数会取消派生 ctx 并等待 goroutine 退出：保证调用方（serve 的
+//     defer 链）继续往下走时（关 HTTP、关数据库）不再有快照在后台写盘。
+func startPeriodicSnapshots(ctx context.Context, eng *snapshot.Engine, interval time.Duration) func() {
+	if eng == nil {
+		return func() {}
+	}
+	if interval <= 0 {
+		interval = time.Duration(defaultSnapshotIntervalHours) * time.Hour
+	}
+	// 派生 ctx：停止时先取消，让执行中的一轮快照尽快中断（VACUUM INTO 与
+	// 逐文件复制都走 ctx），再等 goroutine 退出。
+	sctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	var stopOnce sync.Once
+	go func() {
+		defer close(stopped)
+		defer cancel()
+		if last, ok, err := snapshot.LastSuccessAt(eng.DestDir()); err != nil {
+			log.Printf("[snapshot] 读取上次成功快照时间失败（跳过启动补跑判定，按定时执行）: %v", err)
+		} else if !ok || time.Since(last) > interval {
+			logSnapshotResult(runSnapshot(sctx, eng, "startup"))
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sctx.Done():
+				return
+			case <-done:
+				return
+			case <-ticker.C:
+				logSnapshotResult(runSnapshot(sctx, eng, "schedule"))
+			}
+		}
+	}()
+	return func() {
+		stopOnce.Do(func() {
+			cancel()
+			close(done)
+			<-stopped
+		})
+	}
+}
+
+// runSnapshot 执行一轮快照，返回摘要字符串（成功）或错误。
+func runSnapshot(ctx context.Context, eng *snapshot.Engine, trigger string) (string, error) {
+	rec, err := eng.Run(ctx, trigger)
+	if err != nil {
+		if errors.Is(err, snapshot.ErrInProgress) {
+			return "", fmt.Errorf("已有快照在执行中（%w），跳过本次触发", err)
+		}
+		return "", err
+	}
+	return fmt.Sprintf("复制 %d 个文件（校验通过 %d），覆盖 %d 个对象 %d 个版本，耗时 %dms，DB 快照 %s",
+		rec.CopiedFiles, rec.VerifiedFiles, rec.ObjectCount, rec.VersionCount, rec.DurationMS, rec.DBFile), nil
+}
+
+// logSnapshotResult 把一轮快照的结果按成功/失败落日志。
+func logSnapshotResult(summary string, err error) {
+	if err != nil {
+		log.Printf("[snapshot] 快照失败（下一轮自动重试）: %v", err)
+		return
+	}
+	log.Printf("[snapshot] 快照完成: %s", summary)
 }
 
 // connectLogFile 把日志同时写到 stderr 与文件。
@@ -548,6 +675,25 @@ func loadConfig() (config, error) {
 	}
 	if cfg.TokenTTL.Duration() > maxTokenTTL {
 		return config{}, fmt.Errorf("会话令牌有效期不能超过 %s，当前为 %s", maxTokenTTL, cfg.TokenTTL.Duration())
+	}
+
+	// snapshot 段：enabled=false（默认）时不校验其余字段——功能整体关闭，
+	// 配了半截也不影响启动（零行为变化）。enabled=true 时 dest_dir 必填，
+	// 否则快照会静默地无处可写；间隔与保留数 <=0 归一到设计默认值。
+	cfg.Snapshot.DestDir = strings.TrimSpace(cfg.Snapshot.DestDir)
+	if cfg.Snapshot.Enabled {
+		if cfg.Snapshot.DestDir == "" {
+			return config{}, fmt.Errorf("snapshot.enabled=true 时必须配置 snapshot.dest_dir（第二副本目标目录）")
+		}
+	}
+	if cfg.Snapshot.IntervalHours <= 0 {
+		cfg.Snapshot.IntervalHours = defaultSnapshotIntervalHours
+	}
+	if cfg.Snapshot.KeepRuns <= 0 {
+		cfg.Snapshot.KeepRuns = defaultSnapshotKeepRuns
+	}
+	if cfg.Snapshot.KeepDB <= 0 {
+		cfg.Snapshot.KeepDB = defaultSnapshotKeepDB
 	}
 
 	return cfg, nil
