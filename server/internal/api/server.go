@@ -50,6 +50,8 @@ type Server struct {
 	upSvc     UploadsService
 	downSvc   DownloadService
 	lifeSvc   LifecycleService
+	// teleSvc 是遥测服务（P2-A1）。为 nil 时两个遥测端点不注册（装配按需）。
+	teleSvc *TelemetryService
 	// cmdSvc 是指令队列服务（P1-2.1）。为 nil 时七个指令端点不注册，
 	// 旧客户端与其他装配形态完全无感知；非 nil 时 handleRevokeDevice 也改走
 	// 同事务的 RevokeDeviceAndCancelCommands（4.5.2 撤销联动）。
@@ -98,6 +100,15 @@ func (s *Server) WithPairingRateLimit(verifyLimit, requestLimit int) *Server {
 func (s *Server) WithCommands(cmdSvc CommandService) *Server {
 	cp := *s
 	cp.cmdSvc = cmdSvc
+	cp.mux = http.NewServeMux()
+	cp.routes()
+	return &cp
+}
+
+// WithTelemetry 返回一个装配了遥测服务的副本（P2-A1，契约 §4.8）。
+func (s *Server) WithTelemetry(svc *TelemetryService) *Server {
+	cp := *s
+	cp.teleSvc = svc
 	cp.mux = http.NewServeMux()
 	cp.routes()
 	return &cp
@@ -271,6 +282,10 @@ func (s *Server) routes() {
 
 	// 设备指令队列（P1-2.1，契约 4.5）：七个端点。只在指令服务装配后才注册，
 	// 未装配的部署形态（现有 20 条路由）完全无感知。上面 20 条既有路由一律不动。
+	if s.teleSvc != nil {
+		s.mux.HandleFunc("/api/v1/telemetry/events", s.requireAuth(s.handleTelemetryEvents))
+		s.mux.HandleFunc("/api/v1/telemetry/summary", s.requireAuth(s.handleTelemetrySummary))
+	}
 	if s.cmdSvc != nil {
 		s.mux.HandleFunc("/api/v1/commands", s.requireAuth(s.handleCommands))
 		s.mux.HandleFunc("/api/v1/commands/{id}", s.requireAuth(s.handleGetCommand))

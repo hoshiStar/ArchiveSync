@@ -478,3 +478,54 @@ func TestCreateUploadSessionRejectsMissingNameAndPath(t *testing.T) {
 		})
 	}
 }
+
+// TestUploadSessionCheckpointKindSessionEnd 覆盖 P2-A5：开会话携带
+// checkpoint_kind=session_end → complete 后版本行落 session_end；
+// 不带的会话 → 版本行保持 DDL 默认 recent（零回归）；非法 kind 在
+// CreateUploadSession 即拒绝（Store 层防御，API 层另有白名单）。
+func TestUploadSessionCheckpointKindSessionEnd(t *testing.T) {
+	db := newUploadTestDB(t)
+	ctx := context.Background()
+
+	// 1. 带 kind 的会话：complete 后版本行 = session_end。
+	in := sampleInput("idem-session-end")
+	in.CheckpointKind = CheckpointKindSessionEnd
+	s, _, err := db.CreateUploadSession(ctx, DefaultUserID, in)
+	if err != nil {
+		t.Fatalf("创建带 kind 会话失败: %v", err)
+	}
+	if s.CheckpointKind != CheckpointKindSessionEnd {
+		t.Fatalf("会话 kind = %q，期望 session_end", s.CheckpointKind)
+	}
+	versionID := NewVersionID()
+	_, ver, _, err := db.CompleteUploadSession(ctx, DefaultUserID, s.ID,
+		versionID, StorageKeyForVersion(s.TargetObjectID, versionID), "deadbeef", 1024)
+	if err != nil {
+		t.Fatalf("提交会话失败: %v", err)
+	}
+	if ver.CheckpointKind != CheckpointKindSessionEnd {
+		t.Fatalf("版本 kind = %q，期望 session_end", ver.CheckpointKind)
+	}
+
+	// 2. 不带 kind 的会话：版本行 = recent（零回归口径）。
+	s2, _, err := db.CreateUploadSession(ctx, DefaultUserID, sampleInput("idem-no-kind"))
+	if err != nil {
+		t.Fatalf("创建普通会话失败: %v", err)
+	}
+	versionID2 := NewVersionID()
+	_, ver2, _, err := db.CompleteUploadSession(ctx, DefaultUserID, s2.ID,
+		versionID2, StorageKeyForVersion(s2.TargetObjectID, versionID2), "deadbeef", 1024)
+	if err != nil {
+		t.Fatalf("提交普通会话失败: %v", err)
+	}
+	if ver2.CheckpointKind != "recent" {
+		t.Fatalf("普通会话版本 kind = %q，期望 recent", ver2.CheckpointKind)
+	}
+
+	// 3. 非法 kind：Store 层直接拒绝。
+	bad := sampleInput("idem-bad-kind")
+	bad.CheckpointKind = "pre_restore"
+	if _, _, err := db.CreateUploadSession(ctx, DefaultUserID, bad); err == nil {
+		t.Fatalf("非法 kind 应被 Store 层拒绝")
+	}
+}

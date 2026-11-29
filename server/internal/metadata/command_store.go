@@ -798,3 +798,20 @@ func leaseActive(c Command, now time.Time) bool {
 func leaseExpired(c Command, now time.Time) bool {
 	return c.AcceptedAt.IsZero() || !now.Before(c.AcceptedAt.Add(CommandLeaseTTL))
 }
+
+// DeleteFinishedCommandsBefore 物理删除 finished_at 早于 before 的终态指令行
+// （P2-A2：done/failed/canceled/expired 保留 90 天后清理，P1-2.1 既定口径的落地）。
+// 非终态行不碰：queued 走 expires_at 惰性过期（ExpireQueuedCommands），running 走
+// 租约续期——清理只收终态，两者各管一头。幂等：已删的行第二遍不再命中。
+func (d *DB) DeleteFinishedCommandsBefore(ctx context.Context, before time.Time) (int64, error) {
+	res, err := d.ExecContext(ctx,
+		`DELETE FROM device_commands
+		  WHERE status IN ('done','failed','canceled','expired')
+		    AND finished_at IS NOT NULL AND finished_at < ?`,
+		before.UnixMilli())
+	if err != nil {
+		return 0, fmt.Errorf("metadata: 清理终态指令失败: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}

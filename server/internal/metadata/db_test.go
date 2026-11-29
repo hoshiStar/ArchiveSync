@@ -150,6 +150,7 @@ var wantTables = []string{
 	"folders",
 	"object_versions",
 	"objects",
+	"telemetry_events",
 	"upload_sessions",
 	"users",
 }

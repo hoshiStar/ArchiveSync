@@ -85,7 +85,8 @@ WWW-Authenticate: Bearer realm="archivesync", error="invalid_token"
   "size": 300000,
   "content_hash": "b2aa5e3af4c585ab3845f438c284ba8b277ca8c13130a06435e7deaa3c5680d4",
   "idempotency_key": "e2e7-001",
-  "base_version_id": "ver_7c1f0a4e9d2b6f8a3c5e1d0b9a8f7c6d"
+  "base_version_id": "ver_7c1f0a4e9d2b6f8a3c5e1d0b9a8f7c6d",
+  "checkpoint_kind": "session_end"
 }
 ```
 
@@ -99,6 +100,7 @@ WWW-Authenticate: Bearer realm="archivesync", error="invalid_token"
 | `content_hash` | 是 | 整份内容的 SHA-256，64 位十六进制（可带 `sha256:` 前缀，大小写不敏感） |
 | `idempotency_key` | 是 | 幂等键。命中已有会话且参数一致 → 复用；参数不同 → `409 idempotency_conflict` |
 | `base_version_id` | 否 | **基线版本**（里程碑 5 冲突检测）。填客户端改动时所依据的那个版本 ID；留空表示「没有基线」，提交时不比对，完全保持旧客户端行为。指向不存在的版本或属于别的对象 → `400 invalid_base_version`；提交那一刻它已经不是当前版本 → `409 base_version_conflict`（见 2.3） |
+| `checkpoint_kind` | 否 | **版本检查点标记**（P2-A5）。仅接受空或 `session_end`（游戏退出后补传轮次的会话末档标记）；其余值 → `400 invalid_request`（白名单不静默回落）。空 = 既有行为，版本按 `recent` 落库。`session_end` 版本随版本行落库，iOS 时间线按「会话结束」类型渲染 |
 
 响应 `200`：
 
@@ -433,7 +435,7 @@ Content-Length: 262144
   `max_versions`（5）与 `conflict_policy`；`tiered` 时回分层参数与单对象字节上限。
   对象不属于任何目录时按默认值 `count` / `keep_both` 回显。
 - 每个版本新增 `pinned`（是否被固定，固定版本不参与分层裁剪）与
-  `checkpoint_kind`（`recent` / `ten_minute` / `hourly` / `daily` / `manual` / `pre_restore`；
+  `checkpoint_kind`（`recent` / `ten_minute` / `hourly` / `daily` / `manual` / `pre_restore` / `session_end`；
   写入时默认 `recent`，裁剪计划回填它被哪条规则选中，手动 pin 为 `manual`，恢复前快照为 `pre_restore`）。
   客户端不应把枚举字面量直接展示给用户，按术语表映射为「最近 / 检查点 / 已固定 / 恢复前」。
 - 不返回 `storage_key`：磁盘布局是服务端内部实现，客户端不该依赖。
@@ -1012,6 +1014,51 @@ backlog，见任务卡 P1-2.5 风险注记）。回滚：端点与卡片独立�
 `cmd/archivesync`（装配 + `snapshots` / `snapshots verify` 子命令）。
 
 ---
+
+### 4.8 遥测：本地统计上报与聚合（P2-A1）
+
+拍板口径：**服务端本地聚合，客户端默认关**（关 = 完全不上报，无网络行为变化）。
+红线：不上传文件名、路径、内容哈希；大小用桶、target 用哈希（客户端侧保证，服务端只存 `fields_json`）。
+
+#### POST /api/v1/telemetry/events（受保护）
+
+请求体：
+
+```json
+{
+  "events": [
+    { "name": "backup_result", "platform": "windows", "app_version": "dev",
+      "fields": { "ok": true, "duration_ms": 120 } }
+  ]
+}
+```
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `events` | 是 | 事件数组，1–100 条；超限 `400 invalid_request` |
+| `events[].name` | 是 | 事件名，白名单 = 路线图 §6 全集（`app_launch` / `pair_qr_scanned` / `cert_trust_completed` / `target_suggested` / `target_added` / `first_backup_success` / `backup_result` / `version_pruned` / `restore_started` / `restore_result` / `restore_undo` / `handoff_prompt` / `handoff_resolution` / `sync_error_shown` / `sync_error_action`）；越名**整批** `400 invalid_request` |
+| `events[].platform` / `app_version` | 否 | 客户端环境信息 |
+| `events[].fields` | 否 | 事件字段 JSON（≤4KB，超限整批 400）；`ok`（bool）与 `duration_ms`（number）为看板保留键 |
+
+响应 `202`：
+
+```json
+{ "accepted": 3 }
+```
+
+#### GET /api/v1/telemetry/summary?days=30（受保护）
+
+按事件名聚合窗口内事件：`count` / `success`（fields.ok=true 计数）/ `failure` /
+`p50_ms` / `p95_ms`（fields.duration_ms 分位，最近邻秩）/ `last_seen_at`。
+`days` 取值 1–365，缺省 30，越界 `400 invalid_request`。响应 `200`：
+
+```json
+{ "days": 30, "summary": [ { "name": "backup_result", "count": 42, "success": 41,
+  "failure": 1, "p50_ms": 180, "p95_ms": 2400, "last_seen_at": "2026-11-30T14:00:00Z" } ] }
+```
+
+服务端存储：`telemetry_events` 表（迁移 0009），90 天外行由周期任务清理
+（与 P2-A2 指令清理同款调度）。未装配遥测服务时两端点 `404 not_found`。
 
 ## 5. 错误码与 HTTP 状态码对照表
 

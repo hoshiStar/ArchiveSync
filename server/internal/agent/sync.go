@@ -35,6 +35,13 @@ const (
 	// gameExitPollInterval 游戏退出检测的轮询间隔；退出后 10 秒内完成
 	// 上传 + changelog 拉取（第 5 条），2 秒检测 + 立即唤醒留有足够余量。
 	gameExitPollInterval = 2 * time.Second
+
+	// checkpointKindSessionEnd 与服务端 metadata.CheckpointKindSessionEnd 对齐
+	// （P2-A5）。agent 走 HTTP 不引 metadata 包，字面量两边各写一份，契约 §4.2 锚定。
+	checkpointKindSessionEnd = "session_end"
+
+	// agentAppVersion 是遥测 app_version 取值；构建时可用 -ldflags -X 覆盖。
+	agentAppVersion = "dev"
 )
 
 // Syncer 把扫描结果翻译成上传，并维护本地状态。
@@ -57,6 +64,12 @@ type Syncer struct {
 	// gameRunning 记录「上一轮因游戏运行而跳过」的目标：ID → pause 进程名。
 	// 游戏退出后 10 秒内必须补传一轮（P0-4.1 第 5 条），靠 checkGameExits 唤醒。
 	gameRunning map[string][]string
+	// sessionEndDue 记录「游戏刚退出、下一轮是补传轮次」的目标（P2-A5）：
+	// 该轮产生的上传带 checkpoint_kind=session_end，iOS 时间线由此标出会话末档。
+	// 标记在本轮消费后即清空——只有紧随退出的那一轮才算会话末档。
+	sessionEndDue map[string]bool
+	// telemetry 是本地统计上报器（P2-A1）；未启用时为 nil，所有调用点 nil 安全。
+	telemetry *telemetryReporter
 	// exitPullDue 表示刚发生游戏退出，下一轮 tick 结束后强制拉一次 changelog。
 	exitPullDue bool
 	// lastPullAt 上次 changelog 拉取时刻（5 分钟预取的节流锚点）。
@@ -74,7 +87,7 @@ func NewSyncer(cfg *Config, client *Client, state *State, logger *log.Logger) *S
 	if logger == nil {
 		logger = log.New(os.Stdout, "", log.LstdFlags)
 	}
-	return &Syncer{
+	s := &Syncer{
 		cfg:              cfg,
 		client:           client,
 		state:            state,
@@ -83,8 +96,18 @@ func NewSyncer(cfg *Config, client *Client, state *State, logger *log.Logger) *S
 		now:              time.Now,
 		gameProcessCheck: anyProcessRunning,
 		gameRunning:      map[string][]string{},
+		sessionEndDue:    map[string]bool{},
 		cmdEvents:        make(chan commandEvent, 8),
 	}
+	if cfg != nil && cfg.Telemetry.Enabled {
+		s.telemetry = &telemetryReporter{
+			client:  client,
+			device:  state.DeviceID,
+			version: agentAppVersion,
+			logger:  logger,
+		}
+	}
+	return s
 }
 
 // SetStatusListener 注册轮次状态回调（任务卡 P0-1.1：托盘由该回调驱动状态机）。
@@ -148,7 +171,9 @@ func pathBase(p string) string {
 }
 
 // SyncFile 同步单个文件：先做本地幂等跳过，再上传，冲突按策略处置。
-func (s *Syncer) SyncFile(ctx context.Context, t Target, rel, path string) Outcome {
+// sessionEnd 为 true 时（游戏退出后的补传轮，P2-A5），本轮产生的上传带
+// checkpoint_kind=session_end。
+func (s *Syncer) SyncFile(ctx context.Context, t Target, rel, path string, sessionEnd bool) Outcome {
 	out := Outcome{TargetID: t.ID, Rel: rel}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -184,7 +209,7 @@ func (s *Syncer) SyncFile(ctx context.Context, t Target, rel, path string) Outco
 		return out
 	}
 
-	objID, verID, err := s.upload(ctx, t, rel, path, hash, info.Size(), prev, hasPrev)
+	objID, verID, err := s.upload(ctx, t, rel, path, hash, info.Size(), prev, hasPrev, sessionEnd)
 	if err != nil {
 		if errors.Is(err, ErrHandoffPending) {
 			// 接力不是失败：本地文件未动、云端未被覆盖，等用户处置。
@@ -265,7 +290,7 @@ func (s *Syncer) adoptExistingObject(ctx context.Context, t Target, rel, hash st
 }
 
 // upload 执行一次三步上传，并在基线冲突时按策略重试一次。
-func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, size int64, prev FileRecord, hasPrev bool) (string, string, error) {
+func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, size int64, prev FileRecord, hasPrev bool, sessionEnd bool) (string, string, error) {
 	baseVer := ""
 	if hasPrev {
 		baseVer = prev.VersionID
@@ -277,6 +302,10 @@ func (s *Syncer) upload(ctx context.Context, t Target, rel, path, hash string, s
 		Size:           size,
 		ContentHash:    hash,
 		IdempotencyKey: idempotencyKey(t.ID, rel, hash, size, baseVer),
+	}
+	if sessionEnd {
+		// P2-A5：会话末档标记随上传会话透传，服务端落到版本行。
+		in.CheckpointKind = checkpointKindSessionEnd
 	}
 	if hasPrev && prev.ObjectID != "" {
 		in.ObjectID = prev.ObjectID
@@ -524,6 +553,8 @@ func (s *Syncer) checkGameExits() bool {
 			continue
 		}
 		delete(s.gameRunning, id)
+		// P2-A5：紧随退出的补传轮是会话末档，该轮上传打 session_end。
+		s.sessionEndDue[id] = true
 		s.log.Printf("[%s] 游戏已退出，立即执行补传轮次", id)
 		woken = true
 	}
@@ -537,6 +568,10 @@ func (s *Syncer) RunOnce(ctx context.Context, t Target, sc *Scanner, now time.Ti
 		s.log.Printf("[%s] 检测到游戏进程在运行，本轮跳过（pause_when_running）", t.ID)
 		return nil, nil
 	}
+	// P2-A5：本目标是否为「游戏退出后的补传轮」。读出即清——只有紧随退出的
+	// 那一轮打 session_end；本轮没产生上传也照清，不推迟到以后的轮次。
+	sessionEnd := s.sessionEndDue[t.ID]
+	delete(s.sessionEndDue, t.ID)
 	if err := s.EnsureFolder(ctx, t); err != nil {
 		return nil, err
 	}
@@ -550,7 +585,7 @@ func (s *Syncer) RunOnce(ctx context.Context, t Target, sc *Scanner, now time.Ti
 	}
 	var outs []Outcome
 	for _, c := range ready {
-		outs = append(outs, s.SyncFile(ctx, t, c.Rel, c.Path))
+		outs = append(outs, s.SyncFile(ctx, t, c.Rel, c.Path, sessionEnd))
 	}
 	return outs, nil
 }
@@ -564,6 +599,7 @@ func (s *Syncer) Run(ctx context.Context) error {
 		scanners[t.ID] = NewScanner(t, debounce)
 	}
 	s.log.Printf("agent 启动：%d 个目标，轮询 %s，静默期 %s", len(s.cfg.Targets), poll, debounce)
+	s.telemetry.Event("app_launch", map[string]any{"paired": len(s.cfg.Targets) > 0})
 
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
@@ -595,6 +631,12 @@ func (s *Syncer) Run(ctx context.Context) error {
 }
 
 func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now time.Time) {
+	start := time.Now()
+	// P2-A1：backup_result 只报真实执行的轮次——暂停早退（attempted=false）不报，
+	// 没发生备份就没有结果；ok = 全目标无错；firstErr 取首个错误。
+	var attempted, ok bool = false, true
+	var firstErr string
+	defer func() { s.reportBackupResult(start, attempted, ok, firstErr) }()
 	if s.pauseCheck != nil {
 		if paused, reason := s.pauseCheck(); paused {
 			s.hub.update(func(st *Status) {
@@ -603,6 +645,7 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 			return
 		}
 	}
+	attempted = true
 	s.hub.update(func(st *Status) { st.Paused, st.PauseReason = false, "" })
 	anyUpload := false
 	for _, t := range s.cfg.Targets {
@@ -619,6 +662,9 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 			for _, o := range outs {
 				if o.Err != nil {
 					s.log.Printf("[%s] %s 失败: %v", t.ID, o.Rel, o.Err)
+					if firstErr == "" {
+						firstErr = o.Err.Error()
+					}
 				}
 				if o.Action == "uploaded" {
 					anyUpload = true
@@ -626,6 +672,12 @@ func (s *Syncer) tick(ctx context.Context, scanners map[string]*Scanner, now tim
 			}
 			return err
 		}()
+		if roundErr != nil && firstErr == "" {
+			firstErr = roundErr.Error()
+		}
+		if firstErr != "" {
+			ok = false
+		}
 		s.hub.update(func(st *Status) {
 			st.CurrentTarget = ""
 			if roundErr != nil {

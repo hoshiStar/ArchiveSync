@@ -94,6 +94,9 @@ type UploadSession struct {
 	// BaseVersionID 是客户端改动所依据的那个版本 ID（客户端本地看到的当前版本）。
 	// 空串表示客户端没有基线，提交时不比对，保持旧客户端的行为。
 	BaseVersionID string
+	// CheckpointKind 随会话保存的版本检查点标记（P2-A5）：仅 ''/'session_end'，
+	// complete 时落到版本行；空串 = 既有行为（DDL 默认 recent）。
+	CheckpointKind string
 	// 目标位置：会话期间保存，提交时才写进 objects。
 	TargetObjectID    string
 	TargetFolderID    string
@@ -129,6 +132,9 @@ type UploadSessionInput struct {
 	// IdempotencyKey 必填：客户端重试同一个请求不应该开出两个会话。
 	IdempotencyKey string
 	DeviceID       string
+	// CheckpointKind 可选的版本检查点标记（P2-A5）：仅空或 session_end，
+	// API 层白名单校验后透传；complete 时落到版本行。
+	CheckpointKind string
 	// ChunkSize 为 0 时用默认 8 MB。
 	ChunkSize int64
 	// TTL 为 0 时用 DefaultUploadTTL。
@@ -221,6 +227,11 @@ func (d *DB) CreateUploadSession(ctx context.Context, userID string, in UploadSe
 		targetObjectID = newID("obj")
 	}
 
+	// Store 层防御性白名单：API 层已校验，这里再挡一次（P2-A5）。
+	if in.CheckpointKind != "" && in.CheckpointKind != CheckpointKindSessionEnd {
+		return UploadSession{}, false, fmt.Errorf("%w: checkpoint_kind 仅接受空或 session_end", ErrInvalidInput)
+	}
+
 	sessionID := newID("upl")
 	s := UploadSession{
 		ID:                sessionID,
@@ -233,6 +244,7 @@ func (d *DB) CreateUploadSession(ctx context.Context, userID string, in UploadSe
 		ExpectedHash:      strings.ToLower(strings.TrimSpace(in.ContentHash)),
 		Status:            UploadStatusOpen,
 		BaseVersionID:     strings.TrimSpace(in.BaseVersionID),
+		CheckpointKind:    strings.TrimSpace(in.CheckpointKind),
 		TargetObjectID:    targetObjectID,
 		TargetFolderID:    in.FolderID,
 		TargetLogicalPath: in.LogicalPath,
@@ -247,13 +259,13 @@ func (d *DB) CreateUploadSession(ctx context.Context, userID string, in UploadSe
 	             (id, user_id, object_id, device_id, idempotency_key, total_size, chunk_size,
 	              byte_offset, expected_hash, status, expires_at, created_at, updated_at,
 	              target_object_id, target_folder_id, target_logical_path, target_name,
-	              result_version_id, base_version_id)
-	           VALUES (?, ?, NULL, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)`
+	              result_version_id, base_version_id, checkpoint_kind)
+	           VALUES (?, ?, NULL, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`
 	if _, err := tx.ExecContext(ctx, q,
 		s.ID, userID, nullText(s.DeviceID), s.IdempotencyKey, s.TotalSize, s.ChunkSize,
 		s.ExpectedHash, s.Status, s.ExpiresAt.UnixMilli(), now.UnixMilli(), now.UnixMilli(),
 		s.TargetObjectID, s.TargetFolderID, s.TargetLogicalPath, s.TargetName,
-		s.BaseVersionID,
+		s.BaseVersionID, s.CheckpointKind,
 	); err != nil {
 		return UploadSession{}, false, fmt.Errorf("metadata: 创建上传会话失败: %w", err)
 	}
@@ -419,13 +431,14 @@ func (d *DB) CompleteUploadSession(
 	}
 
 	version := ObjectVersion{
-		ID:          versionID,
-		ObjectID:    session.TargetObjectID,
-		StorageKey:  storageKey,
-		ContentHash: contentHash,
-		Size:        size,
-		DeviceID:    session.DeviceID,
-		CreatedAt:   now,
+		ID:             versionID,
+		ObjectID:       session.TargetObjectID,
+		StorageKey:     storageKey,
+		ContentHash:    contentHash,
+		Size:           size,
+		DeviceID:       session.DeviceID,
+		CreatedAt:      now,
+		CheckpointKind: versionKindOrDefault(session.CheckpointKind),
 	}
 
 	operation := OpUpdate
@@ -453,11 +466,13 @@ func (d *DB) CompleteUploadSession(
 	}
 
 	const insVersion = `INSERT INTO object_versions
-	                      (id, object_id, storage_key, content_hash, size, device_id, created_at)
-	                    VALUES (?, ?, ?, ?, ?, ?, ?)`
+	                      (id, object_id, storage_key, content_hash, size, device_id,
+	                       created_at, checkpoint_kind)
+	                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 	if _, err := tx.ExecContext(ctx, insVersion,
 		version.ID, session.TargetObjectID, storageKey, contentHash, size,
 		nullText(session.DeviceID), now.UnixMilli(),
+		versionKindOrDefault(session.CheckpointKind),
 	); err != nil {
 		return Object{}, ObjectVersion{}, false, wrapConstraint(err, "写入对象版本失败")
 	}
@@ -650,7 +665,7 @@ func NewVersionID() string { return newID("ver") }
 const uploadSessionColumns = `id, user_id, object_id, device_id, idempotency_key,
 	       total_size, chunk_size, byte_offset, expected_hash, status, result_version_id,
 	       target_object_id, target_folder_id, target_logical_path, target_name,
-	       expires_at, created_at, updated_at, base_version_id`
+	       expires_at, created_at, updated_at, base_version_id, checkpoint_kind`
 
 // scanUploadSession 把一行扫成 UploadSession。
 func scanUploadSession(row rowScanner) (UploadSession, error) {
@@ -665,7 +680,7 @@ func scanUploadSession(row rowScanner) (UploadSession, error) {
 	if err := row.Scan(&s.ID, &s.UserID, &objectID, &deviceID, &s.IdempotencyKey,
 		&s.TotalSize, &s.ChunkSize, &s.ByteOffset, &s.ExpectedHash, &s.Status, &s.ResultVersionID,
 		&s.TargetObjectID, &s.TargetFolderID, &s.TargetLogicalPath, &s.TargetName,
-		&expiresAt, &createdAt, &updatedAt, &s.BaseVersionID,
+		&expiresAt, &createdAt, &updatedAt, &s.BaseVersionID, &s.CheckpointKind,
 	); err != nil {
 		return UploadSession{}, err
 	}

@@ -276,6 +276,16 @@ type UploadInput struct {
 	ContentHash    string
 	IdempotencyKey string
 	BaseVersionID  string
+	// CheckpointKind 可选的版本检查点标记（P2-A5）：仅空或 session_end，
+	// 服务端白名单校验，随上传会话落到版本行。
+	CheckpointKind string
+}
+
+// PostTelemetryEvents 批量上报遥测事件（P2-A1，契约 §4.8）。服务端 202 即成功。
+func (c *Client) PostTelemetryEvents(ctx context.Context, events []telemetryEventOut) error {
+	body := map[string]any{"events": events}
+	_, _, err := c.do(ctx, http.MethodPost, "/api/v1/telemetry/events", body, nil)
+	return err
 }
 
 // CreateUpload 开上传会话。
@@ -293,6 +303,9 @@ func (c *Client) CreateUpload(ctx context.Context, in UploadInput) (UploadCreate
 	}
 	if in.BaseVersionID != "" {
 		body["base_version_id"] = in.BaseVersionID
+	}
+	if in.CheckpointKind != "" {
+		body["checkpoint_kind"] = in.CheckpointKind
 	}
 	var out UploadCreate
 	_, raw, err := c.do(ctx, http.MethodPost, "/api/v1/uploads", body, nil)

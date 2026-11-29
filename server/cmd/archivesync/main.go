@@ -66,6 +66,10 @@ const (
 	// defaultRetentionDays 是回收站保留天数（设计文档第 60/62 行冻结 30 天）。
 	defaultRetentionDays = 30
 
+	// commandRetentionDays 是终态指令行（done/failed/canceled/expired）的保留
+	// 天数（P2-A2，P1-2.1 既定口径：90 天后物理删除）。非终态行不归它管。
+	commandRetentionDays = 90
+
 	// defaultTokenTTL 是会话令牌有效期，直接取认证包的默认值（30 天），
 	// 避免同一个数字在 cmd 与 internal/auth 两处各写一遍、改一处忘另一处。
 	defaultTokenTTL = auth.DefaultTokenTTL
@@ -311,6 +315,17 @@ func serve(ctx context.Context) error {
 	stopPurge := startPeriodicPurge(ctx, lifeSvc, purgeInterval(cfg.RetentionDays))
 	defer stopPurge()
 
+	// 终态指令行清理（P2-A2）：done/failed/canceled/expired 保留 90 天。
+	// 启动先清一遍（同回收站的启动清理口径），再挂周期任务。
+	if n, err := db.DeleteFinishedCommandsBefore(ctx,
+		time.Now().AddDate(0, 0, -commandRetentionDays)); err != nil {
+		log.Printf("[command-purge] 启动清理终态指令失败（不影响服务运行）: %v", err)
+	} else if n > 0 {
+		log.Printf("[command-purge] 启动清理终态指令: 删除 %d 条（保留 %d 天）", n, commandRetentionDays)
+	}
+	stopCommandPurge := startPeriodicCommandPurge(ctx, db, purgeInterval(cfg.RetentionDays))
+	defer stopCommandPurge()
+
 	// 第二副本快照（P1-3.1，设计 §3.3/§3.4）。
 	//
 	// enabled=false（默认）时完全不构造引擎、不起后台任务——这是「零行为
@@ -346,7 +361,7 @@ func serve(ctx context.Context) error {
 	srv := &http.Server{
 		Addr: cfg.ListenAddr,
 		Handler: api.NewWithLifecycle(db, dataDir, version, authSvc, devSvc, db, upSvc, downSvc, lifeSvc).
-			WithCommands(db).WithSnapshots(snapSvc).Handler(),
+			WithCommands(db).WithSnapshots(snapSvc).WithTelemetry(api.NewTelemetryService(db)).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// 不设 WriteTimeout：后续里程碑的大文件下载是长连接流式传输，
@@ -434,6 +449,42 @@ func startPeriodicPurge(ctx context.Context, svc *api.Lifecycle, interval time.D
 				if out.Objects > 0 {
 					log.Printf("[purge] 定时清理过期回收站: 物理删除 %d 个对象、%d 个版本，删盘失败 %d 个",
 						out.Objects, out.Versions, out.FailedDeletes)
+				}
+			}
+		}
+	}()
+	return func() { stopOnce.Do(func() { close(done) }) }
+}
+
+// startPeriodicCommandPurge 起一个定时清理终态指令行的 goroutine（P2-A2），
+// 返回幂等的停止函数。仿 startPeriodicPurge：失败只记日志，不拖停服务。
+func startPeriodicCommandPurge(ctx context.Context, db *metadata.DB, interval time.Duration) func() {
+	if db == nil {
+		return func() {}
+	}
+	if interval <= 0 {
+		interval = minPurgeInterval
+	}
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-ticker.C:
+				n, err := db.DeleteFinishedCommandsBefore(ctx,
+					time.Now().AddDate(0, 0, -commandRetentionDays))
+				if err != nil {
+					log.Printf("[command-purge] 定时清理终态指令失败（下一轮重试）: %v", err)
+					continue
+				}
+				if n > 0 {
+					log.Printf("[command-purge] 定时清理终态指令: 删除 %d 条（保留 %d 天）", n, commandRetentionDays)
 				}
 			}
 		}

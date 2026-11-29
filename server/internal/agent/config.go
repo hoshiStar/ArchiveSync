@@ -109,6 +109,11 @@ type Config struct {
 		// Autostart 开机自启；向导第 3 步询问并写盘，默认关闭。
 		Autostart bool `json:"autostart"`
 	} `json:"tray"`
+	// Telemetry 是本地统计上报开关（P2-A1，拍板 a）：默认关。
+	// 关 = 完全不上报，无任何网络行为变化；开 = 按 roadmap §6 白名单事件上报。
+	Telemetry struct {
+		Enabled bool `json:"enabled"`
+	} `json:"telemetry"`
 }
 
 // Policy 返回该目标生效的冲突策略。
