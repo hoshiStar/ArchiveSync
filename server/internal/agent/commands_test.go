@@ -1559,3 +1559,63 @@ func TestFormatCommandsFits80Columns(t *testing.T) {
 		}
 	}
 }
+
+// TestCommandResolvesObjectViaServerForFreshDevice 新机被指恢复：本机 state 没有
+// 该对象的任何记录（换机续玩场景），执行器经服务端元数据反查定位目标并完成恢复
+// （验收发现②a，2026-11-29 实机联调暴露：原实现只查本地记录、直接失败）。
+func TestCommandResolvesObjectViaServerForFreshDevice(t *testing.T) {
+	f := newCommandFixture(t)
+	rec := f.s.state.Target("er")
+	rec.Files = map[string]FileRecord{}
+	f.s.state.PutTarget("er", *rec)
+
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", cmdObjID, "ver_B1")
+	scanners := map[string]*Scanner{"er": NewScanner(f.target, 0)}
+	f.s.tick(context.Background(), scanners, time.Now())
+	ev := waitEvent(t, f)
+	if !ev.OK {
+		t.Fatalf("新机应经服务端反查完成恢复，实际 %+v（%s：%s）\nagent 日志:\n%s", ev, ev.Code, ev.Summary, f.buf.String())
+	}
+	raw, err := os.ReadFile(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != saveV1 {
+		t.Fatalf("本地文件内容 = %q，期望恢复到 %q", raw, saveV1)
+	}
+	view := f.cs.commandView(t, cmd.ID)
+	if view.Status != "done" || view.Result == nil || view.Result.PreviousVersionID != "ver_B2" {
+		t.Fatalf("指令终态 = %+v，期望 done + previous_version_id=ver_B2", view)
+	}
+}
+
+// TestCommandUnknownObjectFailsViaAcceptThenFail 对象不属于本机任何已配置目标时，
+// 先 accept 再 fail：契约没有 queued → failed 迁移，未 accept 直发 fail 会被 409
+// command_not_actionable 拒绝、指令永久卡 queued 并每个轮询周期重复回执
+// （验收发现②b，2026-11-29 实机联调暴露）。
+func TestCommandUnknownObjectFailsViaAcceptThenFail(t *testing.T) {
+	f := newCommandFixture(t)
+	cmd := f.cs.createCommand(t, "dev_phone", "dev_B", "obj_unknown0000000000", "ver_B1")
+	scanners := map[string]*Scanner{"er": NewScanner(f.target, 0)}
+	f.s.tick(context.Background(), scanners, time.Now())
+	ev := waitEvent(t, f)
+	if ev.OK {
+		t.Fatalf("未知对象不应执行成功: %+v", ev)
+	}
+	view := f.cs.commandView(t, cmd.ID)
+	if view.Status != "failed" {
+		t.Fatalf("指令终态 = %s，期望 failed（不能卡 queued）\nagent 日志:\n%s", view.Status, f.buf.String())
+	}
+	if view.ErrorCode != "unknown" {
+		t.Fatalf("error_code = %s，期望 unknown", view.ErrorCode)
+	}
+	// 终态后下一轮游标越过，不再产生任何事件。
+	go func() {
+		f.s.tick(context.Background(), scanners, time.Now())
+	}()
+	select {
+	case ev := <-f.s.cmdEvents:
+		t.Fatalf("终态指令被再次处理: %+v", ev)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
