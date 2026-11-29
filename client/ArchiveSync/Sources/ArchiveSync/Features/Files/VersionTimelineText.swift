@@ -90,15 +90,16 @@ enum VersionTimelineText {
     // MARK: - 版本类型与来源设备
 
     /// 版本行的类型文案（任务卡：自动 / 手动 / 会话结束 / 恢复前 / 来自设备名）。
+    /// - 恢复前：恢复时自动固定的检查点；服务端恢复保护也置 pinned（P0-3.1），
+    ///   先判 kind 再判 pinned，否则恢复产生的版本会误显示「手动」（验收发现①，2026-11-29）。
     /// - 手动：用户手动固定（pinned 或 kind=manual）。
     /// - 会话结束：kind=session_end（服务端尚未产生该取值，前瞻映射，见本卡 notes）。
-    /// - 恢复前：恢复时自动固定的检查点。
     /// - 其余（recent / ten_minute / hourly / daily / 未知 / 缺失）→ 自动
     ///   （写入时服务端默认 recent，未知取值按自动处理，不展示内部字面量）。
     static func kindText(checkpointKind: String?, pinned: Bool) -> String {
+        if checkpointKind == "pre_restore" { return "恢复前" }
         if pinned || checkpointKind == "manual" { return "手动" }
         switch checkpointKind {
-        case "pre_restore": return "恢复前"
         case "session_end": return "会话结束"
         default: return "自动"
         }

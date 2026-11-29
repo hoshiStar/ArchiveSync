@@ -48,10 +48,13 @@ func expectTone(_ badge: VersionLabels.Badge?, _ tone: VersionLabels.Tone, _ nam
 
 // MARK: - 徽标映射（版本行）
 
-// 已固定优先：pinned=true 时无论 kind 是什么都显示「已固定」（绿），VoiceOver 读「已固定版本」。
+// 已固定：pinned=true 时显示「已固定」（绿），VoiceOver 读「已固定版本」；
+// 例外：pre_restore（服务端恢复保护同样置 pinned，验收发现①）→「恢复前」优先。
 expectEqual(VersionLabels.badge(pinned: true, checkpointKind: "daily", isCurrent: false)?.text, "已固定", "pinned=true 显示已固定")
 expectEqual(VersionLabels.badge(pinned: true, checkpointKind: "daily", isCurrent: false)?.accessibilityLabel, "已固定版本", "已固定徽标 VoiceOver 读完整文案")
 expectTone(VersionLabels.badge(pinned: true, checkpointKind: "recent", isCurrent: false), .green, "已固定徽标为绿色")
+expectEqual(VersionLabels.badge(pinned: true, checkpointKind: "pre_restore", isCurrent: false)?.text, "恢复前", "pre_restore+pinned 显示恢复前而非已固定")
+expectTone(VersionLabels.badge(pinned: true, checkpointKind: "pre_restore", isCurrent: false), .gray, "恢复前徽标为灰色")
 
 // 检查点：ten_minute / hourly / daily → 「检查点」（灰），VoiceOver 读「检查点版本」。
 expectEqual(VersionLabels.badge(pinned: false, checkpointKind: "ten_minute", isCurrent: false)?.text, "检查点", "ten_minute 显示检查点")

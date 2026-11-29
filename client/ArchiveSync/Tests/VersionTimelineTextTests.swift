@@ -167,6 +167,7 @@ struct VersionTimelineTextTests {
         expectEqual(VersionTimelineText.kindText(checkpointKind: "manual", pinned: false), "手动", "manual 显示手动")
         expectEqual(VersionTimelineText.kindText(checkpointKind: nil, pinned: true), "手动", "pinned 显示手动")
         expectEqual(VersionTimelineText.kindText(checkpointKind: "pre_restore", pinned: false), "恢复前", "pre_restore 显示恢复前")
+        expectEqual(VersionTimelineText.kindText(checkpointKind: "pre_restore", pinned: true), "恢复前", "pre_restore+pinned 显示恢复前而非手动（验收发现①）")
         expectEqual(VersionTimelineText.kindText(checkpointKind: "session_end", pinned: false), "会话结束", "session_end 显示会话结束")
         expectEqual(VersionTimelineText.kindText(checkpointKind: nil, pinned: false), "自动", "kind 缺失显示自动")
         expectEqual(VersionTimelineText.kindText(checkpointKind: "future_kind", pinned: false), "自动", "未知 kind 显示自动")
