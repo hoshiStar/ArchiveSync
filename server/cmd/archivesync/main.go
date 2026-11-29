@@ -292,6 +292,7 @@ func serve(ctx context.Context) error {
 	// 变化」的实现方式：不创建 dest_dir、不读 runs、不碰主存储。
 	// 引擎对主存储只读（Open + VACUUM INTO 源），写入全部落在 dest_dir。
 	stopSnapshots := func() {}
+	var snapEngine *snapshot.Engine
 	if cfg.Snapshot.Enabled {
 		eng, err := snapshot.NewEngine(db.DB, store, snapshot.Options{
 			UserID:        metadata.DefaultUserID,
@@ -303,6 +304,7 @@ func serve(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("初始化第二副本快照失败: %w", err)
 		}
+		snapEngine = eng
 		log.Printf("第二副本快照已启用: 目标 %s，间隔 %d 小时（runs 留 %d 份，DB 留 %d 份）",
 			cfg.Snapshot.DestDir, cfg.Snapshot.IntervalHours, cfg.Snapshot.KeepRuns, cfg.Snapshot.KeepDB)
 		stopSnapshots = startPeriodicSnapshots(ctx, eng,
@@ -310,10 +312,16 @@ func serve(ctx context.Context) error {
 	}
 	defer stopSnapshots()
 
+	// 快照端点服务（P1-3.2，契约 §4.7）：恒装配。enabled=true 时端点接线引擎
+	// （POST 手动触发异步执行、GET 读最近 runs 摘要）；enabled=false 时引擎为
+	// nil，端点把请求映射成 400 snapshot_not_configured——客户端可诊断「功能
+	// 未开启」，后台调度与 dest_dir 创建仍只在 enabled=true 时发生。
+	snapSvc := api.NewSnapshotService(ctx, snapEngine)
+
 	srv := &http.Server{
 		Addr: cfg.ListenAddr,
 		Handler: api.NewWithLifecycle(db, dataDir, version, authSvc, devSvc, db, upSvc, downSvc, lifeSvc).
-			WithCommands(db).Handler(),
+			WithCommands(db).WithSnapshots(snapSvc).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// 不设 WriteTimeout：后续里程碑的大文件下载是长连接流式传输，
