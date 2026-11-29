@@ -558,9 +558,71 @@ Tailscale，「一键切换 / 切回」不适用于 ZeroTier 场景，地址需�
 - [ ] 证书 SAN 增补魔术域名后，已信任根证书的设备无需重做两步信任。
 - [ ] ZeroTier 备选在至少一台真机上走通 8.6 全步骤。
 
-## 9. 当前未覆盖（整体）
+## 9. 第二副本快照与恢复（P1-3）
+
+第二副本是「主存储（整个数据目录）损坏后能完整恢复」的保险：快照引擎对主存储
+**只读**（`VACUUM INTO` 取 DB 一致性快照 + 逐文件复制并 SHA-256 对账），写入全部
+落在第二副本目录。设计节见 `docs/P1-3-第二副本-设计-2026-11-29.md`，季度恢复
+演练手册见 `docs/snapshot-drill.md`（已按手册实跑一遍留证）。
+
+### 9.1 配置（archivesync.json 的 snapshot 段）
+
+```json
+"snapshot": {
+  "enabled": true,
+  "dest_dir": "E:\\ArchiveSync\\backup",
+  "interval_hours": 24,
+  "keep_runs": 30,
+  "keep_db": 3
+}
+```
+
+- `enabled` 默认 **false**：不构造引擎、不起后台任务、不创建 dest_dir、不读 runs、
+  不碰主存储——对既有部署零行为变化；这也是回滚预案（关掉即停）。
+- `enabled=true` 时 `dest_dir` 必填，缺失拒绝启动；建议放在另一块物理盘。
+- 间隔/保留缺省取 24 小时、runs 记录 30 份、DB 快照 3 份（设计 §4.1）。
+
+### 9.2 第二副本目录布局
+
+```text
+<dest_dir>/
+├── manifest.json   冻结的清单（版本全集 + storage_key + SHA-256 + 计数）
+├── db/             元数据库一致性快照（VACUUM INTO，quick_check 门禁）
+├── objects/        逐版本内容文件（与主存储 storage_key 同布局）
+└── runs/           每轮运行记录（状态/计数/最近成功时间）
+```
+
+### 9.3 日常运维
+
+```powershell
+# 快照状态 / 历史运行（80 列人话表）
+archivesync-server.exe snapshots -config archivesync.json
+
+# 全量对账：缺失 / 哈希不符 / 孤儿 分列；有异常时非零退出
+archivesync-server.exe snapshots verify -config archivesync.json
+```
+
+服务端运维可用 `POST /api/v1/server/snapshots`（202 受理异步执行；进行中重复
+触发 409）与 `GET /api/v1/server/snapshots`（状态与 runs 记录一致），契约 §4.7。
+
+### 9.4 恢复（主存储被毁时）
+
+```powershell
+# 恢复到全新数据目录；恢复完成即可直接启动服务端验证
+archivesync-server.exe restore-from-snapshot E:\ArchiveSync\backup -data-dir E:\ArchiveSync\data
+```
+
+语义边界（按实测校准）：
+
+1. 三阶段：完整性校验（缺失/哈希不符分列清单、非零退出、目标目录零写入）→
+   逐文件恢复（已存在且哈希一致跳过；不一致报错退出，`-force` 也不覆盖）→ DB 放回。
+2. 目标目录非空默认拒绝，`-force` 才覆盖三件套。
+3. 回到的是**快照时点**：快照之后新上传的版本与新配对的设备不在库中，需重新配对。
+
+## 10. 当前未覆盖（整体）
 
 - 上传下载内容传输、分块续传、双向同步、版本清理、回收站：只有接口骨架。
 - 配额与存储告警：MVP 不设配额（第 134 行），磁盘写满时任务失败并给可读错误。
-- 备份与恢复演练：已交付（脚本 `backup.ps1` + 恢复演练实测），见 §6 与任务 #20 交付帖。
+- 备份与恢复演练：已交付（脚本 `backup.ps1` + 恢复演练实测），见 §6 与任务 #20 交付帖；
+  第二副本快照与恢复见 §9（P1-3，`docs/snapshot-drill.md` 手册实跑留证）。
 - Caddy 自身注册成 Windows 服务（见 7.8）。
