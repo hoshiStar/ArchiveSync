@@ -416,6 +416,11 @@ func tipFor(s tray.State, detail string) string {
 }
 
 // anyGameRunning 汇总所有目标的 pause_when_running 进程名，任一在跑即命中。
+// 探针统一走 agent.MatchedProcesses（Windows 是 Toolhelp32 原生快照）：
+// 本地曾用 spawn tasklist 的实现，与 agent 侧同病——Defender/WMI 钩子下
+// 单次 24–34s，GameRunningTick 每 30s 一次的「暂停到游戏退出」解除检查
+// 与接力弹窗门控都被拖到分钟级（验收发现⑤，2026-11-29 实机验收）。
+// 探测失败按「未运行」处理——后果只是少跳过一轮，不会误暂停。
 func anyGameRunning(cfg *agent.Config) bool {
 	seen := map[string]bool{}
 	var names []string
@@ -432,34 +437,7 @@ func anyGameRunning(cfg *agent.Config) bool {
 			}
 		}
 	}
-	for _, n := range names {
-		if processRunning(n) {
-			return true
-		}
-	}
-	return false
-}
-
-// processRunning 是最小进程名探测：darwin 用 pgrep，Windows 用 tasklist。
-// 探测失败按「未运行」处理——后果只是少跳过一轮，不会误暂停。
-func processRunning(name string) bool {
-	switch runtime.GOOS {
-	case "darwin":
-		cmd := exec.Command("pgrep", "-x", name)
-		hideConsoleWindow(cmd)
-		return cmd.Run() == nil
-	case "windows":
-		image := strings.TrimSuffix(strings.ToLower(name), ".exe")
-		cmd := exec.Command("tasklist", "/FI", "IMAGENAME eq "+image+".exe", "/NH", "/FO", "CSV")
-		hideConsoleWindow(cmd)
-		out, err := cmd.Output()
-		if err != nil {
-			return false
-		}
-		return strings.Contains(strings.ToLower(string(out)), `"`+image)
-	default:
-		return false
-	}
+	return len(agent.MatchedProcesses(names)) > 0
 }
 
 // openPath 用系统默认方式打开文件/URL。
