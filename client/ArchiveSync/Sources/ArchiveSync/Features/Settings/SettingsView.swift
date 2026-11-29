@@ -9,16 +9,33 @@
 //  - E3 网络策略：仅 Wi-Fi 开关默认关（允许蜂窝）+低电量说明文字。
 //  - E4 存储与回收站策略：只读（5 版本/30 天/4 GB/8 MB/并发 3，标注初值）。
 //  - E5 关于与诊断：App 版本构建号+诊断导出（不含文件内容）。
+//  - P1-2.4：E1 增加「备份与签名」（备份证明行 + 签名到期估算行）与「通知」
+//    开关组（三类，默认全开可关；授权被拒绝时给「去开启」指引）；E5 分发方式
+//    行增加签名到期估算与诚实边界说明。全部文案常量在 NotificationDecision。
 //
-//  ⚠️ 本源码未经 Mac 编译验证（Task #19）。
+//  P1-2.4 已过 xcodebuild 模拟器编译。
 //
 
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
+    // P1-2.4：通知授权状态（拒绝时显示指引）。
+    @ObservedObject private var notifier = NotificationCoordinator.shared
+
     var body: some View {
         // 外层 NavigationView 由 RootView.MainTabView 提供（避免双导航条）。
         List {
+            // P1-2.4（体验 14/17）：备份证明 + 签名到期估算。
+            Section {
+                proofRow
+                countdownRow
+            } header: {
+                Text(NotificationDecision.backupProofSectionHeader)
+            } footer: {
+                Text(NotificationDecision.backupProofFooterNote)
+            }
+
             Section {
                 NavigationLink(destination: DeviceManagementView()) {
                     Label("设备管理", systemImage: "iphone.and.arrow.forward")
@@ -35,9 +52,77 @@ struct SettingsView: View {
             } footer: {
                 Text("版本与回收站策略由服务器统一执行；本页仅展示当前生效值。")
             }
+
+            // P1-2.4：三类通知开关（默认全开可关）+ 授权拒绝指引。
+            Section {
+                Toggle(NotificationDecision.switchRestoreRowTitle,
+                       isOn: notifier.switchBinding(.restore))
+                Toggle(NotificationDecision.switchBackupFailureRowTitle,
+                       isOn: notifier.switchBinding(.backupFailure))
+                Toggle(NotificationDecision.switchFirstBackupRowTitle,
+                       isOn: notifier.switchBinding(.firstBackup))
+                if notifier.authorizationDenied {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(NotificationDecision.deniedGuidanceText)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                        // iOS 15 无法从 App 内直达「通知」设置页（如实处理）：
+                        // 此按钮落在本 App 的系统设置页，路径见上方指引。
+                        Button(NotificationDecision.openSystemSettingsButtonTitle) {
+                            openSystemSettings()
+                        }
+                        .font(.callout)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text(NotificationDecision.notifySectionHeader)
+            } footer: {
+                Text(NotificationDecision.notifySectionFooter)
+            }
         }
         .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { notifier.refreshAuthorizationState() }
+    }
+
+    /// 备份证明行（体验 14）：取不到数据时显示占位，不虚假展示。
+    private var proofRow: some View {
+        HStack(alignment: .top) {
+            Text("备份状态").foregroundColor(.secondary)
+            Spacer()
+            Text(NotificationCoordinator.currentBackupProofLine()
+                 ?? NotificationDecision.backupProofPlaceholder)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    /// 签名到期估算行（体验 17）：估算语义见 footer 与 E5 说明。
+    private var countdownRow: some View {
+        HStack(alignment: .top) {
+            Text(NotificationDecision.signatureCountdownLabel).foregroundColor(.secondary)
+            Spacer()
+            Text(notifier.signatureCountdownLine())
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func openSystemSettings() {
+        // openSettingsURLString 只能落到本 App 的系统设置页，不能直达「通知」子页
+        // （iOS 15 约束）；准确路径已在指引文案中给出。
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+        }
+    }
+}
+
+// MARK: - P1-2.4 通知开关绑定（协调器持有持久化，视图只做绑定）
+
+extension NotificationCoordinator {
+    /// @AppStorage 等价的开关绑定（UserDefaults 落盘；默认值在协调器解析）。
+    func switchBinding(_ key: NotificationDecision.SwitchKey) -> Binding<Bool> {
+        Binding(get: { [weak self] in self?.isSwitchOn(key) ?? key.defaultValue },
+                set: { [weak self] in self?.setSwitch(key, on: $0) })
     }
 }
 
@@ -168,6 +253,8 @@ struct StoragePolicyView: View {
 
 struct AboutDiagnosticsView: View {
     @State private var copied = false
+    // P1-2.4：签名倒计时与通知共用协调器实例（首启时间一次写入持久化）。
+    @ObservedObject private var notifier = NotificationCoordinator.shared
 
     private var appVersion: String {
         let info = Bundle.main.infoDictionary
@@ -176,16 +263,24 @@ struct AboutDiagnosticsView: View {
         return "\(v)（构建 \(b)）"
     }
 
+    /// 距签名到期约 N 天（7 天周期估算；重签后周期按重签当天重新计算）。
+    private var countdown: String {
+        notifier.signatureCountdownLine()
+    }
+
     var body: some View {
         List {
             Section {
                 row("App 版本", appVersion)
-                row("分发方式", "免费 Apple ID 个人签名（7 天有效，需每 7 天重签）")
+                row("分发方式", "免费 Apple ID 个人签名（7 天有效，需重签）")
+                // P1-2.4（体验 17）：签名到期估算倒计时（估算语义，见 footer）。
+                row(NotificationDecision.signatureCountdownLabel, countdown)
                 row("最低系统", "iOS / iPadOS 15.0")
             } header: {
                 Text("关于")
             } footer: {
-                Text("免费个人签名的构建 7 天后过期；若 App 无法打开，用 Xcode 重新运行即可（见 client/README.md）。")
+                Text(NotificationDecision.signatureCountdownFooter
+                     + "若 App 无法打开，用 Xcode 重新运行即可（见 client/README.md）。")
             }
             Section {
                 Button {

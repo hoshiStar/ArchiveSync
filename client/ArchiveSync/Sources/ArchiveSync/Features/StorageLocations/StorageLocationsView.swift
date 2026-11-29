@@ -67,6 +67,9 @@ struct StorageLocationsView: View {
     /// 已连接态的 D1 私有云卡片（P1-2.5）：余量数据在手时显示「已用 / 剩余」
     /// 并可点击进占用明细页（StorageDetailView）；取不到时退回原基础态，
     /// 不给一个会开出空页面的假入口（ui-spec G-4 收口口径）。
+    /// P1-2.4（体验 14）：常驻「上次成功备份 · 已验证」一行（备份证明），
+    /// 数据取最近有传输的成功轮（哈希校验通过）；取不到时退化为上次同步时间
+    /// 并注明，与 P1-2.5 余量卡片同规则——不做虚假展示。
     @ViewBuilder
     private var pairedCard: some View {
         if vm.usageLine != nil {
@@ -77,6 +80,7 @@ struct StorageLocationsView: View {
                         Text("已连接").font(.callout.weight(.medium))
                         Text(vm.usageLine ?? "")
                             .font(.caption2).foregroundColor(.secondary)
+                        proofLine
                         Text("已同步到第 \(vm.lastSeq) 条变更（服务器最新 \(vm.latestSeq)）")
                             .font(.caption2).foregroundColor(.secondary)
                     }
@@ -87,11 +91,20 @@ struct StorageLocationsView: View {
                 Image(systemName: "checkmark.icloud").foregroundColor(.green)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("已连接").font(.callout.weight(.medium))
+                    proofLine
                     Text("已同步到第 \(vm.lastSeq) 条变更（服务器最新 \(vm.latestSeq)）")
                         .font(.caption2).foregroundColor(.secondary)
                 }
             }
         }
+    }
+
+    /// 备份证明行（P1-2.4）：无任何记录时显示占位（完成首次同步后显示）。
+    private var proofLine: some View {
+        Text(NotificationCoordinator.currentBackupProofLine()
+             ?? NotificationDecision.backupProofPlaceholder)
+            .font(.caption2)
+            .foregroundColor(.secondary)
     }
 
     @ViewBuilder

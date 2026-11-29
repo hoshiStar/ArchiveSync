@@ -664,6 +664,15 @@ struct FileDetailView: View {
             }
             guard pollActive, remoteCommand?.commandID == card.commandID else { return }
             if let fresh = await SyncEngine.shared.fetchCommand(id: card.commandID) {
+                // P1-2.4：状态迁移 → 通知协调器（「进行中 → 终态」判定在协调器，
+                // 重复轮询同一终态不会重复通知；开关关闭时静默）。
+                NotificationCoordinator.shared.remoteCommandStatusChanged(
+                    commandID: card.commandID,
+                    previousStatus: card.view?.status,
+                    newStatus: fresh.status,
+                    targetName: card.targetDeviceName,
+                    fileName: item?.name,
+                    errorCode: fresh.errorCode)
                 remoteCommand?.view = fresh
                 remoteCommand?.pollFailed = false
             } else {
