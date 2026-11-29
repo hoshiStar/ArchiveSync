@@ -676,22 +676,59 @@ func MatchedProcesses(names []string) []string {
 		cmd := exec.Command("tasklist", "/FO", "CSV", "/NH")
 		hideConsoleWindow(cmd)
 		out, err = cmd.Output()
-	} else {
-		cmd := exec.Command("ps", "-A", "-o", "comm=")
-		hideConsoleWindow(cmd)
-		out, err = cmd.Output()
+		if err != nil {
+			return nil
+		}
+		// Windows 进程退出即从列表消失（无僵尸态），沿用整表子串匹配。
+		return matchProcessText(strings.ToLower(string(out)), names)
 	}
+	// macOS/Unix 用 stat= 列携带进程状态：僵尸（Z）与正在退出（E）的进程
+	// 已不在运行，必须跳过——否则残留僵尸会让暂停与守卫永远命中
+	//（验收发现③，2026-11-29 实机联调：UE 态残留进程连续触发 game_running）。
+	cmd := exec.Command("ps", "-A", "-o", "stat=,comm=")
+	hideConsoleWindow(cmd)
+	out, err = cmd.Output()
 	if err != nil {
 		return nil
 	}
-	text := strings.ToLower(string(out))
+	return matchUnixProcessOutput(string(out), names)
+}
+
+// matchProcessText 在（已小写化的）进程列表文本里找命中的目标名，去重、跳过空名。
+func matchProcessText(text string, names []string) []string {
+	seen := map[string]bool{}
 	var matched []string
 	for _, n := range names {
-		if n == "" {
+		if n == "" || seen[n] {
 			continue
 		}
 		if strings.Contains(text, strings.ToLower(n)) {
+			seen[n] = true
 			matched = append(matched, n)
+		}
+	}
+	return matched
+}
+
+// matchUnixProcessOutput 解析 `ps -A -o stat=,comm=` 输出：stat 含 Z（zombie）或
+// E（trying to exit）的行是已死进程，跳过；其余行按 comm 子串命中目标名（去重）。
+func matchUnixProcessOutput(out string, names []string) []string {
+	var matched []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		stat, comm, _ := strings.Cut(line, " ")
+		if strings.ContainsAny(stat, "ZE") {
+			continue
+		}
+		for _, n := range matchProcessText(strings.ToLower(comm), names) {
+			if !seen[n] {
+				seen[n] = true
+				matched = append(matched, n)
+			}
 		}
 	}
 	return matched
