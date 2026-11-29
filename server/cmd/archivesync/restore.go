@@ -37,7 +37,7 @@ const restoreUsage = `用法: archivesync restore-from-snapshot <第二副本目
 
 恢复语义边界（详见 server/docs/snapshot-drill.md）:
   - 恢复的是快照时点的版本全集（含当前版本指针、已固定版本与检查点）;
-  - 恢复后变更记录从新起步, 设备需要重新配对;
+  - 变更记录（changelog）从快照时点新起步, 快照之后新配对的设备需要重新配对;
   - 主存储与第二副本是同一台服务器的两次实例化, 不能同时运行。
 `
 
@@ -145,5 +145,5 @@ func printRestoreSummary(res *restore.Result, stdout io.Writer) {
 	fmt.Fprintf(stdout, "启动服务端验证:\n")
 	fmt.Fprintf(stdout, "  archivesync -data-dir %s -listen 127.0.0.1:8080\n", res.DataDir)
 	fmt.Fprintf(stdout, "  然后访问 http://127.0.0.1:8080/healthz 确认服务正常；核对无误后按 server/docs/snapshot-drill.md 完成恢复演练的抽查步骤。\n")
-	fmt.Fprintf(stdout, "提醒: 恢复的是快照时点的版本全集，变更记录从新起步，设备需要重新配对；新旧两套实例不要同时运行。\n")
+	fmt.Fprintf(stdout, "提醒: 恢复的是快照时点的版本全集，变更记录与设备状态回到快照时点（快照之后新配对的设备需要重新配对）；新旧两套实例不要同时运行。\n")
 }
