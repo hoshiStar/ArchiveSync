@@ -43,8 +43,9 @@ type FailedFile struct {
 	Error      string `json:"error"`
 }
 
-// runRecordEntry 是一条已落盘的运行记录及其文件名（不含扩展名）。
-type runRecordEntry struct {
+// RunEntry 是一条已落盘的运行记录及其文件名（不含扩展名）。Name 是 runs/<ts>.json
+// 的时间戳，可按字符串比较即按时间比较。
+type RunEntry struct {
 	Name string
 	RunRecord
 }
@@ -86,9 +87,11 @@ func writeRunRecord(destDir, ts string, rec *RunRecord) error {
 	return nil
 }
 
-// readRunRecords 读全部运行记录，按文件名升序返回。
+// ReadRunRecords 读全部运行记录，按文件名（时间戳）升序返回。
 // 损坏的记录文件跳过：崩溃可能留下半个 JSON，清理与补跑判定不能被它卡死。
-func readRunRecords(destDir string) ([]runRecordEntry, error) {
+// 导出给 P1-3.2 使用：状态端点取「最近一次记录」（取末位），CLI `snapshots`
+// 子命令列最近历史。
+func ReadRunRecords(destDir string) ([]RunEntry, error) {
 	runsDir := filepath.Join(destDir, dirRuns)
 	entries, err := os.ReadDir(runsDir)
 	if os.IsNotExist(err) {
@@ -97,7 +100,7 @@ func readRunRecords(destDir string) ([]runRecordEntry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: 读取 runs 目录失败: %w", err)
 	}
-	var out []runRecordEntry
+	var out []RunEntry
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -110,7 +113,7 @@ func readRunRecords(destDir string) ([]runRecordEntry, error) {
 		if err := json.Unmarshal(body, &rec); err != nil {
 			continue // 损坏记录跳过
 		}
-		out = append(out, runRecordEntry{Name: strings.TrimSuffix(e.Name(), ".json"), RunRecord: rec})
+		out = append(out, RunEntry{Name: strings.TrimSuffix(e.Name(), ".json"), RunRecord: rec})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
@@ -120,7 +123,7 @@ func readRunRecords(destDir string) ([]runRecordEntry, error) {
 // 记录时用 manifest.last_snapshot_at 兜底（调度「启动补跑」判定用）。
 // 从未成功过返回 ok=false。
 func LastSuccessAt(destDir string) (time.Time, bool, error) {
-	entries, err := readRunRecords(destDir)
+	entries, err := ReadRunRecords(destDir)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -201,7 +204,7 @@ func dbTimestamp(name string) (string, bool) {
 
 // newestSuccessRecordName 返回最近一次成功 run 记录的名字（时间戳）。
 func newestSuccessRecordName(destDir string) (string, error) {
-	entries, err := readRunRecords(destDir)
+	entries, err := ReadRunRecords(destDir)
 	if err != nil {
 		return "", err
 	}
