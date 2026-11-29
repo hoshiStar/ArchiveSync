@@ -147,6 +147,17 @@ func main() {
 	}
 	defer closeLogFile()
 
+	// 子命令（如 restore-from-snapshot）：一次性动作，不走服务启动路径。
+	// Windows 服务由 SCM 拉起，不会带子命令参数；显式传入时这里直接接管，
+	// 错误以非零码退出（任务卡验收：校验失败非零退出）。
+	if handled, err := dispatchSubcommand(os.Args[1:]); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// 被 SCM 拉起时走服务协议；否则按普通前台程序跑。
 	// isWindowsService 出错（例如某些受限环境查不到父进程）时按前台处理，
 	// 不能因为探测失败就让程序起不来。
