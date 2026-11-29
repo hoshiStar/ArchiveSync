@@ -25,17 +25,54 @@ struct RootView: View {
 
 /// 四页签（ui-spec §1：文件 / 同步 / 位置 / 设置）。
 /// iOS 15 用 TabView + NavigationView（NavigationStack 是 iOS 16+，tech-spec §7）。
+/// iPad 导航容器按 ui-spec §12 渐进口径分层（验收发现④，2026-11-29）：
+/// 裸 NavigationView 在 iPad 默认双栏，iOS 16 上侧栏默认收起、detail 空白——
+/// iOS 17+ 用 NavigationSplitView 兑现双栏（侧栏默认展开）；iOS 15/16 以 .stack
+/// 单栏规避收起态空白（列表全宽，与 iPhone 一致）。
 struct MainTabView: View {
     var body: some View {
         TabView {
-            NavigationView { FilesView() }
+            TabNavigation { FilesView() }
                 .tabItem { Label("文件", systemImage: "folder") }
-            NavigationView { SyncCenterView() }
+            TabNavigation { SyncCenterView() }
                 .tabItem { Label("同步", systemImage: "arrow.triangle.2.circlepath") }
-            NavigationView { StorageLocationsView() }
+            TabNavigation { StorageLocationsView() }
                 .tabItem { Label("位置", systemImage: "internaldrive") }
-            NavigationView { SettingsView() }
+            TabNavigation { SettingsView() }
                 .tabItem { Label("设置", systemImage: "gearshape") }
         }
+    }
+}
+
+/// 页签导航容器（ui-spec §12 渐进口径，验收发现④）：
+/// - iOS 17+：NavigationSplitView 双栏，columnVisibility 常驻展开；detail 未选中
+///   时显示占位空态。侧栏内的 NavigationLink 在 SplitView 下先推入侧栏列，
+///   push 到 detail 列的语义待真机联调确认后再细化。
+/// - iOS 15/16：NavigationView + .stack 单栏。
+struct TabNavigation<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if #available(iOS 17, *) {
+            NavigationSplitView(columnVisibility: .constant(.all)) {
+                content()
+            } detail: {
+                TabDetailPlaceholder()
+            }
+        } else {
+            NavigationView { content() }
+                .navigationViewStyle(.stack)
+        }
+    }
+}
+
+/// 双栏 detail 未选中时的占位空态（人话文案；仅 iOS 17+ 分支参与编译使用）。
+@available(iOS 17, *)
+struct TabDetailPlaceholder: View {
+    var body: some View {
+        ContentUnavailableView(
+            "从左侧选择要查看的内容",
+            systemImage: "sidebar.left",
+            description: Text("文件夹与文件都会在这里打开。"))
     }
 }

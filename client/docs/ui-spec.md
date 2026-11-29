@@ -473,7 +473,7 @@ changelog 六种 operation 的用户可见处置：
 ## 12. 性能与 iPad 适配约束（iPad Air 2 实测设备）
 
 - 列表采用懒加载与复用（长列表流畅度是 Air2 冒烟验收的一部分，设计文档 L314/L336）；网格缩略图模式在 Air2 上默认关闭（列表为默认）。
-- iPad 采用双栏（侧边文件夹树 + 右侧内容）承载同一层级树（§1.2），iOS 15 用 `NavigationView` 双栏 + `#available` 渐进升级，不依赖 iOS 17 新 API。
+- iPad 采用双栏（侧边文件夹树 + 右侧内容）承载同一层级树（§1.2）。渐进升级口径（验收发现④，2026-11-29）：**iOS 17+** 用 `NavigationSplitView`（`columnVisibility` 常驻展开，兑现双栏；detail 未选中显示占位空态，侧栏内 push 到 detail 列的语义待真机联调确认）；**iOS 15/16** 裸 `NavigationView` 双栏平台上侧栏默认收起、detail 空白（平台行为），暂以 `.stack` 单栏规避空白（列表全宽，与 iPhone 一致）。
 - 大文件传输期间前台 UI 不做整文件读入（预览走系统 QuickLook 流式）；进度更新节流（≥100ms 间隔），避免 Air2 上过度刷新。
 - 动态字体与深色模式全量支持（系统标准，无自定义字体锁死）。
 
