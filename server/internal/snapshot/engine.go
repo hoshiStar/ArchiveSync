@@ -59,7 +59,6 @@ type Engine struct {
 	userID string
 
 	serverVersion string
-	dataDir       string
 	destDir       string
 	keepRuns      int
 	keepDB        int
@@ -97,13 +96,6 @@ func NewEngine(mainDB *sql.DB, source storage.Store, opts Options) (*Engine, err
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: 解析目标目录 %q 失败: %w", opts.DestDir, err)
 	}
-	// 主存储根：从 source 取（LocalStore.Root 是 dataDir 绝对路径）。
-	// 接口没有 Root 方法，这里退而求其次由调用方保证 source 与 dataDir 同根；
-	// 引擎实际只通过 source.Open 读内容，不拼主存储路径。
-	dataDir := ""
-	if local, ok := source.(*storage.LocalStore); ok {
-		dataDir = local.Root()
-	}
 	for _, sub := range []string{dirDB, dirObjects, dirRuns, dirTmp} {
 		if err := os.MkdirAll(filepath.Join(destDir, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("snapshot: 创建第二副本目录 %s 失败: %w", sub, err)
@@ -126,7 +118,6 @@ func NewEngine(mainDB *sql.DB, source storage.Store, opts Options) (*Engine, err
 		source:        source,
 		userID:        userID,
 		serverVersion: opts.ServerVersion,
-		dataDir:       dataDir,
 		destDir:       destDir,
 		keepRuns:      keepRuns,
 		keepDB:        keepDB,
