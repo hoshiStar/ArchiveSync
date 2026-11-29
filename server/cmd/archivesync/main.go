@@ -158,6 +158,20 @@ func main() {
 		return
 	}
 
+	// ---- 服务端子命令分发（P1-3.2；注册集中在 runSubcommand，一处清晰代码块）----
+	//
+	// 规则：第一个参数不以「-」开头即视为子命令名；其余情形（无参数、纯 flag）
+	// 按服务端进程启动处理——与既有调用方式（archivesync -config …）完全兼容。
+	// 当前子命令：snapshots / snapshots verify；P1-3.3 将在此并集
+	// restore-from-snapshot（合并冲突按并集解决，各自新增 case）。
+	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
+		if err := runSubcommand(os.Args[1:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "错误:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if err := run(); err != nil {
 		log.Printf("启动失败: %v", err)
 		os.Exit(1)
