@@ -44,7 +44,12 @@ func newDrillEnv(t *testing.T) *drillEnv {
 	if err != nil {
 		t.Fatalf("打开元数据库失败: %v", err)
 	}
-	t.Cleanup(func() { env.db.Close() })
+	t.Cleanup(func() {
+		// destroyMainStorage 可能已提前关库并置 nil（发现⑦），跳过即可。
+		if env.db != nil {
+			env.db.Close()
+		}
+	})
 	// objects.user_id 外键指向 users：与 serve() 相同，先建固定用户行。
 	if err := env.db.EnsureUser(ctx, metadata.DefaultUserID, "演练用户"); err != nil {
 		t.Fatalf("初始化用户记录失败: %v", err)
@@ -103,8 +108,20 @@ func (e *drillEnv) runSnapshot(t *testing.T) (*snapshot.Manifest, *snapshot.RunR
 }
 
 // destroyMainStorage 模拟「主存储被毁」：整个 dataDir 原地清空。
+//
+// 先显式关掉元数据库再清空：Windows 上 SQLite 打开中的库文件（含 WAL 旁路）
+// 不能被 RemoveAll，会报「被另一进程使用」——POSIX 允许 unlink 打开中的文件，
+// 所以 macOS 上从未暴露（验收发现⑦，2026-11-29 Windows 实机回归）。
+// 演练语义本来就要求「库已随主存储一起被毁」，先关库更贴合口径。
+// t.Cleanup 里的 Close 依然会跑：sql.DB.Close 幂等，重复调用安全。
 func (e *drillEnv) destroyMainStorage(t *testing.T) {
 	t.Helper()
+	if e.db != nil {
+		if err := e.db.Close(); err != nil {
+			t.Fatalf("关闭元数据库失败: %v", err)
+		}
+		e.db = nil
+	}
 	if err := os.RemoveAll(e.dataDir); err != nil {
 		t.Fatalf("清空主存储失败: %v", err)
 	}
