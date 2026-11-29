@@ -212,9 +212,11 @@ func (e *Engine) Run(ctx context.Context, trigger string) (*RunRecord, error) {
 
 	if len(failed) > 0 {
 		// 本轮失败：DB 快照与 tmp 残留都不留（manifest 不写，真相源保持
-		// 上一个完整全集），下一轮从增量判定重新补齐。
+		// 上一个完整全集），下一轮从增量判定重新补齐。DB 已回收，记录里
+		// 不再引用它，防止恢复侧（P1-3.3）误取失败轮的 DB。
 		e.removeRunDB(dbName)
 		e.sweepTmp()
+		rec.DBFile = ""
 		return e.finish(rec, ts, started,
 			fmt.Errorf("snapshot: %d/%d 个文件复制失败（下一轮自动补齐），首个: %s: %s",
 				len(failed), len(plan), failed[0].StorageKey, failed[0].Error))
@@ -225,6 +227,7 @@ func (e *Engine) Run(ctx context.Context, trigger string) (*RunRecord, error) {
 	if err := WriteManifest(e.destDir, m); err != nil {
 		e.removeRunDB(dbName)
 		e.sweepTmp()
+		rec.DBFile = ""
 		return e.finish(rec, ts, started, err)
 	}
 	rec.Status = statusSuccess

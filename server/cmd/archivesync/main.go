@@ -411,12 +411,14 @@ func startPeriodicPurge(ctx context.Context, svc *api.Lifecycle, interval time.D
 // startPeriodicSnapshots 起一个定时快照 goroutine（仿 startPeriodicPurge 模式：
 // goroutine + ticker + ctx 取消），返回幂等的停止函数。
 //
-// 与 startPeriodicPurge 的两点差异：
+// 与 startPeriodicPurge 的三点差异：
 //   - 启动时先做「补跑判定」：距上次成功快照（读 runs/manifest）超过间隔，
 //     或从未成功过 → 立即跑一次。否则每日快照在进程每天重启的部署形态下
 //     （计划任务/服务每天重启）可能永远等不到 ticker 到点。
 //   - 失败只记日志不退出：外接盘未挂载等故障靠下轮自动重试（最终一致），
 //     recent 结果可在 runs 记录里查看（P1-3.2 出状态端点）。
+//   - 停止函数会取消派生 ctx 并等待 goroutine 退出：保证调用方（serve 的
+//     defer 链）继续往下走时（关 HTTP、关数据库）不再有快照在后台写盘。
 func startPeriodicSnapshots(ctx context.Context, eng *snapshot.Engine, interval time.Duration) func() {
 	if eng == nil {
 		return func() {}
@@ -424,28 +426,40 @@ func startPeriodicSnapshots(ctx context.Context, eng *snapshot.Engine, interval 
 	if interval <= 0 {
 		interval = time.Duration(defaultSnapshotIntervalHours) * time.Hour
 	}
+	// 派生 ctx：停止时先取消，让执行中的一轮快照尽快中断（VACUUM INTO 与
+	// 逐文件复制都走 ctx），再等 goroutine 退出。
+	sctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	stopped := make(chan struct{})
 	var stopOnce sync.Once
 	go func() {
+		defer close(stopped)
+		defer cancel()
 		if last, ok, err := snapshot.LastSuccessAt(eng.DestDir()); err != nil {
 			log.Printf("[snapshot] 读取上次成功快照时间失败（跳过启动补跑判定，按定时执行）: %v", err)
 		} else if !ok || time.Since(last) > interval {
-			logSnapshotResult(runSnapshot(ctx, eng, "startup"))
+			logSnapshotResult(runSnapshot(sctx, eng, "startup"))
 		}
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-sctx.Done():
 				return
 			case <-done:
 				return
 			case <-ticker.C:
-				logSnapshotResult(runSnapshot(ctx, eng, "schedule"))
+				logSnapshotResult(runSnapshot(sctx, eng, "schedule"))
 			}
 		}
 	}()
-	return func() { stopOnce.Do(func() { close(done) }) }
+	return func() {
+		stopOnce.Do(func() {
+			cancel()
+			close(done)
+			<-stopped
+		})
+	}
 }
 
 // runSnapshot 执行一轮快照，返回摘要字符串（成功）或错误。

@@ -579,6 +579,9 @@ func TestEngineSnapshotCrashSafety(t *testing.T) {
 	if rec2 == nil || rec2.Status != statusFailed {
 		t.Fatalf("运行记录应为 failed: %+v", rec2)
 	}
+	if rec2.DBFile != "" {
+		t.Errorf("失败轮的运行记录不应引用已回收的 DB 快照: %q", rec2.DBFile)
+	}
 	if len(rec2.FailedFiles) != 1 || rec2.FailedFiles[0].StorageKey != victim.StorageKey {
 		t.Errorf("失败清单不符: %+v", rec2.FailedFiles)
 	}
