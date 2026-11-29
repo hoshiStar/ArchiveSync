@@ -54,6 +54,10 @@ type Server struct {
 	// 旧客户端与其他装配形态完全无感知；非 nil 时 handleRevokeDevice 也改走
 	// 同事务的 RevokeDeviceAndCancelCommands（4.5.2 撤销联动）。
 	cmdSvc CommandService
+	// snapSvc 是第二副本快照服务（P1-3.2，契约 4.7）。为 nil 时两条快照路由
+	// 不注册（最小构造形态与既有测试无感知）；生产 main.go 恒装配，快照未配置
+	// （enabled=false）由服务自身映射 400 snapshot_not_configured。
+	snapSvc SnapshotService
 	// pairingLimits 是两个匿名配对端点的限流器。
 	//
 	// 默认由 newServer 装上生产阈值（见 ratelimit.go）；测试要放宽或关闭
@@ -94,6 +98,20 @@ func (s *Server) WithPairingRateLimit(verifyLimit, requestLimit int) *Server {
 func (s *Server) WithCommands(cmdSvc CommandService) *Server {
 	cp := *s
 	cp.cmdSvc = cmdSvc
+	cp.mux = http.NewServeMux()
+	cp.routes()
+	return &cp
+}
+
+// WithSnapshots 返回一个装配了第二副本快照服务的副本（P1-3.2，契约 4.7）。
+//
+// 与 WithCommands 同款手法。svc 由 cmd.NewSnapshotService 构造：enabled=true
+// 传引擎，enabled=false 传 nil（服务仍在、路由仍注册，端点把请求映射成
+// 400 snapshot_not_configured，客户端可诊断「功能未开启」）；不链式调用则
+// 两条快照路由整体不存在，最小装配形态（既有测试）完全无感知。
+func (s *Server) WithSnapshots(svc SnapshotService) *Server {
+	cp := *s
+	cp.snapSvc = svc
 	cp.mux = http.NewServeMux()
 	cp.routes()
 	return &cp
@@ -266,6 +284,13 @@ func (s *Server) routes() {
 	// metaSvc 在生产构造路径里恒已装配，故无条件注册；服务未装配时按元数据
 	// 端点同一口径回 500（metadataContext 防御分支）。
 	s.mux.HandleFunc("/api/v1/server/storage", s.requireAuth(s.handleServerStorage))
+
+	// 第二副本快照端点（P1-3.2，契约 4.7）：手动触发 + 状态查询共用一条路径，
+	// 方法在 handler 内分发。只在快照服务装配后注册（生产 main.go 恒装配；
+	// enabled=false 由服务自身回 400 snapshot_not_configured，见 WithSnapshots）。
+	if s.snapSvc != nil {
+		s.mux.HandleFunc("/api/v1/server/snapshots", s.requireAuth(s.handleServerSnapshots))
+	}
 }
 
 // Handler 返回可直接交给 http.Server 的 handler。

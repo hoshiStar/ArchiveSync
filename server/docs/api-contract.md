@@ -901,6 +901,118 @@ backlog，见任务卡 P1-2.5 风险注记）。回滚：端点与卡片独立�
 
 ---
 
+### 4.7 第二副本快照（P1-3.2）
+
+第二副本（快照）功能在服务端 API 的可见面：一个手动触发端点 + 一个状态端点，共用路径
+`/api/v1/server/snapshots`。执行本体是 P1-3.1 的快照引擎（`internal/snapshot`），每日后台
+调度（`schedule`）与启动补跑（`startup`）不经过端点；端点只做「受理 / 查询」两件事。
+两个端点均挂 `requireAuth`。状态端点是设置页 / 位置页呈现（P1-2.5 延伸项）的数据源，
+也是「外接盘未挂载 / 写失败」（设计 §4.3）的失败可见性出口。
+
+配置语义：快照由服务端配置文件的 `snapshot` 段承载（`enabled` + `dest_dir`，设计 §4.1）。
+两条路由在装配了快照服务的部署形态常驻注册；**快照未配置**（`enabled=false` 或引擎未就绪）
+时两个端点都返回 `400 snapshot_not_configured`——客户端能明确区分「功能未开启」与「旧版本
+服务端」（后者 404）。后台调度与 `dest_dir` 目录创建仍只由 `enabled=true` 触发：关闭时
+不建目录、不起后台任务、主存储零接触；既有客户端的既有路径零行为变化。
+
+#### 4.7.1 手动触发 `POST /api/v1/server/snapshots`
+
+挂 `requireAuth`；与状态端点共用路径，只接受 POST（其余方法 `405 method_not_allowed`，
+带 `Allow: GET, POST` 头）。无请求体（送来的请求体一律忽略，不解析）。
+
+响应 `202`：
+
+```json
+{ "accepted": true }
+```
+
+语义：**受理即返回**，快照在后台执行；执行结果通过 4.7.2 查询（或服务端日志 `[snapshot]`）。
+同一时刻只有一轮快照在执行（进程内互斥，设计 §3.3 第 6 步）：已有快照在执行中
+（含每日调度轮正在执行）时返回 `409 snapshot_in_progress`，**不排队、不重复执行**——
+下一轮定时任务或稍后的手动触发自然补上。
+
+受理与实际开始执行之间没有握手：202 只表示「已受理」；极端情况下受理瞬间另一轮调度恰好
+开始，后台这一轮会因互斥自动放弃并记日志，以 GET 状态为准（`last_run.trigger` 只会
+出现 `schedule` / `startup`，不会出现空跑的 `manual` 记录）。
+
+#### 4.7.2 状态 `GET /api/v1/server/snapshots`
+
+挂 `requireAuth`；只接受 GET。无请求体、无查询参数。
+
+响应 `200`（最近一轮**成功或失败都算**「最近一次」）：
+
+```json
+{
+  "dest_dir": "/Volumes/Backup/ArchiveSync",
+  "in_progress": false,
+  "last_run": {
+    "status": "success",
+    "trigger": "schedule",
+    "started_at": "2026-11-29T03:30:00Z",
+    "finished_at": "2026-11-29T03:30:04Z",
+    "duration_ms": 4210,
+    "copied_files": 2,
+    "verified_files": 2,
+    "failed_files": 0,
+    "object_count": 2,
+    "version_count": 5,
+    "total_bytes": 2429,
+    "error": ""
+  }
+}
+```
+
+字段口径（全部以本表为准）：
+
+| 字段 | 口径 |
+|---|---|
+| `dest_dir` | 第二副本根目录（服务端配置解析出的绝对路径，即 `snapshot.dest_dir`） |
+| `in_progress` | 查询时刻是否有快照正在执行（调度轮与手动轮都算）。从受理（202）到后台真正开跑之间有极短空窗，此字段是**尽力而为的状态提示**，不是互斥原语 |
+| `last_run` | 最近一次运行记录的摘要；**从未执行过 → `null`**（空态，非错误） |
+| `last_run.status` | `success` / `failed` |
+| `last_run.trigger` | `schedule`（每日定时）/ `startup`（进程启动补跑）/ `manual`（本端点手动触发） |
+| `last_run.started_at` / `finished_at` | RFC3339（UTC） |
+| `last_run.duration_ms` | 起止毫秒差 |
+| `last_run.copied_files` / `verified_files` | 本轮实际复制、且逐个 SHA-256 与 `content_hash` 对账通过的文件数（对账通过才算复制成功，两值恒相等） |
+| `last_run.failed_files` | 本轮复制对账失败的文件个数；> 0 时 `status` 必为 `failed`，逐文件明细在副本目录 `runs/<ts>.json`（端点只给计数，避免响应体随失败规模膨胀） |
+| `last_run.object_count` / `version_count` / `total_bytes` | 本轮快照覆盖的对象数 / 版本数 / 字节总数 |
+| `last_run.error` | 失败原因的单行人话摘要；成功轮为空串 |
+
+边界口径（有测试锁定）：
+
+- **从未执行过**：`200`，`last_run` 为 `null`，`dest_dir` / `in_progress` 照常返回。
+- **最近一轮失败**：`last_run.status` = `failed` 且 `error` 非空。失败轮不写 manifest，
+  第二副本保持上一个完整全集（设计 §3.3 第 5 步），下一轮自动补齐——这正是端点要
+  暴露给用户的信息，而不是故障。
+- 端点只读 `runs/` 运行记录，不读 `manifest.json`、不遍历 `objects/`、不碰主存储。
+- `in_progress` 在调度轮执行期间同样为 `true`（引擎级状态，不只覆盖手动触发）。
+
+两个端点的错误（新增两个 `snapshot_` 前缀码，其余复用既有码）：
+
+| 情况 | 状态码 | 响应体 `error` |
+|---|---|---|
+| 手动触发受理成功 | `202` | —（响应体见 4.7.1） |
+| 状态查询成功 | `200` | —（响应体见上） |
+| 未带令牌或令牌失效 | `401` | `unauthorized` |
+| 非 GET / 非 POST 方法 | `405` | `method_not_allowed` |
+| 快照未配置（`enabled=false` 或引擎未就绪） | `400` | `snapshot_not_configured` |
+| 已有快照在执行中时重复手动触发（仅 POST） | `409` | `snapshot_in_progress` |
+| 运行记录不可读（副本目录元数据级故障，正常部署不会发生） | `500` | `internal_error` |
+
+**为什么未配置返回 400 而不是 404**：v1.1 起服务端二进制固定具备快照能力，「路由不存在」
+只可能是旧版本服务端；「配置了但没开」是部署选择，客户端（设置页）需要靠错误码区分
+两者并给出不同引导。设计 §5.7 的「`enabled=false` 零行为变化」由三件事承载：不创建
+`dest_dir`、不起后台调度任务、主存储零接触——新路径被探测到时给出的是明确可诊断的
+`400 snapshot_not_configured`，对既有客户端的既有路径没有任何改变。
+
+回滚：两条路由独立装配，摘掉 `WithSnapshots` 即整体下线，不影响既有端点。
+
+对应：`internal/api/snapshot_handlers.go`（service 接口 + handler + 路由）、
+`internal/snapshot`（引擎：`Run` / `InProgress` / 运行记录）、
+`cmd/archivesync`（装配 + `snapshots` / `snapshots verify` 子命令）。
+
+---
+
 ## 5. 错误码与 HTTP 状态码对照表
 
 本表由脚本扫描 `internal/api/*.go` 中全部 `errCode` 常量与 `writeJSON` 调用生成，与代码逐条对应。改代码必须同步改本表。
@@ -910,7 +1022,7 @@ backlog，见任务卡 P1-2.5 风险注记）。回滚：端点与卡片独立�
 > 已逐条核对 `internal/api/commands.go` 中的常量定义与 `writeJSON` 调用。
 
 **范围说明**：第 1–4 节描述已冻结的端点（认证、上传、下载、元数据、回收站恢复、历史版本与回滚）；
-4.5 已随 P1-2.1 实现合入，4.6 已随 P1-2.5 实现合入。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
+4.5 已随 P1-2.1 实现合入，4.6 已随 P1-2.5 实现合入，4.7 已随 P1-3.2 实现合入。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
 
 | 错误码 | HTTP 状态 | 触发场景 | 定义位置 |
 |---|---|---|---|
@@ -949,6 +1061,8 @@ backlog，见任务卡 P1-2.5 风险注记）。回滚：端点与卡片独立�
 | `invalid_payload` | `400` | 发起指令时 target 就是 source 自己，或 payload 结构错误 | `commands.go:36` |
 | `forbidden_device` | `403` | 同用户的其他设备读指令详情；非 target 调 accept / complete / fail；非 source 调 cancel | `commands.go:37` |
 | `command_not_actionable` | `409` | 角色正确但状态不允许该动作：cancel 非 `queued`、accept 非 `queued` / `running`、complete / fail 非 `running` | `commands.go:38` |
+| `snapshot_not_configured` | `400` | 第二副本快照未配置（`enabled=false` 或引擎未就绪）时访问两个快照端点（4.7） | `snapshot_handlers.go`（`errCodeSnapshotNotConfigured`） |
+| `snapshot_in_progress` | `409` | 已有快照在执行中（含调度轮）时重复手动触发（4.7） | `snapshot_handlers.go`（`errCodeSnapshotInProgress`） |
 
 补充说明：
 
@@ -964,6 +1078,9 @@ backlog，见任务卡 P1-2.5 风险注记）。回滚：端点与卡片独立�
   是**指令的失败原因**，存在 `device_commands.error_code` 列里，不是 HTTP 错误码，不在本表。
 - 4.6 的余量端点同样复用既有码、不重复登记：`401 unauthorized`、`405 method_not_allowed`、
   `500 internal_error`（磁盘余量不可得）。端点不产生任何新错误码。
+- 4.7 的快照端点新增两个 `snapshot_` 前缀码（`snapshot_not_configured` / `snapshot_in_progress`），
+  其余复用既有码：`401 unauthorized`、`405 method_not_allowed`、`500 internal_error`
+  （运行记录不可读）。两个新码只在 `/api/v1/server/snapshots` 出现。
 
 ---
 
@@ -1022,5 +1139,6 @@ backlog，见任务卡 P1-2.5 风险注记）。回滚：端点与卡片独立�
 | 4.3 自动清理 | `internal/versioning/versioning.go`、`internal/metadata/lifecycle.go`、`internal/api/lifecycle.go` |
 | 4.5 设备指令队列 | `internal/api/commands.go`（handler + 路由）、`internal/metadata/command_store.go`（store）、`server/migrations/0007_device_commands.sql`（表）、`internal/api/auth.go`（撤销联动） |
 | 4.6 服务端余量与占用明细 | `internal/api/storage_info.go`（handler + 路由）、`internal/api/diskusage_unix.go` / `diskusage_windows.go`（磁盘余量）、`internal/metadata/storage_summary.go`（聚合查询） |
+| 4.7 第二副本快照 | `internal/api/snapshot_handlers.go`（service 接口 + handler + 路由）、`internal/snapshot`（引擎与运行记录）、`cmd/archivesync`（装配与 `snapshots` 子命令） |
 | 5 错误码表 | `internal/api/{auth,metadata,uploads,download,lifecycle,ratelimit,commands}.go` |
 | 6 临时文件回收 | `internal/storage/reclaim.go` |

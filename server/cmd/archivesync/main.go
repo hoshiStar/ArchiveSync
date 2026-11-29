@@ -158,6 +158,20 @@ func main() {
 		return
 	}
 
+	// ---- 服务端子命令分发（P1-3.2；注册集中在 runSubcommand，一处清晰代码块）----
+	//
+	// 规则：第一个参数不以「-」开头即视为子命令名；其余情形（无参数、纯 flag）
+	// 按服务端进程启动处理——与既有调用方式（archivesync -config …）完全兼容。
+	// 当前子命令：snapshots / snapshots verify；P1-3.3 将在此并集
+	// restore-from-snapshot（合并冲突按并集解决，各自新增 case）。
+	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
+		if err := runSubcommand(os.Args[1:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "错误:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if err := run(); err != nil {
 		log.Printf("启动失败: %v", err)
 		os.Exit(1)
@@ -292,6 +306,7 @@ func serve(ctx context.Context) error {
 	// 变化」的实现方式：不创建 dest_dir、不读 runs、不碰主存储。
 	// 引擎对主存储只读（Open + VACUUM INTO 源），写入全部落在 dest_dir。
 	stopSnapshots := func() {}
+	var snapEngine *snapshot.Engine
 	if cfg.Snapshot.Enabled {
 		eng, err := snapshot.NewEngine(db.DB, store, snapshot.Options{
 			UserID:        metadata.DefaultUserID,
@@ -303,6 +318,7 @@ func serve(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("初始化第二副本快照失败: %w", err)
 		}
+		snapEngine = eng
 		log.Printf("第二副本快照已启用: 目标 %s，间隔 %d 小时（runs 留 %d 份，DB 留 %d 份）",
 			cfg.Snapshot.DestDir, cfg.Snapshot.IntervalHours, cfg.Snapshot.KeepRuns, cfg.Snapshot.KeepDB)
 		stopSnapshots = startPeriodicSnapshots(ctx, eng,
@@ -310,10 +326,16 @@ func serve(ctx context.Context) error {
 	}
 	defer stopSnapshots()
 
+	// 快照端点服务（P1-3.2，契约 §4.7）：恒装配。enabled=true 时端点接线引擎
+	// （POST 手动触发异步执行、GET 读最近 runs 摘要）；enabled=false 时引擎为
+	// nil，端点把请求映射成 400 snapshot_not_configured——客户端可诊断「功能
+	// 未开启」，后台调度与 dest_dir 创建仍只在 enabled=true 时发生。
+	snapSvc := api.NewSnapshotService(ctx, snapEngine)
+
 	srv := &http.Server{
 		Addr: cfg.ListenAddr,
 		Handler: api.NewWithLifecycle(db, dataDir, version, authSvc, devSvc, db, upSvc, downSvc, lifeSvc).
-			WithCommands(db).Handler(),
+			WithCommands(db).WithSnapshots(snapSvc).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// 不设 WriteTimeout：后续里程碑的大文件下载是长连接流式传输，

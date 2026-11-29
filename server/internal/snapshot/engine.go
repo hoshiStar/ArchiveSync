@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"archivesync/server/internal/metadata"
@@ -66,6 +67,11 @@ type Engine struct {
 	// mu 保证快照不并发。TryLock 而不是 Lock：重复触发（调度 + 手动）
 	// 应当立刻得到明确错误，而不是排队悄悄执行两遍。
 	mu sync.Mutex
+
+	// running 与 mu 配套的对外可观察标记：Run 持锁期间为 true。
+	// P1-3.2 的状态端点（GET /api/v1/server/snapshots 的 in_progress）与
+	// 手动触发的 409 预检查都读它；只做提示，不做互斥（互斥以 TryLock 为准）。
+	running atomic.Bool
 
 	// clock 可注入时钟（测试用）；生产为 time.Now。
 	clock func() time.Time
@@ -128,6 +134,11 @@ func NewEngine(mainDB *sql.DB, source storage.Store, opts Options) (*Engine, err
 // DestDir 返回第二副本根目录（调度侧读上次成功时间用）。
 func (e *Engine) DestDir() string { return e.destDir }
 
+// InProgress 报告查询时刻是否有快照正在执行（Run 持互斥锁的整个窗口，
+// 调度轮与手动轮同源）。这是尽力而为的状态提示，不是互斥原语：从受理
+// （P1-3.2 的 202）到后台真正开跑之间有极短空窗读不到 true。
+func (e *Engine) InProgress() bool { return e.running.Load() }
+
 // Run 执行一轮快照，返回运行记录。失败时记录状态为 failed 并返回错误；
 // 增量语义保证下一轮自动补齐（设计 §3.3 第 4 步）。
 //
@@ -148,6 +159,8 @@ func (e *Engine) Run(ctx context.Context, trigger string) (*RunRecord, error) {
 		return nil, ErrInProgress
 	}
 	defer e.mu.Unlock()
+	e.running.Store(true)
+	defer e.running.Store(false)
 
 	started := e.clock()
 	rec := &RunRecord{Status: statusFailed, Trigger: trigger, StartedAt: rfc3339(started)}

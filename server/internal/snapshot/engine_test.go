@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -752,7 +754,7 @@ func TestEngineRetentionCleanup(t *testing.T) {
 		t.Errorf("db/ 文件数 = %d，期望恰好 keep_db=1", len(dbs))
 	}
 	// 保留下来的 DB 必须是最新成功轮的（恢复语义），且 quick_check 通过。
-	recs, err := readRunRecords(env.destDir)
+	recs, err := ReadRunRecords(env.destDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -785,4 +787,48 @@ func TestEngineSourceFileMissing(t *testing.T) {
 		t.Fatalf("失败清单不符: %+v", rec)
 	}
 	assertNoTmpLeftovers(t, env.destDir)
+}
+
+// TestEngineInProgressFlag InProgress 标记（P1-3.2 状态端点的「进行中」口径）：
+// 空闲为 false；Run 执行中为 true（调度轮与手动轮同源）；结束后回到 false。
+// 用 hookAfterDBSnapshot 在 DB 快照定格后挡住执行流，确定性地观察「执行中」窗口。
+func TestEngineInProgressFlag(t *testing.T) {
+	env := newTestEnv(t)
+	env.upload(t, "obj_a", "/saves/a.dat", "content")
+
+	if env.eng.InProgress() {
+		t.Fatal("空闲引擎 InProgress 应为 false")
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	env.eng.hookAfterDBSnapshot = func() {
+		once.Do(func() {
+			close(started)
+			<-release
+		})
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := env.eng.Run(context.Background(), "manual")
+		done <- err
+	}()
+
+	<-started
+	if !env.eng.InProgress() {
+		t.Error("Run 执行中 InProgress 应为 true")
+	}
+	// 互斥入口在执行中返回 ErrInProgress（调度侧同一条路径）。
+	if _, err := env.eng.Run(context.Background(), "manual"); !errors.Is(err, ErrInProgress) {
+		t.Errorf("执行中再次 Run 应返回 ErrInProgress，得到 %v", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("首轮 Run 失败: %v", err)
+	}
+	if env.eng.InProgress() {
+		t.Error("Run 结束后 InProgress 应回到 false")
+	}
 }

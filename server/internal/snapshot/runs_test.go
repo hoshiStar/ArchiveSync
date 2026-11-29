@@ -148,12 +148,12 @@ func TestRunRecordRoundTrip(t *testing.T) {
 		t.Fatalf("runs 记录未落盘: %v", err)
 	}
 
-	entries, err := readRunRecords(dir)
+	entries, err := ReadRunRecords(dir)
 	if err != nil {
-		t.Fatalf("readRunRecords 失败: %v", err)
+		t.Fatalf("ReadRunRecords 失败: %v", err)
 	}
 	if len(entries) != 1 || entries[0].Name != "20261129T033000" {
-		t.Fatalf("readRunRecords = %+v", entries)
+		t.Fatalf("ReadRunRecords = %+v", entries)
 	}
 	if entries[0].Status != statusSuccess || entries[0].CopiedFiles != 5 || entries[0].DBFile != rec.DBFile {
 		t.Errorf("往返不一致: %+v", entries[0])
@@ -163,9 +163,9 @@ func TestRunRecordRoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "runs", "bad.json"), []byte("{oops"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	entries, err = readRunRecords(dir)
+	entries, err = ReadRunRecords(dir)
 	if err != nil {
-		t.Fatalf("readRunRecords 遇到损坏文件不应报错: %v", err)
+		t.Fatalf("ReadRunRecords 遇到损坏文件不应报错: %v", err)
 	}
 	if len(entries) != 1 {
 		t.Errorf("损坏记录应被跳过，得到 %d 条", len(entries))
