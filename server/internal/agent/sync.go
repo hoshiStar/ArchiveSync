@@ -6,9 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -666,27 +664,17 @@ func SetProcessProbe(fn func(names []string) []string) { processProbe = fn }
 // sync.go 的 pause_when_running 暂停判定与 rollback 的运行中守卫（P0-3.3）共用；
 // 返回子集而不是 bool，是为了提示里能点名是哪个进程在跑。检测失败返回 nil
 // （宁可同步/回滚，也不要因为检测失败而永久卡住）。
+//
+// 平台分派走 build tag：probe_windows.go（Toolhelp32 原生快照）与
+// probe_unix.go（ps stat= 解析）各定义一份 systemMatchedProcesses。
+// 曾经 runtime.GOOS 分支引用 build-tag 符号，GOOS=linux/darwin 交叉编译
+// undefined（验收发现⑥，2026-11-29 实机验收）——平台差异落在平台文件，
+// 与 exec_windows/exec_other、diskusage_windows/diskusage_unix 同一惯例。
 func MatchedProcesses(names []string) []string {
 	if processProbe != nil {
 		return processProbe(names)
 	}
-	if runtime.GOOS == "windows" {
-		// Windows 用 Toolhelp32 原生快照：实测 spawn tasklist 单次 24–34s
-		//（2026-11-29 实机验收），每轮 tick 的暂停检查与每条恢复指令的守卫
-		// 都被拖慢到分钟级；原生快照零子进程、毫秒级。进程退出即从快照
-		// 消失（无僵尸态），沿用子串匹配。
-		return nativeMatchedProcesses(names)
-	}
-	// macOS/Unix 用 stat= 列携带进程状态：僵尸（Z）与正在退出（E）的进程
-	// 已不在运行，必须跳过——否则残留僵尸会让暂停与守卫永远命中
-	//（验收发现③，2026-11-29 实机联调：UE 态残留进程连续触发 game_running）。
-	cmd := exec.Command("ps", "-A", "-o", "stat=,comm=")
-	hideConsoleWindow(cmd)
-	out, err := cmd.Output()
-	if err != nil {
-		return nil
-	}
-	return matchUnixProcessOutput(string(out), names)
+	return systemMatchedProcesses(names)
 }
 
 // matchProcessText 在（已小写化的）进程列表文本里找命中的目标名，去重、跳过空名。
