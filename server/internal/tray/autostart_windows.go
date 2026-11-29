@@ -5,6 +5,7 @@ package tray
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -55,8 +56,21 @@ func (r *runKey) Registered() (bool, error) {
 	return true, nil
 }
 
+// runValue 拼 Run 键值：exe 恒定加引号；-config 的路径恒定加引号——配置路径
+// 含空格时未加引号会被 CommandLineToArgvW 拆参，路径不以有无空格为前提
+//（TestRunKeyRegister 锁定该契约）；其余参数只在含空白时加引号。
+func runValue(exe string, args []string) string {
+	quoted := make([]string, 0, len(args)+1)
+	quoted = append(quoted, quoteArg(exe, true))
+	for i, a := range args {
+		force := i > 0 && args[i-1] == "-config"
+		quoted = append(quoted, quoteArg(a, force))
+	}
+	return strings.Join(quoted, " ")
+}
+
 func (r *runKey) Register() error {
-	want := quoteCommand(r.exe, r.args)
+	want := runValue(r.exe, r.args)
 	cur, err := r.store.Get(r.name)
 	if err == nil && cur == want {
 		return nil // 幂等：值一致不重写
