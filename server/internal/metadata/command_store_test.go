@@ -899,3 +899,68 @@ func TestRevokeDeviceAndCancelCommands(t *testing.T) {
 		t.Fatalf("撤销不存在设备 err = %v，期望 device.ErrNotFound", err)
 	}
 }
+
+// TestDeleteFinishedCommandsBefore 覆盖 P2-A2：终态行（finished_at 早于阈值）物理
+// 删除，queued 等非终态行保留，幂等。finished_at 用直接 SQL 回填，与状态流转时刻解耦
+// （方法只按 finished_at 过滤，不关心行是什么时候进入终态的）。
+func TestDeleteFinishedCommandsBefore(t *testing.T) {
+	db := newCommandTestDB(t)
+	ctx := context.Background()
+	objID, curVer, _, _, _ := seedCommandObject(t, db)
+
+	runToTerminal := func(c Command, errCode string) {
+		t.Helper()
+		if _, err := db.AcceptCommand(ctx, c.ID, cmdDevTarget, cmdTestBase.Add(time.Minute)); err != nil {
+			t.Fatalf("accept %s 失败: %v", c.ID, err)
+		}
+		if errCode == "" {
+			if _, err := db.CompleteCommand(ctx, c.ID, cmdDevTarget, CommandResult{}, cmdTestBase.Add(2*time.Minute)); err != nil {
+				t.Fatalf("complete %s 失败: %v", c.ID, err)
+			}
+			return
+		}
+		if _, err := db.FailCommand(ctx, c.ID, cmdDevTarget, errCode, cmdTestBase.Add(2*time.Minute)); err != nil {
+			t.Fatalf("fail %s 失败: %v", c.ID, err)
+		}
+	}
+	mk := func() Command {
+		return mustCreateCommand(t, db, cmdDevSource, cmdDevTarget,
+			CommandPayload{ObjectID: objID, VersionID: curVer}, cmdTestBase)
+	}
+
+	done := mk()
+	runToTerminal(done, "")
+	failed := mk()
+	runToTerminal(failed, "game_running")
+	canceled := mk()
+	if _, err := db.CancelCommand(ctx, canceled.ID, cmdDevSource, cmdTestBase.Add(time.Minute)); err != nil {
+		t.Fatalf("cancel 失败: %v", err)
+	}
+	queued := mk() // 非终态：任何情况下都不许被清理碰到
+
+	// 回填全部终态行的 finished_at 到 91 天前。
+	backdated := cmdTestBase.Add(-91 * 24 * time.Hour).UnixMilli()
+	if _, err := db.Exec(`UPDATE device_commands SET finished_at = ?
+	                      WHERE status IN ('done','failed','canceled')`, backdated); err != nil {
+		t.Fatalf("回填 finished_at 失败: %v", err)
+	}
+
+	cutoff := cmdTestBase.Add(90 * 24 * time.Hour)
+	n, err := db.DeleteFinishedCommandsBefore(ctx, cutoff)
+	if err != nil {
+		t.Fatalf("清理失败: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("删除条数 = %d，期望 3（done/failed/canceled）", n)
+	}
+	var status string
+	if err := db.QueryRow(`SELECT status FROM device_commands WHERE id = ?`, queued.ID).Scan(&status); err != nil {
+		t.Fatalf("queued 行不应被清理: %v", err)
+	}
+	if status != CommandStatusQueued {
+		t.Fatalf("queued 行 status = %q，不应被改动", status)
+	}
+	if n2, err := db.DeleteFinishedCommandsBefore(ctx, cutoff); err != nil || n2 != 0 {
+		t.Fatalf("幂等第二遍 = (%d, %v)，期望 (0, nil)", n2, err)
+	}
+}
