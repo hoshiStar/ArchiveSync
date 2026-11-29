@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -140,6 +141,12 @@ func TestAutostartArgs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 「绝对路径→原样」的样例按平台给：Windows 下 POSIX 绝对路径不是
+	// filepath.IsAbs（无盘符），会被 Abs/Clean 规范成盘符路径。
+	absSample := "/Users/a/Library/Application Support/ArchiveSync/config.json"
+	if runtime.GOOS == "windows" {
+		absSample = `C:\Users\a\AppData\Roaming\ArchiveSync\config.json`
+	}
 	cases := []struct {
 		name string
 		in   string
@@ -148,8 +155,7 @@ func TestAutostartArgs(t *testing.T) {
 		{"未指定 -config→不附带参数", "", nil},
 		{"空白→不附带参数", "   ", nil},
 		{"相对路径→转绝对", filepath.Join("sub", "..", "config.json"), []string{"-config", filepath.Join(wd, "config.json")}},
-		{"绝对路径→原样", "/Users/a/Library/Application Support/ArchiveSync/config.json",
-			[]string{"-config", "/Users/a/Library/Application Support/ArchiveSync/config.json"}},
+		{"绝对路径→原样", absSample, []string{"-config", absSample}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -247,6 +253,11 @@ func TestWriteFileAtomic(t *testing.T) {
 		t.Fatalf("应只剩目标文件，got %v", entries)
 	}
 	// 目录不可写时返回错误而不是 panic。
+	if runtime.GOOS == "windows" {
+		// Windows 目录只读由 ACL 决定，os.Chmod(0o555) 不阻止属主写入，
+		// 该子场景在 Windows 上无法以 chmod 构造，跳过（其余断言已跑）。
+		return
+	}
 	ro := workTempDir(t)
 	if err := os.Chmod(ro, 0o555); err != nil {
 		t.Fatal(err)

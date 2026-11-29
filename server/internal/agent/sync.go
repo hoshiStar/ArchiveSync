@@ -670,24 +670,19 @@ func MatchedProcesses(names []string) []string {
 	if processProbe != nil {
 		return processProbe(names)
 	}
-	var out []byte
-	var err error
 	if runtime.GOOS == "windows" {
-		cmd := exec.Command("tasklist", "/FO", "CSV", "/NH")
-		hideConsoleWindow(cmd)
-		out, err = cmd.Output()
-		if err != nil {
-			return nil
-		}
-		// Windows 进程退出即从列表消失（无僵尸态），沿用整表子串匹配。
-		return matchProcessText(strings.ToLower(string(out)), names)
+		// Windows 用 Toolhelp32 原生快照：实测 spawn tasklist 单次 24–34s
+		//（2026-11-29 实机验收），每轮 tick 的暂停检查与每条恢复指令的守卫
+		// 都被拖慢到分钟级；原生快照零子进程、毫秒级。进程退出即从快照
+		// 消失（无僵尸态），沿用子串匹配。
+		return nativeMatchedProcesses(names)
 	}
 	// macOS/Unix 用 stat= 列携带进程状态：僵尸（Z）与正在退出（E）的进程
 	// 已不在运行，必须跳过——否则残留僵尸会让暂停与守卫永远命中
 	//（验收发现③，2026-11-29 实机联调：UE 态残留进程连续触发 game_running）。
 	cmd := exec.Command("ps", "-A", "-o", "stat=,comm=")
 	hideConsoleWindow(cmd)
-	out, err = cmd.Output()
+	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}

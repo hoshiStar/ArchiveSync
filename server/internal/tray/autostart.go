@@ -203,17 +203,21 @@ func resolveExePath(exe string) (string, error) {
 // quoteCommand 把可执行文件与参数拼成一条命令行（Windows Run 值用）：
 // 可执行文件总是加引号；参数只在含空白时加引号，与 Explorer/CommandLineToArgvW 的解析一致。
 func quoteCommand(exe string, args []string) string {
-	quote := func(p string, force bool) string {
-		if !force && !strings.ContainsAny(p, " \t\"") {
-			return p
-		}
-		return `"` + strings.ReplaceAll(p, `"`, `\"`) + `"`
-	}
-	parts := []string{quote(exe, true)}
+	parts := []string{quoteArg(exe, true)}
 	for _, p := range args {
-		parts = append(parts, quote(p, false))
+		parts = append(parts, quoteArg(p, false))
 	}
 	return strings.Join(parts, " ")
+}
+
+// quoteArg 给单个命令行参数加引号：force 为 true 时不看内容恒定加引号
+// （用于 -config 的路径参数：路径含空格时未加引号会被拆参，路径不以
+// 有无空格为前提）。
+func quoteArg(p string, force bool) string {
+	if !force && !strings.ContainsAny(p, " \t\"") {
+		return p
+	}
+	return `"` + strings.ReplaceAll(p, `"`, `\"`) + `"`
 }
 
 // renderLaunchAgentPlist 生成 launchd 的 LaunchAgent plist：RunAtLoad 登录即拉起托盘。
