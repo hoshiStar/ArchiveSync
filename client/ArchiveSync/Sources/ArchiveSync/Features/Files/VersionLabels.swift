@@ -31,13 +31,17 @@ enum VersionLabels {
     }
 
     /// 单个版本行的徽标。规则：
-    /// - pinned=true → 「已固定」（绿），无论 checkpoint_kind；VoiceOver「已固定版本」。
+    /// - pre_restore → 「恢复前」（灰）；服务端恢复保护也置 pinned（P0-3.1），但术语上
+    ///   它是「恢复前」而非用户手动「已固定」，先判 kind 再判 pinned（验收发现①，2026-11-29）。
+    /// - pinned=true → 「已固定」（绿），无论其余 checkpoint_kind；VoiceOver「已固定版本」。
     /// - manual = 用户手动固定 → 同「已固定」（术语表：用户手动 pin 即「已固定」）。
     /// - ten_minute / hourly / daily → 「检查点」（灰）；VoiceOver「检查点版本」。
-    /// - pre_restore → 「恢复前」（P0-3.1 服务端字段，客户端提前映射中文）。
     /// - recent → 「最近」；当前版本不再重复 kind 徽标（「当前」已足够）。
     /// - 其余未知 kind / 缺失 → 「历史」，不崩溃；VoiceOver「历史版本」。
     static func badge(pinned: Bool, checkpointKind: String?, isCurrent: Bool) -> Badge? {
+        if checkpointKind == "pre_restore" {
+            return Badge(text: "恢复前", tone: .gray, accessibilityLabel: "恢复前版本")
+        }
         if pinned || checkpointKind == "manual" {
             return Badge(text: "已固定", tone: .green, accessibilityLabel: "已固定版本")
         }
@@ -48,8 +52,6 @@ enum VersionLabels {
                 : Badge(text: "最近", tone: .gray, accessibilityLabel: "最近版本")
         case "ten_minute", "hourly", "daily":
             return Badge(text: "检查点", tone: .gray, accessibilityLabel: "检查点版本")
-        case "pre_restore":
-            return Badge(text: "恢复前", tone: .gray, accessibilityLabel: "恢复前版本")
         default:
             return Badge(text: "历史", tone: .gray, accessibilityLabel: "历史版本")
         }
