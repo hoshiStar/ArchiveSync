@@ -301,7 +301,8 @@ Content-Length: 262144
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /api/v1/folders` | 列出文件夹 |
-| `PUT /api/v1/folders/{id}` | 创建/更新文件夹；`sync_mode` 三态 `inherit` / `sync` / `localOnly`，非法值 `400 invalid_sync_mode`；`version_retention` 二态 `count` / `tiered`，非法值 `400 invalid_version_retention`；`conflict_policy` 三态 `keep_both` / `lww` / `handoff`，非法值 `400 invalid_conflict_policy` |
+| `PUT /api/v1/folders/{id}` | 创建/更新文件夹；`sync_mode` 三态 `inherit` / `sync` / `localOnly`，非法值 `400 invalid_sync_mode`；`version_retention` 二态 `count` / `tiered`，非法值 `400 invalid_version_retention`；`conflict_policy` 三态 `keep_both` / `lww` / `handoff`，非法值 `400 invalid_conflict_policy`；对已软删的目录 PUT 会**复活**它（见 4.1.1） |
+| `DELETE /api/v1/folders/{id}` | 软删文件夹（只写 `deleted_at`，不删行、不级联）；目录下还有未删文件或子目录时 `409 folder_not_empty`；幂等，重复删返回 `already_deleted`（见 4.1.1） |
 | `GET /api/v1/objects?folder=<id>` | 列出对象；默认排除墓碑，`?include_tombstoned=true` 包含 |
 | `GET /api/v1/objects/{id}` | 查单个对象的元数据；响应含 `current_version_id`（客户端下一次上传要带的基线版本就是它）与 `current_version_device_id`（当前版本的上传设备，P0-4.1 接力分级判定用） |
 | `PUT /api/v1/objects/{id}` | 创建/更新对象（直接写元数据，不走分块上传时用） |
@@ -363,6 +364,45 @@ Content-Length: 262144
 - 枚举非法时返回 `400` 且**不落库**，与 `sync_mode` 非法的处理一致：静默回落会让用户以为自己设了分层保留，实际还在按 5 版裁剪。
 - 分层保留的参数（recent=20、10 分钟桶=6、小时桶=24、日桶=30、单对象 2 GiB）是冻结默认值，目录行只存模式，不存参数；`GET /api/v1/objects/{id}/versions` 的 `retention` 概要按模式回显生效参数。
 
+#### 4.1.1 文件夹软删 `DELETE /api/v1/folders/{id}`（P2-S1）
+
+删除一个**空目录**（可以是本地目录在云端的映射）。这是「从本机移除文件夹」的云端侧配套：
+本端不再同步该目录时调它，让其它端在 changelog 里也看到这条目录消失，避免下一次对账把
+本地已删的目录重新建回来。
+
+**只写 `folders.deleted_at`，不删行、不级联、不碰任何对象。** 这点很重要：
+
+- 库里 `folders.parent_id` 是 `ON DELETE CASCADE`、`objects.folder_id` 是 `ON DELETE SET NULL`，
+  硬删一行会静默 cascade 掉整棵子树或让对象失去归属。软删完全绕开这两个外键行为。
+- 目录里已有的对象行（含墓碑）**保留**：回收站里的对象恢复时要靠 `logical_path` 找原位，
+  目录行没了就无处可回。
+- 已软删的目录仍在 `GET /api/v1/folders` 里返回，带 `deleted: true`；客户端据此区分
+  「云端明确删了这个目录」与「本地没这个目录、对账时该不该新建」。
+
+**前置条件**：目录下不能还有**未墓碑的对象**或**未删的子目录**。否则 `409` 且不落库
+（不会留下半删状态）。先清文件、再清子目录、最后删父目录，这是唯一合法顺序。
+
+| 情况 | 状态码 | 响应体 |
+|---|---|---|
+| 空目录删除成功 | `200` | `{"folder": <folderView, deleted:true>}` |
+| 已软删，重复删除 | `200` | `{"folder": ..., "already_deleted": true}`；**不写第二条 changelog** |
+| 目录下还有未删文件/子目录 | `409` | `{"error":"folder_not_empty","message":"文件夹里还有未删除的文件或子文件夹，请先处理它们","blocking":{"objects":N,"child_folders":M}}` |
+| 目录不存在，或属于别的用户 | `404` | `not_found`（与对象同口径，避免枚举他人目录 ID） |
+| 未带令牌或令牌失效 | `401` | `unauthorized` |
+
+`blocking.objects` / `blocking.child_folders` 是**未墓碑对象数**与**未删子目录数**，客户端用它
+填冻结文案「这个文件夹里还有 {N} 个文件、{M} 个子文件夹。请先删除或清空它们。」
+
+**复活语义**：对已软删的目录再发 `PUT /api/v1/folders/{id}` 会清掉 `deleted_at`，并写一条
+`entity_type=folder / operation=restore` 的 changelog（不是 `update`）。即使 PUT 的字段与软删前
+完全相同也走复活——否则客户端拿到「删除成功」后立刻 PUT 同样的字段，会出现服务端说
+`deleted:true` 而客户端以为已恢复的错位。
+
+**changelog**：成功删除写恰好一条 `entity_type=folder / operation=delete`；重复删除不写；
+复活写一条 `restore`。这是客户端区分本次删除与历史删除的依据。
+
+对应：`internal/api/metadata.go` 的 `handleFolderByID` / `handleDeleteFolder`、`internal/metadata/content_store.go` 的 `DeleteFolder`。
+
 ### 4.2 回收站恢复 `POST /api/v1/objects/{id}/restore`（里程碑 5）
 
 把墓碑对象从回收站恢复为可见。只清 `tombstoned_at`，**不改** `current_version_id` / `size` / `content_hash`——恢复的意思是「重新可见」，不是「回滚内容」。
@@ -387,6 +427,12 @@ Content-Length: 262144
 |---|---|---|---|
 | 版本裁剪 | 每次提交新版本后 | 每个对象保留最近 **5** 个版本；`objects.current_version_id` 指向的版本**永不删除**（恢复旧版本时它可能排在窗口外） | 每条 `prune`，`version_id` 指向被裁掉的那个版本（裁掉 N 个就写 N 条） |
 | 回收站清理 | 启动跑一次 + 每小时一次 | 墓碑超过 **30** 天（`tombstoned_at` 严格早于截止时刻；正好等于边界时刻的留库）的对象被物理删除：`objects` 行 + 全部 `object_versions` 行 + 全部磁盘内容文件 | 每个被清掉的对象一条 `purge` |
+| 目录软删行清理（P2-S1） | 同上，紧跟在回收站清理之后 | 已软删超过 **30** 天（`deleted_at` 严格早于截止时刻）、且**目录下没有任何对象行（含墓碑）**的目录被物理删行 | 每个被清掉的目录一条 `purge`（`entity_type=folder`） |
+
+**目录清理为什么要求「连墓碑对象行也不能有」**：回收站对象恢复靠 `logical_path` 定位原位，
+目录行没了就回不去。所以对象墓碑超期被物理清掉之后，下一轮清理才会把空掉的目录行删掉——
+这是把目录清理排在对象清理之后的原因，客户端看到目录 `purge` 时该目录一定已经没有任何对象了。
+子目录各自独立判定（软删超期且无对象行），天然满足「子先于父」的删除顺序。
 
 **为什么 `prune` / `purge` 不复用 `delete`**：`delete` 表示「刚进回收站、还能恢复」，`prune` 是「旧版本被丢弃（对象还在）」，`purge` 是「物理删除、不可恢复」。三者客户端处置完全不同：看到 `delete` 去回收站找，看到 `prune` 只把那个版本从本地版本列表移除，看到 `purge` 要彻底从本地删掉。
 
@@ -394,7 +440,7 @@ Content-Length: 262144
 
 保留天数与版本数都可配置（`-retention-days` / `ARCHIVESYNC_RETENTION_DAYS`，默认 30；版本数固定 5，改它等于改产品规则）。配置为 `<= 0` 时服务启动直接失败，不会带着危险配置跑起来。
 
-对应：`internal/versioning/versioning.go` 的 `Plan`、`internal/metadata/lifecycle.go` 的 `PruneVersions` / `PurgeExpiredTombstones`、`internal/api/lifecycle.go` 的 `Prune` / `PurgeExpired`。
+对应：`internal/versioning/versioning.go` 的 `Plan`、`internal/metadata/lifecycle.go` 的 `PruneVersions` / `PurgeExpiredTombstones` / `PurgeExpiredFolders`、`internal/api/lifecycle.go` 的 `Prune` / `PurgeExpired`。
 
 ### 4.4 历史版本与回滚（游戏存档同步 P0）
 
@@ -1069,7 +1115,8 @@ backlog，见任务卡 P1-2.5 风险注记）。回滚：端点与卡片独立�
 > 已逐条核对 `internal/api/commands.go` 中的常量定义与 `writeJSON` 调用。
 
 **范围说明**：第 1–4 节描述已冻结的端点（认证、上传、下载、元数据、回收站恢复、历史版本与回滚）；
-4.5 已随 P1-2.1 实现合入，4.6 已随 P1-2.5 实现合入，4.7 已随 P1-3.2 实现合入。第 4.3 节的两个清理动作没有 HTTP 端点，因此不产生错误码。
+4.5 已随 P1-2.1 实现合入，4.6 已随 P1-2.5 实现合入，4.7 已随 P1-3.2 实现合入，
+4.1.1 已随 P2-S1 实现合入。第 4.3 节的三个清理动作没有 HTTP 端点，因此不产生错误码。
 
 | 错误码 | HTTP 状态 | 触发场景 | 定义位置 |
 |---|---|---|---|
@@ -1082,6 +1129,7 @@ backlog，见任务卡 P1-2.5 风险注记）。回滚：端点与卡片独立�
 | `object_tombstoned` | `410` | 下载墓碑对象（已移入回收站） | `download.go:34` |
 | `content_missing` | `500` | 数据库有对象记录但磁盘内容文件缺失 | `download.go:38` |
 | `conflict` | `409` | 逻辑路径已被占用 | `metadata.go:32` |
+| `folder_not_empty` | `409` | 软删文件夹时目录下还有未墓碑对象或未删子目录；响应带 `blocking.objects` / `blocking.child_folders` | `metadata.go`（`errCodeFolderNotEmpty`） |
 | `invalid_sync_mode` | `400` | `sync_mode` 不是 `inherit` / `sync` / `localOnly` | `metadata.go:33` |
 | `object_too_large` | `413` | 声明 `size` 超过 4 GiB | `uploads.go:27` |
 | `content_hash_mismatch` | `400` | 已接收字节流的 SHA-256 与声明不符 | `uploads.go:28` |

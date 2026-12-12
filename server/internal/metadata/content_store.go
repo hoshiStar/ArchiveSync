@@ -82,7 +82,29 @@ var (
 	ErrInvalidInput = errors.New("metadata: 输入不合法")
 	// ErrPathConflict 表示同一用户下逻辑路径已被另一个 ID 占用。
 	ErrPathConflict = errors.New("metadata: 逻辑路径已被占用")
+	// ErrFolderNotEmpty 表示目录下还有未墓碑对象或未删子目录，不能软删。
+	// 具体计数在 FolderNotEmptyError 里，API 层用 errors.As 取出来放进 409 响应体。
+	ErrFolderNotEmpty = errors.New("metadata: 文件夹非空")
 )
+
+// FolderNotEmptyError 是 ErrFolderNotEmpty 的带计数形式。
+//
+// 为什么单独一个类型而不是往哨兵里塞字段：哨兵要能被 errors.Is 比对，
+// 又要携带「还有几个文件、几个子目录」——这只有 Unwrap 到哨兵的独立类型
+// 能同时满足。客户端靠这两个数给用户一句可操作的提示（设计节 §4）。
+type FolderNotEmptyError struct {
+	// Objects 是目录下未墓碑（仍在用）的对象数。
+	Objects int
+	// ChildFolders 是目录下未删除的子目录数。
+	ChildFolders int
+}
+
+func (e *FolderNotEmptyError) Error() string {
+	return fmt.Sprintf("metadata: 文件夹非空（%d 个文件、%d 个子文件夹）", e.Objects, e.ChildFolders)
+}
+
+// Unwrap 让 errors.Is(err, ErrFolderNotEmpty) 成立。
+func (e *FolderNotEmptyError) Unwrap() error { return ErrFolderNotEmpty }
 
 // ValidSyncMode 判断取值是否是合法的同步模式。
 func ValidSyncMode(mode string) bool {
@@ -282,14 +304,23 @@ func (d *DB) UpsertFolder(ctx context.Context, userID string, in FolderInput) (F
 			next.ParentID == existing.ParentID &&
 			next.SyncMode == existing.SyncMode &&
 			next.VersionRetention == existing.VersionRetention &&
-			next.ConflictPolicy == existing.ConflictPolicy {
+			next.ConflictPolicy == existing.ConflictPolicy &&
+			!existing.Deleted() {
 			// 幂等重复提交：不写 changelog，直接返回现有状态。
+			//
+			// 已软删的行不能走这条捷径：字段全等也必须复活，否则客户端拿到的
+			// deleted:true 与刚成功的 PUT 互相矛盾。
 			return existing, false, nil
 		}
 
+		// 软删后的目录被重新 PUT = 复活（设计节 §3.3）：清 deleted_at 并记
+		// op=restore 而不是 op=update。客户端收到 restore 才把行从「已删除」
+		// 挪回正常列表；记成 update 会让它一直留在删除态。
+		reviving := existing.Deleted()
+
 		const q = `UPDATE folders
 		           SET parent_id = ?, logical_path = ?, name = ?, sync_mode = ?,
-		               version_retention = ?, conflict_policy = ?, updated_at = ?
+		               version_retention = ?, conflict_policy = ?, deleted_at = NULL, updated_at = ?
 		           WHERE id = ? AND user_id = ?`
 		if _, err := tx.ExecContext(ctx, q,
 			nullText(next.ParentID), next.LogicalPath, next.Name, next.SyncMode,
@@ -299,10 +330,15 @@ func (d *DB) UpsertFolder(ctx context.Context, userID string, in FolderInput) (F
 			return Folder{}, false, wrapConstraint(err, "更新文件夹失败")
 		}
 
-		if err := insertChange(ctx, tx, userID, EntityFolder, in.ID, OpUpdate, "", "", now); err != nil {
+		op := OpUpdate
+		if reviving {
+			op = OpRestore
+		}
+		if err := insertChange(ctx, tx, userID, EntityFolder, in.ID, op, "", "", now); err != nil {
 			return Folder{}, false, err
 		}
 
+		next.DeletedAt = time.Time{}
 		next.UpdatedAt = now
 		if err := tx.Commit(); err != nil {
 			return Folder{}, false, fmt.Errorf("metadata: 提交文件夹更新失败: %w", err)
@@ -389,6 +425,81 @@ func (d *DB) ListFolders(ctx context.Context, userID string) ([]Folder, error) {
 		return nil, fmt.Errorf("metadata: 遍历文件夹失败: %w", err)
 	}
 	return out, nil
+}
+
+// DeleteFolder 软删一个文件夹：只写 deleted_at，不动物件行、不级联。
+//
+// 为什么是软删而不是硬删（设计节 D3/D4）：
+//   - folders.parent_id 是 ON DELETE CASCADE、objects.folder_id 是 ON DELETE SET NULL，
+//     硬删一行会静默连坐整棵子树，一次误点就毁掉用户全部存档目录结构；
+//   - 回收站里的对象要能在 30 天内恢复，恢复靠 logical_path 定位原位，
+//     目录行必须先活着。
+//
+// 前置条件（拒绝而非级联）：目录下还有未墓碑对象或未删子目录时返回
+// *FolderNotEmptyError，且**不落库**——409 路径上不能留下半删状态。
+//
+// 第二个返回值是「本来就已经删过」：重复删除是幂等意图，客户端重试不该被当成
+// 错误，也不该在增量流里制造第二条 delete 记录（与 TombstoneObject 同口径）。
+func (d *DB) DeleteFolder(ctx context.Context, userID, id string, at time.Time) (Folder, bool, error) {
+	if strings.TrimSpace(userID) == "" {
+		return Folder{}, false, fmt.Errorf("%w: 用户 ID 不能为空", ErrInvalidInput)
+	}
+	if strings.TrimSpace(id) == "" {
+		return Folder{}, false, fmt.Errorf("%w: 文件夹 ID 不能为空", ErrInvalidInput)
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return Folder{}, false, fmt.Errorf("metadata: 开启文件夹删除事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	f, err := getFolderTx(ctx, tx, userID, id)
+	if err != nil {
+		return Folder{}, false, err
+	}
+
+	if f.Deleted() {
+		// 已经在软删状态：直接返回，不写第二条 changelog。
+		return f, true, nil
+	}
+
+	// 先判后写：两个计数都在 UPDATE 之前取，非空就整笔回滚，绝不留下
+	// 「deleted_at 写了但对象还在」的中间态。
+	var objects, childFolders int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM objects WHERE folder_id = ? AND user_id = ? AND tombstoned_at IS NULL`,
+		id, userID,
+	).Scan(&objects); err != nil {
+		return Folder{}, false, fmt.Errorf("metadata: 统计目录内对象失败: %w", err)
+	}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM folders WHERE parent_id = ? AND user_id = ? AND deleted_at IS NULL`,
+		id, userID,
+	).Scan(&childFolders); err != nil {
+		return Folder{}, false, fmt.Errorf("metadata: 统计子目录失败: %w", err)
+	}
+	if objects > 0 || childFolders > 0 {
+		return Folder{}, false, &FolderNotEmptyError{Objects: objects, ChildFolders: childFolders}
+	}
+
+	const q = `UPDATE folders SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?`
+	if _, err := tx.ExecContext(ctx, q, at.UnixMilli(), at.UnixMilli(), id, userID); err != nil {
+		return Folder{}, false, fmt.Errorf("metadata: 软删文件夹失败: %w", err)
+	}
+	if err := insertChange(ctx, tx, userID, EntityFolder, id, OpDelete, "", "", at); err != nil {
+		return Folder{}, false, err
+	}
+
+	f.DeletedAt = at
+	f.UpdatedAt = at
+	if err := tx.Commit(); err != nil {
+		return Folder{}, false, fmt.Errorf("metadata: 提交文件夹删除失败: %w", err)
+	}
+	return f, false, nil
 }
 
 // UpsertObject 写入对象元数据，并追加一条版本、一条 changelog。

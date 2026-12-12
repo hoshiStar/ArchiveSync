@@ -570,6 +570,85 @@ func (d *DB) PurgeExpiredTombstones(
 	return purged, nil
 }
 
+// PurgedFolder 是一次目录清理删掉的行（供调用方统计与日志）。
+type PurgedFolder struct {
+	FolderID    string
+	LogicalPath string
+}
+
+// PurgeExpiredFolders 物理删除软删超过保留期、且目录下已无任何对象行
+//（含墓碑）的文件夹行，并各写一条 op=purge 的 changelog。
+//
+// 「已无任何对象行」这个条件是必须的，不是保险（设计节 §3.3）：回收站里的
+// 对象要能在 30 天内被恢复，而恢复要靠 logical_path 定位原位——目录行先没了，
+// 对象就再也恢复不回去。所以目录行的寿命必须覆盖它下面所有对象行的寿命，
+// 包括那些自己也要再等 30 天的墓碑。
+//
+// 子目录不在这里单独判：子目录自己也是 folders 行，各自走一遍同样的判定，
+// 天然满足「子先于父被删」——父目录下的子目录行还在，父目录就不会被删。
+func (d *DB) PurgeExpiredFolders(
+	ctx context.Context, userID string, now time.Time, retention time.Duration,
+) ([]PurgedFolder, error) {
+	if retention <= 0 {
+		retention = DefaultRecycleBinRetention
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.Add(-retention)
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("metadata: 开启目录清理事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const q = `SELECT f.id, f.logical_path FROM folders f
+	           WHERE f.user_id = ? AND f.deleted_at IS NOT NULL AND f.deleted_at < ?
+	             AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.folder_id = f.id)
+	             AND NOT EXISTS (SELECT 1 FROM folders c WHERE c.parent_id = f.id)
+	           ORDER BY f.deleted_at ASC, f.id ASC`
+	rows, err := tx.QueryContext(ctx, q, userID, cutoff.UnixMilli())
+	if err != nil {
+		return nil, fmt.Errorf("metadata: 查询过期目录失败: %w", err)
+	}
+
+	var targets []PurgedFolder
+	for rows.Next() {
+		var p PurgedFolder
+		if err := rows.Scan(&p.FolderID, &p.LogicalPath); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("metadata: 解析过期目录失败: %w", err)
+		}
+		targets = append(targets, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("metadata: 遍历过期目录失败: %w", err)
+	}
+	rows.Close()
+
+	if len(targets) == 0 {
+		return nil, nil
+	}
+
+	for _, p := range targets {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM folders WHERE id = ? AND user_id = ?`, p.FolderID, userID,
+		); err != nil {
+			return nil, fmt.Errorf("metadata: 删除过期目录失败: %w", err)
+		}
+		if err := insertChange(ctx, tx, userID, EntityFolder, p.FolderID, OpPurge, "", "", now); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("metadata: 提交目录清理失败: %w", err)
+	}
+	return targets, nil
+}
+
 // CountExpiredTombstones 只数不清，供启动日志报告与测试断言用。
 func (d *DB) CountExpiredTombstones(
 	ctx context.Context, userID string, now time.Time, retention time.Duration,

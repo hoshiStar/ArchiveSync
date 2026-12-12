@@ -46,6 +46,7 @@ type PruneOutcome struct {
 type PurgeOutcome struct {
 	Objects       int
 	Versions      int
+	Folders       int
 	FailedDeletes int
 }
 
@@ -169,6 +170,21 @@ func (l *Lifecycle) PurgeExpired(ctx context.Context, userID string) (PurgeOutco
 		if err := l.store.RemoveObjectDirIfEmpty(p.ObjectID); err != nil {
 			out.FailedDeletes++
 			log.Printf("[purge] 清理空对象目录失败（留待下次清理）: object_id=%s err=%v", p.ObjectID, err)
+		}
+	}
+
+	// 目录软删行的清理（设计节 §3.3）：只删「已软删超期 且 目录下已无任何
+	// 对象行（含墓碑）」的 folders 行。放在对象清理之后同一轮里，是因为
+	// 对象的物理删除会改变「目录下还有没有对象行」这个判定——先清对象再判
+	// 目录，同一轮里就能把刚腾空的目录一起收掉，不用再多等一天。
+	purgedFolders, err := l.db.PurgeExpiredFolders(ctx, userID, l.now(), l.retention)
+	if err != nil {
+		// 目录清理失败不该让整轮清理报错：对象侧已经提交，重跑一轮自然重试。
+		log.Printf("[purge] 清理过期目录失败（留待下次清理）: %v", err)
+	} else {
+		out.Folders = len(purgedFolders)
+		for _, p := range purgedFolders {
+			log.Printf("[purge] 已物理删除软删超期的空目录: folder_id=%s logical_path=%s", p.FolderID, p.LogicalPath)
 		}
 	}
 	return out, nil

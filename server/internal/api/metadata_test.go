@@ -56,6 +56,8 @@ func TestMetadataEndpointsRequireToken(t *testing.T) {
 	}{
 		{http.MethodGet, "/api/v1/folders"},
 		{http.MethodPut, "/api/v1/folders/fld_x"},
+		// P2-S1：目录软删与 PUT 共用 /api/v1/folders/{id}，同样必须过认证。
+		{http.MethodDelete, "/api/v1/folders/fld_x"},
 		{http.MethodGet, "/api/v1/objects"},
 		{http.MethodPut, "/api/v1/objects/obj_x"},
 		{http.MethodDelete, "/api/v1/objects/obj_x"},

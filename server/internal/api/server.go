@@ -255,7 +255,7 @@ func (s *Server) routes() {
 	// 元数据落盘端点（任务 #4）：全部受认证保护。
 	// user_id 与 device_id 一律取自令牌，不接受请求体自报。
 	s.mux.HandleFunc("/api/v1/folders", s.requireAuth(s.handleListFolders))
-	s.mux.HandleFunc("/api/v1/folders/{id}", s.requireAuth(s.handlePutFolder))
+	s.mux.HandleFunc("/api/v1/folders/{id}", s.requireAuth(s.handleFolderByID))
 	s.mux.HandleFunc("/api/v1/objects", s.requireAuth(s.handleListObjects))
 	s.mux.HandleFunc("/api/v1/objects/{id}", s.requireAuth(s.handleObjectByID))
 	s.mux.HandleFunc("/api/v1/changelog", s.requireAuth(s.handleChangelog))

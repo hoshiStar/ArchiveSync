@@ -35,6 +35,7 @@ const (
 	errCodeInvalidConflict    = "invalid_conflict_policy"
 	errCodeVersionPruned      = "version_pruned"
 	errCodeObjectInRecycleBin = "object_in_recycle_bin"
+	errCodeFolderNotEmpty     = "folder_not_empty"
 )
 
 // MetadataService 是 api 包对元数据落盘服务的最小依赖，由 *metadata.DB 满足。
@@ -43,6 +44,10 @@ type MetadataService interface {
 	ListFolders(ctx context.Context, userID string) ([]metadata.Folder, error)
 	// UpsertFolder 创建或更新文件夹，第二返回值表示是否本次新建。
 	UpsertFolder(ctx context.Context, userID string, in metadata.FolderInput) (metadata.Folder, bool, error)
+	// DeleteFolder 软删文件夹（只写 deleted_at，不级联）。第二返回值表示
+	// 是否本来就已经删过（幂等重试）。目录下仍有未墓碑对象或未删子目录时
+	// 返回 *metadata.FolderNotEmptyError，且不落库。
+	DeleteFolder(ctx context.Context, userID, id string, at time.Time) (metadata.Folder, bool, error)
 	// ListObjects 列出对象；includeTombstoned 为 false 时排除回收站里的。
 	ListObjects(ctx context.Context, userID, folderID string, includeTombstoned bool) ([]metadata.Object, error)
 	// GetObject 取单个对象（含回收站里的）；不存在或不属于本用户时返回
@@ -223,6 +228,21 @@ type folderPutResponse struct {
 	Created bool       `json:"created"`
 }
 
+// handleFolderByID 按方法分发 /api/v1/folders/{id} 的 PUT 与 DELETE。
+//
+// 与 handleObjectByID 同理：同一路径多个方法共用一个注册点，405 的 Allow 头
+// 才能把两种方法都列出来；拆成两个注册点会互相覆盖。
+func (s *Server) handleFolderByID(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPut:
+		s.handlePutFolder(w, r)
+	case http.MethodDelete:
+		s.handleDeleteFolder(w, r)
+	default:
+		allowMethod(w, r, http.MethodPut, http.MethodDelete)
+	}
+}
+
 // handlePutFolder 处理 PUT /api/v1/folders/{id}（受保护）。
 func (s *Server) handlePutFolder(w http.ResponseWriter, r *http.Request) {
 	if !allowMethod(w, r, http.MethodPut) {
@@ -279,6 +299,67 @@ func (s *Server) handlePutFolder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, folderPutResponse{Folder: newFolderView(f), Created: created})
+}
+
+// folderDeleteResponse 是 DELETE /api/v1/folders/{id} 的响应体。
+//
+// AlreadyDeleted 区分「这次真的删了」与「本来就已经删过」，两者都回 200：
+// 删除是幂等意图，客户端重试不该被当成错误（与 tombstoneResponse 同口径）。
+type folderDeleteResponse struct {
+	Folder         folderView `json:"folder"`
+	AlreadyDeleted bool       `json:"already_deleted,omitempty"`
+}
+
+// folderBlocking 是 409 folder_not_empty 里的阻塞计数。
+//
+// 单独给结构而不是拼进 message 字符串：客户端要拿这两个数做「先删 N 个文件、
+// 再删 M 个子文件夹」的引导文案（设计节 §4 冻结句），字符串解析必然出错。
+type folderBlocking struct {
+	Objects      int `json:"objects"`
+	ChildFolders int `json:"child_folders"`
+}
+
+// handleDeleteFolder 处理 DELETE /api/v1/folders/{id}（受保护）。
+//
+// 软删：只写 deleted_at + 一条 changelog(folder, delete)，不动物件行、不级联。
+// 目录下仍有未墓碑对象或未删子目录时 409 folder_not_empty 且不落库——
+// 级联删除等于一次点击毁掉整棵子树，且硬删会顺着 ON DELETE CASCADE 静默连坐。
+func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
+	if !allowMethod(w, r, http.MethodDelete) {
+		return
+	}
+	id, svc, ok := s.metadataContext(w, r)
+	if !ok {
+		return
+	}
+
+	folderID := strings.TrimSpace(r.PathValue("id"))
+	if folderID == "" {
+		writeJSON(w, http.StatusBadRequest, errorBody(errCodeInvalidRequest, "路径缺少文件夹 ID"))
+		return
+	}
+
+	f, alreadyDeleted, err := svc.DeleteFolder(r.Context(), id.Principal, folderID, time.Now())
+	if err != nil {
+		// 非空是预期路径而非异常：要把计数放进响应体，所以不能走 writeMetadataError
+		// 的通用 500/409 分支。
+		var notEmpty *metadata.FolderNotEmptyError
+		if errors.As(err, &notEmpty) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":    errCodeFolderNotEmpty,
+				"message":  "文件夹里还有未删除的文件或子文件夹，请先处理它们",
+				"blocking": folderBlocking{Objects: notEmpty.Objects, ChildFolders: notEmpty.ChildFolders},
+			})
+			return
+		}
+		s.writeMetadataError(w, err, "文件夹")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, folderDeleteResponse{
+		Folder:         newFolderView(f),
+		AlreadyDeleted: alreadyDeleted,
+	})
 }
 
 // objectsResponse 是 GET /api/v1/objects 的响应体。
@@ -649,6 +730,11 @@ func (s *Server) writeMetadataError(w http.ResponseWriter, err error, subject st
 	case errors.Is(err, metadata.ErrPathConflict):
 		writeJSON(w, http.StatusConflict, errorBody(errCodeConflict,
 			"该逻辑路径已被占用，请换一个路径"))
+	case errors.Is(err, metadata.ErrFolderNotEmpty):
+		// 兜底分支：handleDeleteFolder 已经在上面自己处理了带计数的 409，
+		// 走到这里说明是别的调用方（未来新增）没接住，给一个不带计数的 409。
+		writeJSON(w, http.StatusConflict, errorBody(errCodeFolderNotEmpty,
+			"文件夹里还有未删除的文件或子文件夹，请先处理它们"))
 	case errors.Is(err, metadata.ErrFolderNotFound):
 		writeJSON(w, http.StatusNotFound, errorBody(errCodeNotFound, subject+"不存在"))
 	case errors.Is(err, metadata.ErrObjectNotFound):
