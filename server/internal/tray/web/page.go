@@ -133,16 +133,49 @@ function renderAutostart(st){
   el.textContent = text;
 }
 
+function humanBytes(n){
+  n = Number(n)||0;
+  if (n < 1024) return n + ' B';
+  var units = ['KB','MB','GB','TB'], v = n, i = -1;
+  do { v /= 1024; i++; } while (v >= 1024 && i < units.length-1);
+  return v.toFixed(1) + ' ' + units[i];
+}
+
+function targetAction(id, action, btn){
+  btn.disabled = true;
+  fetch('/api/targets/' + encodeURIComponent(id) + '/' + action, {method:'POST'})
+    .then(function(r){ return r.json().then(function(d){ return {status:r.status, d:d}; }); })
+    .then(function(o){
+      if (o.status === 409) {
+        var b = o.d.blocking||{};
+        alert(o.d.message || ('这个文件夹里还有 ' + (b.objects||0) + ' 个文件、' + (b.child_folders||0) + ' 个子文件夹。请先删除或清空它们。'));
+        btn.disabled = false; return;
+      }
+      if (o.status >= 400) { alert(o.d.error || o.d.message || '操作失败'); btn.disabled = false; return; }
+      location.reload();
+    })
+    .catch(function(e){ alert('请求失败：' + e); btn.disabled = false; });
+}
+
 function renderCurrent(d){
   var html = '';
   if (!d.config_ok) { html = '<span>配置损坏，尚未修复。</span>'; }
   else {
-    html += '<table><tr><th>本机目录</th><th>远端位置</th><th>保留策略</th></tr>';
-    (d.targets||[]).forEach(function(t){
-      html += '<tr><td>' + esc(t.local_path) + '</td><td>' + esc(t.remote_logical_path) + '</td><td>' +
-        (t.retention==='tiered' ? '分层' : '固定 5 版') + '</td></tr>';
-    });
-    html += '</table>';
+    var rows = (d.targets||[]).map(function(t){
+      var acts = '';
+      if (t.can_pause) acts += '<button class="ghost" data-act="' + (t.paused?'resume':'pause') +
+        '" onclick="targetAction(' + JSON.stringify(t.id) + ',' + JSON.stringify(t.paused?'resume':'pause') + ',this)">' +
+        (t.paused?'恢复':'暂停') + '</button> ';
+      if (t.can_release) acts += '<button class="ghost" onclick="targetAction(' + JSON.stringify(t.id) + ',\'release\',this)">清理本机副本</button> ';
+      if (t.can_restore) acts += '<button class="ghost" onclick="targetAction(' + JSON.stringify(t.id) + ',\'restore\',this)">重新同步</button> ';
+      if (t.can_delete) acts += '<button class="ghost" onclick="targetAction(' + JSON.stringify(t.id) + ',\'delete\',this)">删除云端目录</button> ';
+      if (t.can_remove) acts += '<button class="ghost" onclick="targetAction(' + JSON.stringify(t.id) + ',\'remove\',this)">停止同步此目录</button>';
+      return '<tr><td>' + esc(t.local_path) + '</td><td>' + esc(t.remote_logical_path) + '</td><td>' +
+        (t.retention==='tiered' ? '分层' : '固定 5 版') + '</td><td>' +
+        (t.paused ? '已暂停' : '同步中') + '</td><td>' +
+        humanBytes(t.local_usage_bytes) + '（' + (t.local_file_count||0) + ' 个文件）</td><td>' + acts + '</td></tr>';
+    }).join('');
+    html += '<table><tr><th>本机目录</th><th>远端位置</th><th>保留策略</th><th>状态</th><th>本机占用</th><th>操作</th></tr>' + rows + '</table>';
   }
   $('curBody').innerHTML = html;
 }

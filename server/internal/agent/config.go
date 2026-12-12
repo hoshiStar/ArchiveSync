@@ -76,7 +76,14 @@ type Target struct {
 	// 空值按目标类型推导，见 TargetRetention。首次 PUT /folders 时随
 	// version_retention 下发到服务端 folder 行（P0-2.3）。
 	Retention string `json:"retention,omitempty"`
+	// Paused 是目标级暂停（P2-S4）：true 时同步循环对该目标整体早退，
+	// 不碰进程检测、不建目录、不扫描。旧配置没有该字段 → false → 零回归。
+	// 与全局 pause.json（Syncer.pauseCheck）并存，互不覆盖。
+	Paused bool `json:"paused,omitempty"`
 }
+
+// IsPaused 返回该目标是否被显式暂停（目标级暂停优先于进程检测）。
+func (t Target) IsPaused() bool { return t.Paused }
 
 // Config 是 agent 的完整配置（config.json）。
 type Config struct {

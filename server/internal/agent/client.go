@@ -207,6 +207,44 @@ func (c *Client) PutFolderPolicy(ctx context.Context, id, logicalPath, name, syn
 	return out.Folder, nil
 }
 
+// FolderBlocking 是 DELETE /api/v1/folders/{id} 返回 409 folder_not_empty 时
+// 给出的阻断计数（未墓碑对象数 + 未删子目录数），GUI 据此提示用户先清空。
+type FolderBlocking struct {
+	Objects      int `json:"objects"`
+	ChildFolders int `json:"child_folders"`
+}
+
+// FolderNotEmptyError 是服务端拒绝删除非空目录时返回的带计数错误。
+// 桌面端「删除云端目录」按钮靠 errors.As 取出 Blocking 渲染冻结文案。
+type FolderNotEmptyError struct {
+	Message  string
+	Blocking FolderBlocking
+}
+
+func (e *FolderNotEmptyError) Error() string { return e.Message }
+
+// DeleteFolder 从服务端软删目录（P2-S4 / S1 DELETE /api/v1/folders/{id}）。
+// 服务端拒绝非空目录时返回 409 folder_not_empty 并带 blocking 计数；
+// 重复删除是幂等意图（200 + already_deleted），不视为错误。
+func (c *Client) DeleteFolder(ctx context.Context, folderID string) error {
+	_, raw, err := c.doRetry(ctx, http.MethodDelete, "/api/v1/folders/"+url.PathEscape(folderID), nil, nil)
+	if err == nil {
+		return nil
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusConflict && apiErr.Code == "folder_not_empty" {
+		out := &FolderNotEmptyError{Message: apiErr.Message}
+		var eb struct {
+			Blocking FolderBlocking `json:"blocking"`
+		}
+		if json.Unmarshal(raw, &eb) == nil {
+			out.Blocking = eb.Blocking
+		}
+		return out
+	}
+	return err
+}
+
 // ObjectMeta 是服务端对象元数据。
 type ObjectMeta struct {
 	ID               string `json:"id"`
@@ -214,6 +252,8 @@ type ObjectMeta struct {
 	LogicalPath      string `json:"logical_path"`
 	Name             string `json:"name"`
 	CurrentVersionID string `json:"current_version_id"`
+	// Tombstoned 标记服务端对象在回收站（回收站对象不参与目录软删计数）。
+	Tombstoned bool `json:"tombstoned,omitempty"`
 	// CurrentVersionDeviceID 是当前版本的上传设备（P0-4.1，服务端下发）。
 	// 冲突分级拿它与本机 device_id 比对；空表示服务端未回查到（旧数据），
 	// 此时回退到原有 lww 行为。

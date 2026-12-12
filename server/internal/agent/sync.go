@@ -563,6 +563,12 @@ func (s *Syncer) checkGameExits() bool {
 
 // RunOnce 对一个目标跑一轮：确保目录 → 扫描 → 同步稳定文件。
 func (s *Syncer) RunOnce(ctx context.Context, t Target, sc *Scanner, now time.Time) ([]Outcome, error) {
+	// P2-S4：目标级暂停优先于进程检测——暂停的目标连游戏进程表都不该去查，
+	// 更不该建目录/扫描/上传。返回 nil Outcome，下游报告「本轮无备份结果」。
+	if t.Paused {
+		s.log.Printf("[%s] 目标已暂停，跳过本轮", t.ID)
+		return nil, nil
+	}
 	if len(t.PauseWhenRunning) > 0 && s.gameProcessCheck(t.PauseWhenRunning) {
 		s.gameRunning[t.ID] = t.PauseWhenRunning
 		s.log.Printf("[%s] 检测到游戏进程在运行，本轮跳过（pause_when_running）", t.ID)

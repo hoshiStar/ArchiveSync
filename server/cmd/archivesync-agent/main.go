@@ -8,6 +8,7 @@
 //   - resolve   处置跨设备接力（conflicts 先列出待处置项）
 //   - conflicts 列出待处置的接力（纯本地状态）
 //   - commands  列出发给本机的恢复指令（手机发起的「恢复到 PC」，P1-2.2）
+//   - targets   桌面端目标管理（P2-S4）：list/pause/resume/release/restore/delete/remove
 //
 // 与 iOS 客户端的分工：agent 负责「桌面游戏目录 ↔ 云端」；iOS 是遥控器，
 // 只读浏览、发起恢复与回滚提示，不参与写入，避免两端同时往一个 Groovy
@@ -52,6 +53,8 @@ func main() {
 		err = cmdConflicts(os.Args[2:])
 	case "commands":
 		err = cmdCommands(os.Args[2:])
+	case "targets":
+		err = cmdTargets(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -81,6 +84,9 @@ func usage() {
   archivesync-agent resolve   -config <config.json> -target <id> [-path <相对路径>] -keep local|remote|both
   archivesync-agent conflicts -config <config.json>
   archivesync-agent commands  -config <config.json> [-limit 20]
+  archivesync-agent targets list   -config <config.json>
+  archivesync-agent targets pause|resume|release|restore|remove -config <config.json> -target <id>
+  archivesync-agent targets delete -config <config.json> -target <id> --yes
 
 rollback 前会检查目标的 pause_when_running 进程：游戏在跑时默认拒绝（本地文件不动），
 确认游戏已退出后重试，或加 --force 继续。成功后打印撤销命令（回到恢复前版本）。
@@ -447,6 +453,220 @@ func cmdCommands(args []string) error {
 		return err
 	}
 	fmt.Print(agent.FormatCommands(cmds, time.Now()))
+	return nil
+}
+
+// cmdTargets 是 P2-S4 桌面端目标管理的 CLI 入口。
+// 子命令：list / pause / resume / release / restore / delete / remove。
+// delete 不带 --yes 时零动作（仿 rollback --force 纪律），先列对象让用户看清数量。
+func cmdTargets(args []string) error {
+	if len(args) == 0 {
+		return errors.New("targets 需要子命令: list|pause|resume|release|restore|delete|remove")
+	}
+	switch args[0] {
+	case "list":
+		return cmdTargetsList(args[1:])
+	case "pause", "resume":
+		return cmdTargetsPause(args[0] == "pause", args[1:])
+	case "release":
+		return cmdTargetsRelease(args[1:])
+	case "restore":
+		return cmdTargetsRestore(args[1:])
+	case "delete":
+		return cmdTargetsDelete(args[1:])
+	case "remove":
+		return cmdTargetsRemove(args[1:])
+	default:
+		return fmt.Errorf("未知的 targets 子命令 %q", args[0])
+	}
+}
+
+// targetFlags 是 targets 子命令共用的 flag 集合。
+type targetFlags struct {
+	fs     *flag.FlagSet
+	config *string
+	target *string
+}
+
+func newTargetFlags(name string) *targetFlags {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	return &targetFlags{
+		fs:     fs,
+		config: fs.String("config", "config.json", "配置文件路径"),
+		target: fs.String("target", "", "目标 id"),
+	}
+}
+
+func (f *targetFlags) parse(args []string) error {
+	if err := f.fs.Parse(args); err != nil {
+		return err
+	}
+	if *f.target == "" {
+		return errors.New("需要 -target")
+	}
+	return nil
+}
+
+func cmdTargetsList(args []string) error {
+	fs := flag.NewFlagSet("targets list", flag.ContinueOnError)
+	config := fs.String("config", "config.json", "配置文件路径")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, _, state, err := setup(*config)
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\t本地路径\t云端目录\tpaused\t本机文件数\t占用字节")
+	for _, t := range cfg.Targets {
+		bytes, count := agent.TargetLocalUsage(t, state)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%t\t%d\t%s (%d B)\n",
+			t.ID, t.LocalPath, t.RemoteFolderID, t.Paused, count, agent.HumanBytes(bytes), bytes)
+	}
+	return w.Flush()
+}
+
+func cmdTargetsPause(paused bool, args []string) error {
+	name := "resume"
+	if paused {
+		name = "pause"
+	}
+	f := newTargetFlags("targets " + name)
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	cfg, _, _, err := setup(*f.config)
+	if err != nil {
+		return err
+	}
+	found := false
+	for i := range cfg.Targets {
+		if cfg.Targets[i].ID == *f.target {
+			cfg.Targets[i].Paused = paused
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("配置里没有 id=%s 的目标", *f.target)
+	}
+	if err := agent.SaveConfig(*f.config, cfg); err != nil {
+		return err
+	}
+	if paused {
+		fmt.Printf("目标 %s 已暂停\n", *f.target)
+	} else {
+		fmt.Printf("目标 %s 已恢复\n", *f.target)
+	}
+	return nil
+}
+
+func cmdTargetsRelease(args []string) error {
+	f := newTargetFlags("targets release")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	cfg, _, state, err := setup(*f.config)
+	if err != nil {
+		return err
+	}
+	t, err := findTarget(cfg, *f.target)
+	if err != nil {
+		return err
+	}
+	sc := agent.NewScanner(t, 0)
+	n, err := agent.ReleaseTarget(context.Background(), t, sc, state)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("已清理本机副本，释放 %d 个文件\n", n)
+	return nil
+}
+
+func cmdTargetsRestore(args []string) error {
+	f := newTargetFlags("targets restore")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	cfg, client, state, err := setup(*f.config)
+	if err != nil {
+		return err
+	}
+	t, err := findTarget(cfg, *f.target)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	n, err := agent.RestoreTarget(ctx, client, state, t)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("已重新同步 %d 个文件\n", n)
+	return nil
+}
+
+func cmdTargetsDelete(args []string) error {
+	fs := flag.NewFlagSet("targets delete", flag.ContinueOnError)
+	config := fs.String("config", "config.json", "配置文件路径")
+	target := fs.String("target", "", "目标 id")
+	yes := fs.Bool("yes", false, "确认删除云端目录（不带此参数零动作）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *target == "" {
+		return errors.New("需要 -target")
+	}
+	// --yes 纪律：检查在最前面，不带就不建连接、不列对象、零动作。
+	if !*yes {
+		return errors.New("删除云端目录需要 --yes 确认（先看清将删除的对象数量再执行）")
+	}
+	cfg, client, state, err := setup(*config)
+	if err != nil {
+		return err
+	}
+	t, err := findTarget(cfg, *target)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	objs, err := client.ListObjects(ctx, t.RemoteFolderID)
+	if err != nil {
+		return err
+	}
+	active := 0
+	for _, o := range objs {
+		if !o.Tombstoned {
+			active++
+		}
+	}
+	fmt.Printf("将删除目标 %s 的云端目录 %s，共 %d 个文件（对象已全部进回收站，30 天内可恢复）\n",
+		t.ID, t.RemoteFolderID, active)
+	if active > 0 {
+		return fmt.Errorf("目录里还有 %d 个未墓碑文件，请先清理再删除（桌面端「清理本机副本」不会删云端对象）", active)
+	}
+	if err := agent.DeleteTargetRemote(ctx, client, state, t); err != nil {
+		return err
+	}
+	fmt.Printf("云端目录 %s 已删除\n", t.RemoteFolderID)
+	return nil
+}
+
+func cmdTargetsRemove(args []string) error {
+	f := newTargetFlags("targets remove")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	cfg, _, state, err := setup(*f.config)
+	if err != nil {
+		return err
+	}
+	if err := agent.RemoveTargetFromConfig(*f.config, cfg, state, *f.target); err != nil {
+		return err
+	}
+	fmt.Printf("已停止同步此目录：%s（本地文件与云端对象未动）\n", *f.target)
 	return nil
 }
 

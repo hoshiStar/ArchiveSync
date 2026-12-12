@@ -5,11 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,6 +55,17 @@ type Options struct {
 	// QRGenerator 把内容编码为 PNG（P1-1.2 二维码）；nil 用 skip2/go-qrcode。
 	// 注入点供测试捕获内容做逐字符一致性断言。
 	QRGenerator QRGenerator
+
+	// ----- P2-S4 桌面端目标管理动作注入点 -----
+	// 六个回调由托盘侧接 agent 实现；nil 时对应动作返回 501，
+	// 页面据此隐藏按钮。每个回调只接收 targetID，动作结果在返回后
+	// 统一触发 OnConfigSaved(cfg) + WakeNow()（与 handleSubmit 一致）。
+	ReleaseTarget     func(targetID string) (int, error)
+	RestoreTarget     func(targetID string) (int, error)
+	DeleteTargetRemote func(targetID string) error
+	RemoveTarget      func(targetID string) error
+	PauseTarget       func(targetID string, paused bool) error
+	WakeNow           func()
 }
 
 // wizardSession 是一次「打开设置」的会话：入口 token 兑换后建立，
@@ -101,6 +115,12 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("GET /api/remote/qr", s.handleRemoteQR)
 	s.mux.HandleFunc("POST /api/remote/apply", s.handleRemoteApply)
 	s.mux.HandleFunc("POST /api/remote/revert", s.handleRemoteRevert)
+	s.mux.HandleFunc("POST /api/targets/{id}/pause", s.handleTargetPause)
+	s.mux.HandleFunc("POST /api/targets/{id}/resume", s.handleTargetResume)
+	s.mux.HandleFunc("POST /api/targets/{id}/release", s.handleTargetRelease)
+	s.mux.HandleFunc("POST /api/targets/{id}/restore", s.handleTargetRestore)
+	s.mux.HandleFunc("POST /api/targets/{id}/delete", s.handleTargetDelete)
+	s.mux.HandleFunc("POST /api/targets/{id}/remove", s.handleTargetRemove)
 	return s
 }
 
@@ -219,11 +239,20 @@ func (s *Server) auth(w http.ResponseWriter, r *http.Request) *wizardSession {
 		}
 	}
 	if hadEntryToken {
-		writeErr(w, http.StatusForbidden, "设置链接已失效，请从托盘菜单重新打开设置")
+		writeErr(w, authFailureStatus(r), "设置链接已失效，请从托盘菜单重新打开设置")
 		return nil
 	}
-	writeErr(w, http.StatusForbidden, "请从托盘菜单的「打开设置」进入")
+	writeErr(w, authFailureStatus(r), "请从托盘菜单的「打开设置」进入")
 	return nil
+}
+
+// authFailureStatus 让 P2-S4 目标管理路由在无会话时返回 401（任务卡口径），
+// 其余既有路由保持 403 零回归（旧测试与既有调用方都按 403 判断）。
+func authFailureStatus(r *http.Request) int {
+	if strings.HasPrefix(r.URL.Path, "/api/targets/") {
+		return http.StatusUnauthorized
+	}
+	return http.StatusForbidden
 }
 
 // isLoopbackRequest 要求连接来源是本机 loopback（与监听地址互为双保险）。
@@ -282,6 +311,16 @@ type targetView struct {
 	Retention         string   `json:"retention"`
 	ConflictPolicy    string   `json:"conflict_policy"`
 	PauseWhenRunning  []string `json:"pause_when_running,omitempty"`
+	// P2-S4：目标级暂停 + 本机占用（供表格「暂停/恢复」与「本机占用」列）。
+	Paused           bool  `json:"paused"`
+	LocalUsageBytes  int64 `json:"local_usage_bytes"`
+	LocalFileCount   int   `json:"local_file_count"`
+	// 动作可用性：托盘未注入对应回调时页面隐藏该按钮。
+	CanRelease     bool `json:"can_release"`
+	CanRestore     bool `json:"can_restore"`
+	CanDelete      bool `json:"can_delete"`
+	CanRemove      bool `json:"can_remove"`
+	CanPause       bool `json:"can_pause"`
 }
 
 // handleState 返回当前配置状态：正常时列出现有目标；损坏时给出错误原文，
@@ -293,8 +332,15 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		writeOK(w, map[string]any{"config_ok": false, "config_error": err.Error()})
 		return
 	}
+	// P2-S4：本机占用从 state 里「云端已确认同步过」的记录统计（与 CLI 同口径）。
+	stateDir, err := cfg.StateDirPath(s.opts.ConfigPath)
+	if err != nil {
+		stateDir = filepath.Dir(s.opts.ConfigPath)
+	}
+	state, _ := agent.LoadState(stateDir)
 	views := make([]targetView, 0, len(cfg.Targets))
 	for _, t := range cfg.Targets {
+		usage, count := agent.TargetLocalUsage(t, state)
 		views = append(views, targetView{
 			ID:                t.ID,
 			LocalPath:         t.LocalPath,
@@ -304,6 +350,14 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			Retention:         t.TargetRetention(),
 			ConflictPolicy:    t.Policy(),
 			PauseWhenRunning:  t.PauseWhenRunning,
+			Paused:            t.Paused,
+			LocalUsageBytes:   usage,
+			LocalFileCount:    count,
+			CanRelease:        s.opts.ReleaseTarget != nil,
+			CanRestore:        s.opts.RestoreTarget != nil,
+			CanDelete:         s.opts.DeleteTargetRemote != nil,
+			CanRemove:         s.opts.RemoveTarget != nil,
+			CanPause:          s.opts.PauseTarget != nil,
 		})
 	}
 	out["config_ok"] = true
@@ -458,4 +512,122 @@ func asPrecheck(err error, target **PrecheckError) bool {
 		err = u.Unwrap()
 	}
 	return false
+}
+
+// ---------------------------------------------------------------------------
+// P2-S4 桌面端目标管理路由
+// ---------------------------------------------------------------------------
+
+// targetActionError 把动作错误映射为任务卡约定的 HTTP 状态与 JSON：
+// 409 folder_not_empty（带 blocking 计数）透传，400 用户错误，500 其余。
+func targetActionError(w http.ResponseWriter, err error) {
+	var fne *agent.FolderNotEmptyError
+	if errors.As(err, &fne) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":    "folder_not_empty",
+			"message":  fne.Message,
+			"blocking": fne.Blocking,
+		})
+		return
+	}
+	var apiErr *agent.APIError
+	if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": apiErr.Code, "message": apiErr.Message})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusInternalServerError)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+}
+
+// afterTargetAction 统一回调托盘（重载配置）+ 唤醒同步循环，与 handleSubmit 一致。
+func (s *Server) afterTargetAction() {
+	cfg, err := agent.LoadConfig(s.opts.ConfigPath)
+	if err == nil && s.opts.OnConfigSaved != nil {
+		s.opts.OnConfigSaved(cfg)
+	}
+	if s.opts.WakeNow != nil {
+		s.opts.WakeNow()
+	}
+}
+
+func (s *Server) handleTargetPause(w http.ResponseWriter, r *http.Request)  { s.handleTargetSetPaused(w, r, true) }
+func (s *Server) handleTargetResume(w http.ResponseWriter, r *http.Request) { s.handleTargetSetPaused(w, r, false) }
+
+func (s *Server) handleTargetSetPaused(w http.ResponseWriter, r *http.Request, paused bool) {
+	if s.opts.PauseTarget == nil {
+		writeNotImplemented(w)
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.opts.PauseTarget(id, paused); err != nil {
+		targetActionError(w, err)
+		return
+	}
+	word := "已暂停"
+	if !paused {
+		word = "已恢复"
+	}
+	s.afterTargetAction()
+	writeOK(w, map[string]any{"message": fmt.Sprintf("目标 %s %s", id, word)})
+}
+
+func (s *Server) targetCountAction(w http.ResponseWriter, fn func(string) (int, error), id, msgFmt string) {
+	if fn == nil {
+		writeNotImplemented(w)
+		return
+	}
+	n, err := fn(id)
+	if err != nil {
+		targetActionError(w, err)
+		return
+	}
+	s.afterTargetAction()
+	writeOK(w, map[string]any{"message": fmt.Sprintf(msgFmt, n), "affected": n})
+}
+
+func (s *Server) handleTargetRelease(w http.ResponseWriter, r *http.Request) {
+	s.targetCountAction(w, s.opts.ReleaseTarget, r.PathValue("id"), "已清理本机副本，释放 %d 个文件")
+}
+
+func (s *Server) handleTargetRestore(w http.ResponseWriter, r *http.Request) {
+	s.targetCountAction(w, s.opts.RestoreTarget, r.PathValue("id"), "已重新同步 %d 个文件")
+}
+
+func (s *Server) handleTargetDelete(w http.ResponseWriter, r *http.Request) {
+	if s.opts.DeleteTargetRemote == nil {
+		writeNotImplemented(w)
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.opts.DeleteTargetRemote(id); err != nil {
+		targetActionError(w, err)
+		return
+	}
+	s.afterTargetAction()
+	writeOK(w, map[string]any{"message": "云端目录已删除", "affected": 0})
+}
+
+func (s *Server) handleTargetRemove(w http.ResponseWriter, r *http.Request) {
+	if s.opts.RemoveTarget == nil {
+		writeNotImplemented(w)
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.opts.RemoveTarget(id); err != nil {
+		targetActionError(w, err)
+		return
+	}
+	s.afterTargetAction()
+	writeOK(w, map[string]any{"message": "已停止同步此目录", "affected": 0})
+}
+
+func writeNotImplemented(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusNotImplemented)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": "not_implemented", "message": "托盘未接入该动作"})
 }
