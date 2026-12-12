@@ -347,7 +347,16 @@ cd E:\project\AI\ArchiveSync\server\deploy
 
 局域网 IP 拿不到公网受信任证书，只能用 Caddy 内部 CA。设备上必须**先装、再信任**：
 
-1. **装描述文件**：把服务器上的根证书文件 `C:\ascaddy\data\caddy\pki\authorities\local\root.crt` 拷到设备（AirDrop、邮件附件、或局域网文件共享都行），在设备上点开安装。装完在「设置 → 通用 → VPN 与设备管理」里能看到这份描述文件。
+1. **装描述文件**：在设备的 Safari 里打开 `https://<服务器地址>:8443/root.crt`（客户端引导页 A3 的「在 Safari 中打开安装页」就是打开这个地址），或者在服务器上把根证书文件拷到设备（AirDrop、邮件附件、或局域网文件共享都行）后点开安装。装完在「设置 → 通用 → VPN 与设备管理」里能看到这份描述文件。
+
+   > **根证书的真实路径（2026-12-09 实测纠正）**：Caddy 用的是它自己的默认存储目录
+   > `%APPDATA%\Caddy`，即 `C:\Users\<用户名>\AppData\Roaming\Caddy\pki\authorities\local\root.crt`。
+   > 早先本文写的 `C:\ascaddy\data\caddy\pki\authorities\local\root.crt` 是**另一套、当前没被使用的**
+   > CA（`C:\ascaddy\data` 只有在给 Caddy 加 `--config` 之外的 storage 配置时才会用到），
+   > 拿它去装描述文件会得到一个与服务器不匹配的根，连接照样失败。
+   >
+   > `/root.crt` 这个分发端点由 Caddyfile 里的 `handle /root.crt` 提供（Go 服务本身没有这个路由），
+   > 部署时别漏掉那一段。
 2. **打开完全信任**：设置 → 通用 → 关于本机 → 证书信任设置 → 找到 `Caddy Local Authority - 2026 ECC Root`，把开关打开。
 
 **只做第 1 步不生效**——不打开信任开关，Safari 仍然报证书无效。这是最常踩的坑。
@@ -482,8 +491,8 @@ Caddy（`caddy validate ... && caddy run ...`，或重启服务）。Caddy 会�
 清空 `data/caddy/pki` 与 `data/caddy/certificates` → 重启重新生成全套，然后按 §7.5
 重装新根（根变了，所有已信任设备都要重做两步信任）。
 
-**客户端信任（沿 §7.5 两步，缺一不可）**：手机上把服务器根证书
-`C:\ascaddy\data\caddy\pki\authorities\local\root.crt` 安装描述文件 + 打开完全信任。
+**客户端信任（沿 §7.5 两步，缺一不可）**：手机上在 Safari 打开
+`https://<魔术域名>:8443/root.crt` 安装描述文件 + 打开完全信任。
 叶子证书 12 小时有效期的说明对魔术域名证书同样适用（§7.5）。
 
 ### 8.5 在托盘设置页验证与切换
