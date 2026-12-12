@@ -157,6 +157,15 @@ enum SyncStore {
         return try ctx.fetch(req).first
     }
 
+    /// 目录是否允许下载（下载闸门的唯一判据）。
+    /// 只有「目录行存在且有效值为 false」才拦——目录行缺失属于对账未完成，
+    /// 按允许处理（fail-open）：否则占位行永远等不到目录，对象会被永久搁置。
+    /// 目录行一旦对账到位，下一轮 pendingDownloads 的闸门会把它收敛回 localOnly。
+    static func folderAllowsDownload(folderID: UUID?, in ctx: NSManagedObjectContext) throws -> Bool {
+        guard let folderID = folderID, let f = try folder(id: folderID, in: ctx) else { return true }
+        return f.syncEnabled
+    }
+
     /// 为本地导入创建目录行，默认继承父目录的同步策略。
     static func ensureLocalFolder(named name: String, logicalPath: String, parent: ManagedFolder?, in ctx: NSManagedObjectContext) throws -> ManagedFolder {
         if let existing = try allFolders(in: ctx).first(where: { $0.logicalPath == logicalPath }) { return existing }
@@ -228,6 +237,7 @@ enum SyncStore {
     /// 本地行移除——其下已同步文件由各自 object 级 delete/purge 变更驱动处置；
     /// 本地-only 文件保留（本地优先，不因远端目录消失而删本地内容）。
     static func reconcileFolders(server: [FolderView], in ctx: NSManagedObjectContext) throws {
+        let before = try snapshotSyncEnabled(in: ctx)
         for view in server {
             if view.deleted {
                 if let f = try folder(byRemoteID: view.id, in: ctx) { try removeFolderRow(f, in: ctx) }
@@ -242,6 +252,59 @@ enum SyncStore {
             }
         }
         try recomputeSyncEnabled(in: ctx)
+        try applyFolderSyncScope(in: ctx, previousEnabled: before)
+    }
+
+    /// 目录有效值快照（重算前的 before 值；配合 applyFolderSyncScope 判定「真的变了」）。
+    static func snapshotSyncEnabled(in ctx: NSManagedObjectContext) throws -> [UUID: Bool] {
+        var out: [UUID: Bool] = [:]
+        for f in try allFolders(in: ctx) { out[f.id] = f.syncEnabled }
+        return out
+    }
+
+    /// 目录有效值变化后的对象级重定向（与 applyObjectChange 的下载闸门配套）：
+    ///   · 目录从「仅本地」改回「同步」→ 其下没有本地内容的行补拉（回 queuedDownload）；
+    ///   · 目录改成「仅本地」→ 其下仍排在下载队列的行压回 localOnly，不再下载。
+    /// 已在本机的内容不动（设计文档 §14.4：改仅本地保留本地副本、停止后续同步）。
+    ///
+    /// 只在「有效值真的翻转」的目录上动手：localOnly 态同时承载「目录仅本地」与
+    /// 「用户取消上传」两种含义，按状态无条件重定向会让取消掉的意图每轮复活。
+    static func applyFolderSyncScope(in ctx: NSManagedObjectContext,
+                                     previousEnabled: [UUID: Bool]) throws {
+        let folders = try allFolders(in: ctx)
+        let enabledByID = Dictionary(folders.map { ($0.id, $0.syncEnabled) }, uniquingKeysWith: { a, _ in a })
+        // 早退：没有任何目录的有效值翻转时不必扫全表文件行（每轮同步都会走到这里）。
+        // 新增目录（before 里没有）也算「变了」，只是下面逐行的 guard 会因为
+        // previousEnabled 缺项而跳过它——多扫一次的代价远小于漏判的代价。
+        var flipped = false
+        for (id, enabled) in enabledByID where previousEnabled[id] != enabled { flipped = true; break }
+        guard flipped else { return }
+        // 逐行 fileItem 会是 N+1 查询；一次性把文件行预取进字典。
+        let items = try ctx.fetch(NSFetchRequest<ManagedFileItem>(entityName: "CDFileItem"))
+        let itemByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let req = NSFetchRequest<ManagedSyncState>(entityName: "CDSyncState")
+        req.predicate = NSPredicate(format: "remoteObjectID != nil")
+        var changed = false
+        for s in try ctx.fetch(req) {
+            guard let f = itemByID[s.fileID], f.deletedAt == nil else { continue }
+            // 目录行缺失（占位 folderID / 目录刚被移除）没有「目录级决策」可翻转，跳过。
+            guard let enabled = enabledByID[f.folderID],
+                  let wasEnabled = previousEnabled[f.folderID],
+                  wasEnabled != enabled else { continue }
+            if enabled {
+                // 恢复同步：本地没有内容才补拉；已有内容的行保持原态等上传流水线哈希比对。
+                if !f.isPresentLocally, s.syncStatus == SyncStatus.localOnly.rawValue {
+                    s.syncStatus = SyncStatus.queuedDownload.rawValue
+                    changed = true
+                }
+            } else if s.syncStatus == SyncStatus.queuedDownload.rawValue {
+                // 只压「还没开始传」的排队行；downloading 已在传输中，强行改态会让
+                // commitDownloadSuccess 之后的落库与盘上事实不一致，留给本轮传完。
+                s.syncStatus = SyncStatus.localOnly.rawValue
+                changed = true
+            }
+        }
+        if changed { try ctx.save() }
     }
 
     /// 移除目录行：已同步文件标记 pendingDelete（等 object 级墓碑/清理变更），
@@ -313,11 +376,27 @@ enum SyncStore {
 
         switch op {
         case .create, .update:
-            let s = try state ?? ensureMaterializedState(object: object, folderID: folderID, in: ctx)
+            // 仅本地目录（syncEnabled == false）下的对象不下载：落 localOnly 态，等目录
+            // 改回同步时再由 applyFolderSyncScope 补拉。这是新设备首轮全量拉取的唯一闸门——
+            // 客户端此前只在上传侧看 syncEnabled，下载侧完全没有判断，导致新配对的设备
+            // 会把服务端所有历史对象（含「仅本地」目录）整批拉下来。
+            let syncEnabled = try folderAllowsDownload(folderID: folderID, in: ctx)
+            let s = try state ?? ensureMaterializedState(object: object,
+                                                         folderID: folderID,
+                                                         syncEnabled: syncEnabled,
+                                                         in: ctx)
             s.remoteObjectID = view.entityId
             // 服务端有新版本：本地非本地编辑态则排队下载；本地有未提交修改则保持
             // queuedUpload/uploading（后续上传流水线以 CAS 提交，409 走冲突流程）。
-            if s.syncStatus != SyncStatus.queuedUpload.rawValue,
+            if !syncEnabled {
+                // 仅本地目录：只记远端 id，不进下载队列。只压「还没开始传」的排队态——
+                // inSync 行不动（本地内容与它记录的基线仍一致，压成 localOnly 会让
+                // 「有内容 + 仅本地」的行在目录改回同步后既不上传也不下载，永久搁置）；
+                // conflict 等需用户处置的态也不覆盖。
+                if s.syncStatus == SyncStatus.queuedDownload.rawValue {
+                    s.syncStatus = SyncStatus.localOnly.rawValue
+                }
+            } else if s.syncStatus != SyncStatus.queuedUpload.rawValue,
                s.syncStatus != SyncStatus.uploading.rawValue,
                s.syncStatus != SyncStatus.conflict.rawValue {
                 s.syncStatus = SyncStatus.queuedDownload.rawValue
@@ -335,10 +414,19 @@ enum SyncStore {
 
         case .restore:
             if let s = state {
-                s.syncStatus = (s.lastSyncedHash != nil)
-                    ? SyncStatus.inSync.rawValue
-                    : SyncStatus.queuedDownload.rawValue
-                if let f = try fileItem(id: s.fileID, in: ctx) { f.deletedAt = nil }
+                let f = try fileItem(id: s.fileID, in: ctx)
+                // 有基线 = 本地内容与它记录的版本仍一致 → inSync（无论目录是否仅本地，
+                // 这个态都是诚实的，且目录改回同步后不需要任何补拉）。
+                // 无基线才需要排队；此时仅本地目录不能排队（否则徽标显示「等待下载」
+                // 却永远不会下），落 localOnly，等目录改回同步由 applyFolderSyncScope 补拉。
+                if s.lastSyncedHash != nil {
+                    s.syncStatus = SyncStatus.inSync.rawValue
+                } else if try folderAllowsDownload(folderID: f?.folderID, in: ctx) {
+                    s.syncStatus = SyncStatus.queuedDownload.rawValue
+                } else {
+                    s.syncStatus = SyncStatus.localOnly.rawValue
+                }
+                f?.deletedAt = nil
                 try ctx.save()
             }
             return nil
@@ -366,11 +454,16 @@ enum SyncStore {
     /// 目录链接、文件名、relativePath、大小；内容等下载流水线写入）。
     private static func ensureMaterializedState(object: ObjectView?,
                                                 folderID: UUID?,
+                                                syncEnabled: Bool,
                                                 in ctx: NSManagedObjectContext) throws -> ManagedSyncState {
         let s = ManagedSyncState(context: ctx)
         s.fileID = UUID()
         s.remoteObjectID = object?.id
-        s.syncStatus = SyncStatus.queuedDownload.rawValue
+        // 仅本地目录：落 localOnly，不进下载队列（否则新设备首轮会把
+        // 服务端所有历史对象整批拉下来，含已标为「仅本地」的目录）。
+        s.syncStatus = syncEnabled
+            ? SyncStatus.queuedDownload.rawValue
+            : SyncStatus.localOnly.rawValue
         let f = ManagedFileItem(context: ctx)
         f.id = s.fileID
         f.folderID = folderID ?? UUID() // 目录未对账时占位；对账步骤补齐
@@ -405,6 +498,14 @@ enum SyncStore {
         for s in try ctx.fetch(req) {
             guard let f = try fileItem(id: s.fileID, in: ctx) else { continue }
             let presentLocally = (f.isPresentLocally && f.deletedAt == nil)
+            // 仅本地目录下的行两个方向都不重试（目录改回同步时由 applyFolderSyncScope 补拉；
+            // 本地内容按 §14.4 保留）。否则会落一个永远不动、徽标却显示「等待上传」的态。
+            let enabled = try folderAllowsDownload(folderID: f.folderID, in: ctx)
+            if !enabled {
+                s.syncStatus = SyncStatus.localOnly.rawValue
+                s.lastError = nil
+                continue
+            }
             if presentLocally {
                 s.syncStatus = SyncStatus.queuedUpload.rawValue
             } else if s.remoteObjectID != nil {
@@ -580,7 +681,13 @@ enum SyncStore {
         let s = try ensureSyncState(forFileID: fileID, in: ctx)
         s.remoteObjectID = serverObject.id
         s.currentVersionID = serverObject.currentVersionId
-        s.syncStatus = SyncStatus.queuedDownload.rawValue
+        // 与 applyObjectChange 同一道下载闸门：目录在冲突处置期间被改成「仅本地」时，
+        // 胜者版本不下载，落 localOnly（本地副本按 §14.4 保留）。
+        let folderID = try fileItem(id: fileID, in: ctx)?.folderID
+        let enabled = try folderAllowsDownload(folderID: folderID, in: ctx)
+        s.syncStatus = enabled
+            ? SyncStatus.queuedDownload.rawValue
+            : SyncStatus.localOnly.rawValue
         s.lastError = nil
         try ctx.save()
     }
@@ -632,17 +739,27 @@ enum SyncStore {
         let req = NSFetchRequest<ManagedSyncState>(entityName: "CDSyncState")
         req.predicate = NSPredicate(format: "syncStatus == %@ AND remoteObjectID != nil",
                                     SyncStatus.queuedDownload.rawValue)
+        // 预取文件行与目录有效值：逐行 fileItem/folder 会变成 2N 次查询。
+        let items = try ctx.fetch(NSFetchRequest<ManagedFileItem>(entityName: "CDFileItem"))
+        let itemByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let folders = try allFolders(in: ctx)
+        let enabledByID = Dictionary(folders.map { ($0.id, $0.syncEnabled) }, uniquingKeysWith: { a, _ in a })
         var out: [PendingDownload] = []
         for s in try ctx.fetch(req) {
             guard let oid = s.remoteObjectID else { continue }
-            let url: String
-            if let f = try fileItem(id: s.fileID, in: ctx), let u = f.localURL, !u.isEmpty {
-                url = u
-            } else {
+            guard let f = itemByID[s.fileID], let u = f.localURL, !u.isEmpty else {
                 continue // 无落盘目标（materialize 占位未对账），下轮对账补齐后再下载
             }
-            out.append(PendingDownload(fileID: s.fileID, remoteObjectID: oid, localURL: url))
+            // 二道闸：目录已被改成「仅本地」时把状态压回 localOnly，不再下载。
+            // 第一道闸在 applyObjectChange，这里兜住「排队后目录才被改」的窗口。
+            // 目录行缺失按允许（fail-open，同 folderAllowsDownload）。
+            if enabledByID[f.folderID] == false {
+                s.syncStatus = SyncStatus.localOnly.rawValue
+                continue
+            }
+            out.append(PendingDownload(fileID: s.fileID, remoteObjectID: oid, localURL: u))
         }
+        try ctx.save()
         return out
     }
 
@@ -804,11 +921,16 @@ enum SyncStore {
         let s = try ensureSyncState(forFileID: fileID, in: ctx)
         f.deletedAt = nil
         f.isPresentLocally = true
+        // 恢复后本地内容与服务端一致（基线仍在 → inSync 是诚实的态，且目录改回同步时
+        // 不需要任何补拉）。只有「从未同步成功过」的行才需要排队；此时若目录是仅本地，
+        // 排队会被上传扫描跳过、徽标却一直显示「等待上传」，故直接落 localOnly。
         if s.lastSyncedHash != nil {
             s.syncStatus = SyncStatus.inSync.rawValue
-        } else {
+        } else if try folderAllowsDownload(folderID: f.folderID, in: ctx) {
             // 从未同步成功过：恢复只是本地意图，仍要上传。
             s.syncStatus = SyncStatus.queuedUpload.rawValue
+        } else {
+            s.syncStatus = SyncStatus.localOnly.rawValue
         }
         s.lastError = nil
         try ctx.save()
@@ -1001,7 +1123,11 @@ enum SyncStore {
             item.localURL = relative
         }
 
-        try recomputeSyncEnabled(in: ctx) // 父链变化 → 三态整树重算
+        // 父链变化 → 三态整树重算；跨目录移动可能让整棵子树的「仅本地/同步」翻转，
+        // 对象层同样要跟着重定向（挪进仅本地目录 = 撤销其下的排队下载）。
+        let before = try snapshotSyncEnabled(in: ctx)
+        try recomputeSyncEnabled(in: ctx)
+        try applyFolderSyncScope(in: ctx, previousEnabled: before)
         try ctx.save()
 
         // 已同步文件的远端路径同样要对齐（内容不变，但服务端只认上传落库的新路径）。
@@ -1020,7 +1146,11 @@ enum SyncStore {
         }
         f.syncMode = mode
         f.updatedAt = Date()
+        let before = try snapshotSyncEnabled(in: ctx)
         try recomputeSyncEnabled(in: ctx)
+        // 三态变化立刻生效到对象层：改成「仅本地」撤销排队中的下载，改回「同步」
+        // 补拉本地缺失的内容（否则要等下一轮目录对账才收敛）。
+        try applyFolderSyncScope(in: ctx, previousEnabled: before)
         try ctx.save()
     }
 }

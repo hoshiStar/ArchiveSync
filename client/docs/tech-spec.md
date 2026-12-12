@@ -219,6 +219,7 @@ enum EffectiveSyncEnabled {
 
 - **落库策略**（设计文档 L162）：`syncEnabled` 作为推导后的有效值落进本地 Folder 实体，避免每次列表渲染都遍历父链；父链变更（改模式/移动文件夹）时自上而下重算整棵子树。
 - **交互约定落地**：新建子文件夹默认 `inherit`；父级改回「同步」时只有 inherit 子目录跟随，显式 `localOnly` 保持并在父级页提示「有 N 个子文件夹已单独设为仅本地」；文件夹改「仅本地」时保留本地副本、停止后续同步，**不自动删除远端对象**（删除需用户显式操作进回收站）。UI 呈现规则见 ui-spec §4（本卡只做引擎侧推导与落库）。
+- **下载侧闸门**（`syncEnabled` 不只管上传）：changelog 应用（`applyObjectChange` 的 create/update、`.restore`）、`ensureMaterializedState`、`retryFailed`、`markConflictOriginal`、`markRestoredLocally` 都先查目录有效值——`syncEnabled == false` 的目录下对象只记 `remoteObjectID` 落 `localOnly`，不进下载队列；`pendingDownloads` 再兜一道（目录排队后才被改的窗口）。缺此闸门时新配对的设备首轮会把服务端全部历史对象（含「仅本地」目录）整批拉下来。目录行缺失（对账未完成）按允许处理（fail-open），避免占位行永久搁置。有效值真正翻转时由 `applyFolderSyncScope(previousEnabled:)` 重定向对象态：改回「同步」补拉本地缺失的行，改成「仅本地」撤销排队中的下载（已在传输中的 `downloading` 不打断）。
 
 ## 4. 持久化选型：Core Data（iOS 15 最低的必然选择）
 
